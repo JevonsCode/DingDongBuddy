@@ -24,7 +24,6 @@ Map<String, Object?> buildDingDongConversationFooter({
   String label = 'DingDong',
   ConversationFooterSymbols symbols = ConversationFooterSymbols.defaultValue,
   ConversationTokenUsage? tokenUsage,
-  Map<String, Object?>? jevUsage,
 }) {
   final ConversationFooterSymbols normalizedSymbols = symbols.sanitized();
   final String normalizedLabel = _boundedFooterText(
@@ -48,14 +47,9 @@ Map<String, Object?> buildDingDongConversationFooter({
   final String markdownTokens = normalizedItems
       .map((Map<String, Object?> item) => item['lineToken']! as String)
       .join(' | ');
-  final jevTokens = jevUsage?['total_tokens'];
-  final unknown = jevUsage?['unknown_usage_requests'];
-  final validJev =
-      jevTokens is int && jevTokens >= 0 && unknown is int && unknown >= 0;
-  final String tokenUsageText = [
-    if (tokenUsage != null) formatConversationTokenUsage(tokenUsage),
-    if (validJev) _jevUsageText(jevUsage!, unknown),
-  ].join(' · ');
+  final String tokenUsageText = tokenUsage == null
+      ? ''
+      : formatConversationTokenUsage(tokenUsage);
   final String tokenUsageSuffix = tokenUsageText.isEmpty
       ? ''
       : ' · $tokenUsageText';
@@ -80,7 +74,6 @@ Map<String, Object?> buildDingDongConversationFooter({
     // top-level flag remains the preferred shape for new integrations.
     'visible': normalizedItems.isNotEmpty,
     if (tokenUsage != null) 'tokenUsage': tokenUsage.toJson(),
-    if (validJev) 'jevUsage': jevUsage,
   };
 
   return <String, Object?>{
@@ -105,12 +98,6 @@ Map<String, Object?> buildDingDongConversationFooter({
     'fallbackLine': fallbackLine,
     'titles': titles,
   };
-}
-
-String _jevUsageText(Map<String, Object?> usage, int unknown) {
-  // Jev has no cache breakdown; keep its original independent total.
-  return 'Jev ${formatCompactConversationTokenCount(usage['total_tokens']! as int)} Token'
-      '${unknown > 0 ? ' (+$unknown unknown)' : ''}';
 }
 
 /// Removes presentation-controlled fields and recomputes truthful markers.

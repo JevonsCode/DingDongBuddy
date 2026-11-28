@@ -56,7 +56,6 @@ final class AgentBridge {
     this.loadConversationFooterSymbols,
     this.loadShowConversationTokenUsage,
     this.loadConversationTokenUsage,
-    this.loadJevUsage,
     AgentRepositoryUrlResolver? repositoryUrlResolver,
     BridgeSnapshotCache? snapshots,
   }) : _triggerGroupStore = triggerGroupStore ?? InMemoryTriggerGroupStore(),
@@ -77,7 +76,6 @@ final class AgentBridge {
   loadConversationFooterSymbols;
   final Future<bool> Function()? loadShowConversationTokenUsage;
   final ConversationTokenUsageLoader? loadConversationTokenUsage;
-  final JevUsageLoader? loadJevUsage;
 
   static const int _maximumSkillPackageFiles = 200;
   static const int _maximumSkillFileBytes = 5 * 1024 * 1024;
@@ -405,9 +403,6 @@ final class AgentBridge {
               tokenUsage: needsFooterUsage
                   ? await _loadTokenUsage(usageRequest)
                   : null,
-              jevUsage: needsFooterUsage
-                  ? await _loadJevUsage(usageRequest)
-                  : null,
             )
           : null;
       final String? footer = statusLineHost || conversation?['visible'] != true
@@ -692,16 +687,6 @@ final class AgentBridge {
       return await loadShowConversationTokenUsage?.call() == true;
     } on Object {
       return false;
-    }
-  }
-
-  Future<Map<String, Object?>?> _loadJevUsage(
-    ConversationTokenUsageRequest request,
-  ) async {
-    try {
-      return await loadJevUsage?.call(request);
-    } on Object {
-      return null;
     }
   }
 

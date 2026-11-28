@@ -31,7 +31,6 @@ import 'package:dingdong/features/agent_api/domain/bridge_resource_selection.dar
 import 'package:dingdong/features/agent_api/domain/conversation_footer_symbols.dart';
 import 'package:dingdong/features/clipboard/data/clipboard_repository.dart';
 import 'package:dingdong/features/clipboard/domain/clipboard_capture_service.dart';
-import 'package:dingdong/features/jev/data/jev_routes.dart';
 import 'package:dingdong/features/library/data/resource_repository.dart';
 import 'package:dingdong/features/library/data/skill_deployment_store.dart';
 import 'package:dingdong/features/library/data/trigger_group_repository.dart';
@@ -55,7 +54,6 @@ typedef ReminderSoundUpdater =
 final class AgentRouter {
   AgentRouter({
     this.clipboardOnly,
-    this.jevRoutes,
     this.reminderSettings,
     void Function(DingRequest request)? onDing,
     void Function(DingRequest request)? onSuppressedDing,
@@ -76,7 +74,6 @@ final class AgentRouter {
     Future<ConversationFooterSymbols> Function()? loadConversationFooterSymbols,
     Future<bool> Function()? loadShowConversationTokenUsage,
     ConversationTokenUsageLoader? loadConversationTokenUsage,
-    this.loadJevUsage,
     this.selectBridgeResources,
     FutureOr<String> Function(String source)? defaultDingMessage,
     void Function(bool value)? onClipboardMonitoring,
@@ -133,7 +130,6 @@ final class AgentRouter {
                loadConversationFooterSymbols: loadConversationFooterSymbols,
                loadShowConversationTokenUsage: loadShowConversationTokenUsage,
                loadConversationTokenUsage: loadConversationTokenUsage,
-               loadJevUsage: loadJevUsage,
                selectBridgeResources: selectBridgeResources,
                now: now,
              ),
@@ -171,10 +167,8 @@ final class AgentRouter {
        _loadConversationTokenUsage = loadConversationTokenUsage,
        _defaultDingMessage = defaultDingMessage ?? _englishDefaultDingMessage;
 
-  final JevRoutes? jevRoutes;
   final Future<Map<String, Object?>> Function(Map<String, Object?> command)?
   reminderSettings;
-  final JevUsageLoader? loadJevUsage;
   final BridgeResourceSelector? selectBridgeResources;
   final void Function(DingRequest request) _onDing;
   final void Function(DingRequest request) _onSuppressedDing;
@@ -284,8 +278,6 @@ final class AgentRouter {
       final response = _clipboardOnlyResponse(request);
       if (response != null) return response;
     }
-    final jevResponse = await jevRoutes?.route(request);
-    if (jevResponse != null) return jevResponse;
     if (_requestsClipboardContent(request) &&
         !await _isAgentClipboardContentAllowed()) {
       return const HttpResponseData(
@@ -541,7 +533,6 @@ final class AgentRouter {
                 loadConversationFooterSymbols: _loadConversationFooterSymbols,
                 loadShowConversationTokenUsage: _loadShowConversationTokenUsage,
                 loadConversationTokenUsage: _loadConversationTokenUsage,
-                loadJevUsage: loadJevUsage,
                 selectBridgeResources: selectBridgeResources,
               ),
             );

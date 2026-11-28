@@ -1,6 +1,6 @@
 # DingDong user guides · 使用文档
 
-These guides describe the DingDong 1.12.0-beta.1 features. Start with
+These guides describe the DingDong 1.12.0-beta.2 features. Start with
 [first-run onboarding](onboarding.md) or the [中文项目介绍](../../README.zh.md).
 
 | Feature / 功能 | Guide / 说明 |
@@ -15,7 +15,6 @@ These guides describe the DingDong 1.12.0-beta.1 features. Start with
 | Token usage / 用量热力图与导出 | [Agent history](../../README.md#local-daily-token-history), [DingDong internal usage](ai-companion.md#internal-token-accounting) |
 | Bridge / 资源交付与去重 | [Acknowledged snapshots and Skill versions](bridge-context-delivery.md) |
 | Claude Code status line / 状态栏 | [Setup alongside an existing HUD](claude-code-statusline.md) |
-| Jev plugin / Jev 插件 | [Install, API key and separate usage](jev-plugin.md) |
 | macOS selection / 系统划词 | [Copy, translate and explain](system-selection-plugin.md) |
 | Shortcuts / 快捷键与默认设置 | [English reference](../../README.md#default-shortcuts-and-settings), [中文参考](../../README.zh.md#默认快捷键和设置) |
 

@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="launcher_background">#00000000</color>
+    <!-- The desktop menu-bar orange (TrayNotificationColor.orange), so HyperOS,
+         which draws the app icon in the status bar, shows neither a white nor
+         a black plate. -->
+    <color name="launcher_background">#FFDB7333</color>
     <!-- The PWA surface color, so launch and Flutter's first frame match. -->
     <color name="window_background">#FFFFFEFC</color>
 </resources>

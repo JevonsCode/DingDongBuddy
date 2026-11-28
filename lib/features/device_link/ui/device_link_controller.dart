@@ -652,10 +652,15 @@ final class DeviceLinkController extends ChangeNotifier
     }
   }
 
-  /// Tells connected phones that no Agent activity is shared, so they stop
-  /// showing running tasks and unseen badges while only the clipboard is.
+  /// Tells connected phones that no Agent task is running while only the
+  /// clipboard is shared. Their reminder history stays as it is: removing
+  /// reminders is left to the user.
   Future<void> clearAgentState() {
     final Future<void> next = _agentSyncTail.then((_) async {
+      final AgentStateProvider? provider = _agentStateProvider;
+      final List<AgentActivity> history = provider == null
+          ? const <AgentActivity>[]
+          : provider().activities;
       for (final LinkedDevice device in _devices) {
         if (device.kind == LinkedDeviceKind.computer) continue;
         if (!isConnected(device.id)) continue;
@@ -664,10 +669,14 @@ final class DeviceLinkController extends ChangeNotifier
             'type': 'agent.state',
             'generatedAt': DateTime.now().toUtc().toIso8601String(),
             'running': const <Object?>[],
-            'completed': const <Object?>[],
+            'completed': history
+                .take(deviceLinkAgentHistoryLimit)
+                .map(_agentActivityPayload)
+                .toList(growable: false),
+            'agentDelivery': agentDelivery(),
           });
         } on Object {
-          // A phone that reconnects later receives no Agent state at all.
+          // A phone that reconnects later keeps its own saved list.
         }
       }
     });

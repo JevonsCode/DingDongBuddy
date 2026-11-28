@@ -4544,137 +4544,12 @@
       }
     }
   },
-  "jevDescription": "Decisiones, clasificación y puntuación para tus agentes.",
-  "jevBundled": "Disponible para instalar desde DingDong.",
-  "jevInstall": "Instalar Jev",
-  "jevUninstall": "Desinstalar",
-  "jevUninstallHint": "Desinstalar detiene nuevas llamadas y elimina la clave; conserva el historial. Las solicitudes enviadas aún pueden cobrarse.",
-  "jevKeyLabel": "API Key de TypeSafe",
-  "jevKeySaved": "Clave guardada en el almacenamiento seguro del sistema",
-  "jevKeyMissing": "Añade tu API Key de TypeSafe para empezar",
-  "jevSaveKey": "Guardar clave",
-  "jevRemoveKey": "Eliminar clave",
-  "jevEnable": "Permitir llamadas de pago a Jev",
-  "jevEnableHint": "Solo cuando un agente invoca Jev. El texto se envía a TypeSafe; el modelo principal no cambia.",
-  "jevConsole": "Cuenta y facturación",
-  "jevVerify": "Probar conexión (de pago)",
-  "jevVerified": "Solicitud real a Jev completada; uso registrado.",
-  "jevRefresh": "Actualizar uso",
-  "jevUsageTitle": "Uso de Jev",
-  "jevUsageHint": "Solo se cuenta el uso recibido por este complemento. Sin datos de caché, el pie conserva el total original de Jev y la tabla conserva la entrada y salida notificadas.",
-  "jevToday": "Hoy",
-  "jevAllTime": "Total",
-  "jevRequests": "Solicitudes",
-  "jevInput": "Tokens de entrada",
-  "jevOutput": "Tokens de salida",
-  "jevUnknown": "Solicitudes con uso desconocido",
-  "jevEmpty": "Aún no hay llamadas de Jev registradas.",
-  "jevRetry": "Reintentar",
-  "jevStorageError": "No se pudo acceder al almacenamiento seguro. Reintenta o revisa los permisos.",
-  "jevKeyError": "Introduce una API Key completa. Al guardar una nueva clave se pausan las llamadas hasta que las actives.",
-  "jevDisabledError": "Instala Jev, guarda una clave y permite llamadas de pago primero.",
-  "jevRequestError": "Jev no devolvió un resultado válido. Revisa la cuenta, clave y red. Sin reintentos automáticos; el uso puede ser desconocido.",
-  "jevReconnect": "Tras instalar, reconecta DingDong MCP en tu agente para descubrir Jev.",
-  "@jevDescription": {
-    "description": "Jev optional plugin settings: jevDescription"
-  },
-  "@jevBundled": {
-    "description": "Jev optional plugin settings: jevBundled"
-  },
-  "@jevInstall": {
-    "description": "Jev optional plugin settings: jevInstall"
-  },
-  "@jevUninstall": {
-    "description": "Jev optional plugin settings: jevUninstall"
-  },
-  "@jevUninstallHint": {
-    "description": "Jev optional plugin settings: jevUninstallHint"
-  },
-  "@jevKeyLabel": {
-    "description": "Jev optional plugin settings: jevKeyLabel"
-  },
-  "@jevKeySaved": {
-    "description": "Jev optional plugin settings: jevKeySaved"
-  },
-  "@jevKeyMissing": {
-    "description": "Jev optional plugin settings: jevKeyMissing"
-  },
-  "@jevSaveKey": {
-    "description": "Jev optional plugin settings: jevSaveKey"
-  },
-  "@jevRemoveKey": {
-    "description": "Jev optional plugin settings: jevRemoveKey"
-  },
-  "@jevEnable": {
-    "description": "Jev optional plugin settings: jevEnable"
-  },
-  "@jevEnableHint": {
-    "description": "Jev optional plugin settings: jevEnableHint"
-  },
-  "@jevConsole": {
-    "description": "Jev optional plugin settings: jevConsole"
-  },
-  "@jevVerify": {
-    "description": "Jev optional plugin settings: jevVerify"
-  },
-  "@jevVerified": {
-    "description": "Jev optional plugin settings: jevVerified"
-  },
-  "@jevRefresh": {
-    "description": "Jev optional plugin settings: jevRefresh"
-  },
-  "@jevUsageTitle": {
-    "description": "Jev optional plugin settings: jevUsageTitle"
-  },
-  "@jevUsageHint": {
-    "description": "Jev optional plugin settings: jevUsageHint"
-  },
-  "@jevToday": {
-    "description": "Jev optional plugin settings: jevToday"
-  },
-  "@jevAllTime": {
-    "description": "Jev optional plugin settings: jevAllTime"
-  },
-  "@jevRequests": {
-    "description": "Jev optional plugin settings: jevRequests"
-  },
-  "@jevInput": {
-    "description": "Jev optional plugin settings: jevInput"
-  },
-  "@jevOutput": {
-    "description": "Jev optional plugin settings: jevOutput"
-  },
-  "@jevUnknown": {
-    "description": "Jev optional plugin settings: jevUnknown"
-  },
-  "@jevEmpty": {
-    "description": "Jev optional plugin settings: jevEmpty"
-  },
-  "@jevRetry": {
-    "description": "Jev optional plugin settings: jevRetry"
-  },
-  "@jevStorageError": {
-    "description": "Jev optional plugin settings: jevStorageError"
-  },
-  "@jevKeyError": {
-    "description": "Jev optional plugin settings: jevKeyError"
-  },
-  "@jevDisabledError": {
-    "description": "Jev optional plugin settings: jevDisabledError"
-  },
-  "@jevRequestError": {
-    "description": "Jev optional plugin settings: jevRequestError"
-  },
-  "@jevReconnect": {
-    "description": "Jev optional plugin settings: jevReconnect"
-  },
   "plugins": "Complementos",
   "pluginMarket": "Mercado de complementos",
   "pluginMarketDescription": "Explora y gestiona las funciones opcionales de DingDong.",
   "pluginOpen": "Gestionar",
   "pluginBack": "Volver a complementos",
   "pluginUnavailable": "Los controles no están disponibles. Vuelve a abrir esta ventana desde DingDong.",
-  "jevWebsite": "Sitio oficial",
   "@plugins": {
     "description": "Optional plugin management: plugins"
   },
@@ -4692,9 +4567,6 @@
   },
   "@pluginUnavailable": {
     "description": "Optional plugin management: pluginUnavailable"
-  },
-  "@jevWebsite": {
-    "description": "Optional plugin management: jevWebsite"
   },
   "conversationUsageDetails": "Entrada {input} · Salida {output} · Caché {cached} · Sin caché {nonCached}",
   "@conversationUsageDetails": {

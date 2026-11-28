@@ -1,6 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The PWA/desktop DingDong logo, inset so its artwork stays inside the
-     66dp adaptive-icon safe zone under any launcher mask. -->
-<inset xmlns:android="http://schemas.android.com/apk/res/android"
-    android:drawable="@drawable/dingdong_logo"
-    android:inset="10%" />
+<!-- The DingDong logo on the desktop menu-bar orange. The plate is part of the
+     foreground too: HyperOS draws only this layer in the status bar and
+     fills anything transparent with black. The logo is inset so it stays
+     inside the 66dp adaptive-icon safe zone under any launcher mask. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="@color/launcher_background" />
+        </shape>
+    </item>
+    <item
+        android:bottom="22dp"
+        android:left="22dp"
+        android:right="22dp"
+        android:top="22dp"
+        android:drawable="@drawable/dingdong_logo" />
+</layer-list>

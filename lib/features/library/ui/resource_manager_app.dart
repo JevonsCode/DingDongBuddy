@@ -24,7 +24,6 @@ import 'package:dingdong/features/clipboard/ui/clipboard_view_model.dart';
 import 'package:dingdong/features/issue_center/domain/app_issue.dart';
 import 'package:dingdong/features/issue_center/ui/issue_center_controller.dart';
 import 'package:dingdong/features/issue_center/ui/issue_center_screen.dart';
-import 'package:dingdong/features/jev/ui/jev_plugin_section.dart';
 import 'package:dingdong/features/library/domain/library_share_gateway.dart';
 import 'package:dingdong/features/library/domain/resource_manager_launcher.dart';
 import 'package:dingdong/features/library/ui/library_screen.dart';
@@ -64,7 +63,6 @@ class ResourceManagerApp extends StatefulWidget {
     this.onLoadHostIssues,
     this.readHostClipboardOnly,
     this.onOpenExternalLink,
-    this.jevAction,
     this.screenshotAction,
     this.pluginSettings,
     this.tokenUsageController,
@@ -76,7 +74,6 @@ class ResourceManagerApp extends StatefulWidget {
     super.key,
   });
 
-  final JevAction? jevAction;
   final ScreenshotAction? screenshotAction;
   final SettingsViewModel? pluginSettings;
   final TokenUsageController? tokenUsageController;
@@ -497,7 +494,6 @@ class _ResourceManagerAppState extends State<ResourceManagerApp>
                                 controller: widget.agentAdapterController!,
                               ),
                       ResourceManagerDestination.plugins => PluginsScreen(
-                        jevAction: widget.jevAction,
                         screenshotAction: widget.screenshotAction,
                         selectionViewModel: widget.pluginSettings,
                       ),

@@ -3539,109 +3539,6 @@ class DingDongLocalizationsEn extends DingDongLocalizations {
   }
 
   @override
-  String get jevDescription =>
-      'Fast judgments, classification and scoring for your Agents.';
-
-  @override
-  String get jevBundled => 'Install from DingDong when you need it.';
-
-  @override
-  String get jevInstall => 'Install Jev';
-
-  @override
-  String get jevUninstall => 'Uninstall';
-
-  @override
-  String get jevUninstallHint =>
-      'Uninstall disables new calls and removes the saved key. Usage history is retained. Requests already sent may still be billed.';
-
-  @override
-  String get jevKeyLabel => 'TypeSafe API Key';
-
-  @override
-  String get jevKeySaved => 'Key saved in system secure storage';
-
-  @override
-  String get jevKeyMissing => 'Add your TypeSafe API key to get started';
-
-  @override
-  String get jevSaveKey => 'Save key';
-
-  @override
-  String get jevRemoveKey => 'Remove key';
-
-  @override
-  String get jevEnable => 'Allow paid Jev calls';
-
-  @override
-  String get jevEnableHint =>
-      'Only when an Agent invokes Jev. Supplied text is sent to TypeSafe; the Agent’s main model stays the same.';
-
-  @override
-  String get jevConsole => 'Account & billing';
-
-  @override
-  String get jevVerify => 'Test connection (billable)';
-
-  @override
-  String get jevVerified =>
-      'Real Jev request succeeded; usage has been recorded.';
-
-  @override
-  String get jevRefresh => 'Refresh usage';
-
-  @override
-  String get jevUsageTitle => 'Jev usage';
-
-  @override
-  String get jevUsageHint =>
-      'Only Token usage received by this device’s plugin is counted. Without cache details, the footer keeps the original Jev total. This table keeps the reported input/output counts.';
-
-  @override
-  String get jevToday => 'Today';
-
-  @override
-  String get jevAllTime => 'All time';
-
-  @override
-  String get jevRequests => 'Requests';
-
-  @override
-  String get jevInput => 'Input tokens';
-
-  @override
-  String get jevOutput => 'Output tokens';
-
-  @override
-  String get jevUnknown => 'Requests with unknown usage';
-
-  @override
-  String get jevEmpty => 'No Jev calls recorded yet.';
-
-  @override
-  String get jevRetry => 'Try again';
-
-  @override
-  String get jevStorageError =>
-      'Could not access local secure storage. Retry or check system keychain access.';
-
-  @override
-  String get jevKeyError =>
-      'Enter a complete API key before enabling calls. Saving a new key pauses calls until you enable them again.';
-
-  @override
-  String get jevDisabledError =>
-      'Install Jev, save a key and allow paid calls first.';
-
-  @override
-  String get jevRequestError =>
-      'Jev did not return a valid result. Check the account, key and network. No automatic retry; usage may be unknown.';
-
-  @override
-  String get jevReconnect =>
-      'After installing, reconnect DingDong MCP in your Agent to discover Jev tools.';
-
-  @override
   String get plugins => 'Plugins';
 
   @override
@@ -3660,9 +3557,6 @@ class DingDongLocalizationsEn extends DingDongLocalizations {
   @override
   String get pluginUnavailable =>
       'Plugin controls are unavailable. Reopen this window from DingDong.';
-
-  @override
-  String get jevWebsite => 'Official website';
 
   @override
   String conversationUsageDetails(

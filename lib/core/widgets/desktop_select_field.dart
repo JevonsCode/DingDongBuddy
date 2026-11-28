@@ -25,6 +25,7 @@ class DesktopSelectField<T> extends StatelessWidget {
     this.displayLabel,
     this.menuWidth,
     this.highlighted = false,
+    this.triggerBuilder,
     super.key,
   });
 
@@ -36,6 +37,17 @@ class DesktopSelectField<T> extends StatelessWidget {
   final String? displayLabel;
   final double? menuWidth;
   final bool highlighted;
+
+  /// Replaces the default field button, e.g. with a chip that matches the
+  /// filters next to it. It receives the selected item and whether the menu
+  /// is open, and must call [toggle] when activated.
+  final Widget Function(
+    BuildContext context,
+    DesktopSelectItem<T> selected,
+    bool open,
+    VoidCallback toggle,
+  )?
+  triggerBuilder;
 
   @override
   Widget build(BuildContext context) {
@@ -118,6 +130,23 @@ class DesktopSelectField<T> extends StatelessWidget {
             .toList(growable: false),
         builder:
             (BuildContext context, MenuController controller, Widget? child) {
+              final trigger = triggerBuilder;
+              if (trigger != null) {
+                return Semantics(
+                  enabled: enabled,
+                  expanded: controller.isOpen,
+                  label: semanticLabel,
+                  value: selected.label,
+                  child: trigger(
+                    context,
+                    selected,
+                    controller.isOpen,
+                    () => controller.isOpen
+                        ? controller.close()
+                        : controller.open(),
+                  ),
+                );
+              }
               return Semantics(
                 button: true,
                 enabled: enabled,

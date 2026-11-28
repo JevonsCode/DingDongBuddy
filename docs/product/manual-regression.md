@@ -1,4 +1,15 @@
-# DingDong 1.12.0-beta.1 Manual Regression Checklist
+# DingDong 1.12.0-beta.2 Manual Regression Checklist
+
+## Beta 2 feedback (1.12.0-beta.2)
+
+- With reminders on a paired phone, turn clipboard-only on and off again: the
+  phone keeps its reminder list; only running tasks clear.
+- Expand a long reminder card: icon, repeat count, time and open action stay
+  where they were; the full reply opens below the header row.
+- The source-computer filter in the clipboard popup and manager looks like the
+  other filter chips and still filters by computer.
+- Plugins shows Screenshot and selection tools only; MCP tools/list has no Jev.
+- Verify desktop version 1.12.0-beta.2, build 104, and PWA shell 80.
 
 ## Clipboard-only mode and reminder delivery (1.12.0-beta.1)
 

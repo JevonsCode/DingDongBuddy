@@ -1,12 +1,11 @@
 // THESIS: Optional features have one discoverable home in Resource Manager.
 // OWN-WORLD: Existing neutral desktop surfaces, continuous rows and blue actions.
-// STORY: Find Jev or selection tools, open their controls, choose whether to enable.
+// STORY: Find the screenshot or selection tools, open their controls, choose whether to enable.
 // FIRST VIEWPORT: Plugins heading, two named rows, a Manage action on each row.
 // FORM: Narrow extension of the established resource workspace; no new visual world.
 // FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, and DESIGN.md
 import 'package:dingdong/app/app_localizations.dart';
 import 'package:dingdong/core/widgets/desktop_action_button.dart';
-import 'package:dingdong/features/jev/ui/jev_plugin_section.dart';
 import 'package:dingdong/features/screenshot/domain/screenshot_plugin.dart';
 import 'package:dingdong/features/screenshot/ui/screenshot_plugin_section.dart';
 import 'package:dingdong/features/selection/ui/selection_plugin_section.dart';
@@ -14,17 +13,15 @@ import 'package:dingdong/features/settings/ui/settings_view_model.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
-enum _Plugin { jev, selection, screenshot }
+enum _Plugin { selection, screenshot }
 
 class PluginsScreen extends StatefulWidget {
   const PluginsScreen({
-    this.jevAction,
     this.screenshotAction,
     this.selectionViewModel,
     super.key,
   });
 
-  final JevAction? jevAction;
   final ScreenshotAction? screenshotAction;
   final SettingsViewModel? selectionViewModel;
 
@@ -62,13 +59,6 @@ class _PluginsScreenState extends State<PluginsScreen> {
                   const SizedBox(height: 24),
                   _entry(
                     context,
-                    plugin: _Plugin.jev,
-                    title: 'Jev',
-                    description: l.jevDescription,
-                    icon: Icons.auto_awesome_outlined,
-                  ),
-                  _entry(
-                    context,
                     plugin: _Plugin.screenshot,
                     title: l.screenshotPluginTitle,
                     description: l.screenshotPluginDescription,
@@ -94,11 +84,6 @@ class _PluginsScreenState extends State<PluginsScreen> {
                     onPressed: () => setState(() => _selected = null),
                   ),
                   const SizedBox(height: 24),
-                  if (_selected == _Plugin.jev)
-                    if (widget.jevAction case final action?)
-                      JevPluginSection(action: action)
-                    else
-                      Text(l.pluginUnavailable),
                   if (_selected == _Plugin.selection)
                     if (defaultTargetPlatform != TargetPlatform.macOS &&
                         defaultTargetPlatform != TargetPlatform.windows)

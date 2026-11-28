@@ -3,7 +3,6 @@
 import 'dart:convert';
 import 'package:dingdong/features/agent_api/data/agent_source_identity.dart';
 import 'package:dingdong/features/agent_api/domain/agent_bridge_guidance.dart';
-import 'package:dingdong/features/jev/data/jev_mcp_tools.dart';
 import 'package:dingdong/features/settings/domain/release_update.dart';
 import 'package:dingdong/features/settings/domain/reminder_sounds.dart';
 
@@ -66,7 +65,6 @@ final class McpServer {
           'result': <String, Object?>{
             'tools': [
               ...tools.where((tool) => !omittedTools.contains(tool['name'])),
-              ...await _jevTools(),
             ],
           },
         });
@@ -81,10 +79,7 @@ final class McpServer {
         if (name == null) {
           return _error(id: id, code: -32602, message: 'Tool name is required');
         }
-        if (!<Map<String, Object?>>[
-          ...tools,
-          ...jevMcpTools,
-        ].any((Map<String, Object?> tool) => tool['name'] == name)) {
+        if (!tools.any((Map<String, Object?> tool) => tool['name'] == name)) {
           return _error(id: id, code: -32602, message: 'Unknown tool: $name');
         }
         if (_executor == null) {
@@ -123,20 +118,6 @@ final class McpServer {
       return _error(id: id, code: -32601, message: 'Method not found');
     } on Object {
       return _error(id: null, code: -32700, message: 'Parse error');
-    }
-  }
-
-  Future<List<Map<String, Object?>>> _jevTools() async {
-    try {
-      final executor = _executor;
-      if (executor == null) return [];
-      // Optional Jev discovery must not block the built-in MCP tools.
-      final status = await executor
-          .execute('dingdong_jev_status', {})
-          .timeout(const Duration(seconds: 3));
-      return status['installed'] == true ? jevMcpTools : [];
-    } on Object {
-      return [];
     }
   }
 

@@ -286,25 +286,4 @@ void main() {
       }
     },
   );
-
-  test(
-    'Jev money values are ignored and unknown cache is not treated as zero',
-    () {
-      final result = buildDingDongConversationFooter(
-        items: [
-          {'title': 'Jev', 'type': 'mcp'},
-        ],
-        jevUsage: {
-          'total_tokens': 308,
-          'input_tokens': 300,
-          'output_tokens': 8,
-          'unknown_usage_requests': 0,
-          'estimated_usd': 0.0000126,
-          'is_bill': false,
-        },
-      );
-      expect(result['line'], contains('Jev 308 Token'));
-      expect((result['capsule'] as Map)['tokenUsage'], isNull);
-    },
-  );
 }
