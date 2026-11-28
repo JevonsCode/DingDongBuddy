@@ -341,9 +341,14 @@ void main() {
           of: office,
           matching: find.byType(MenuItemButton),
         );
+        // The filter is a chip like the type filters; its menu keeps a
+        // fixed width so long computer names stay readable.
+        expect(tester.getSize(menuItem).width, 196 - 8);
         expect(
-          tester.getSize(menuItem).width,
-          tester.getSize(filter).width - 8,
+          tester
+              .getSize(find.byKey(const Key('clipboard-computer-filter-chip')))
+              .height,
+          lessThanOrEqualTo(32),
         );
         await tester.tap(office);
         await tester.pumpAndSettle();

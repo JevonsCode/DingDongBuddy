@@ -98,7 +98,6 @@ void main() {
         });
       }
       for (final path in [
-        '/plugins/jev/check',
         '/library',
         '/agent/session',
         '/settings/reminders',

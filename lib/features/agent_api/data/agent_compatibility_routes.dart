@@ -23,7 +23,6 @@ final class AgentCompatibilityRoutes {
     this.loadConversationFooterSymbols,
     this.loadShowConversationTokenUsage,
     this.loadConversationTokenUsage,
-    this.loadJevUsage,
     this.selectBridgeResources,
     DateTime Function()? now,
     Uri? baseUri,
@@ -39,7 +38,6 @@ final class AgentCompatibilityRoutes {
   loadConversationFooterSymbols;
   final Future<bool> Function()? loadShowConversationTokenUsage;
   final ConversationTokenUsageLoader? loadConversationTokenUsage;
-  final JevUsageLoader? loadJevUsage;
   final BridgeResourceSelector? selectBridgeResources;
   final DateTime Function() _now;
   Uri _baseUri;
@@ -62,7 +60,6 @@ final class AgentCompatibilityRoutes {
           loadConversationFooterSymbols: loadConversationFooterSymbols,
           loadShowConversationTokenUsage: loadShowConversationTokenUsage,
           loadConversationTokenUsage: loadConversationTokenUsage,
-          loadJevUsage: loadJevUsage,
           selectBridgeResources: selectBridgeResources,
           now: _now,
         ).respond(

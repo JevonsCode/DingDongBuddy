@@ -353,7 +353,6 @@ Future<ResourceManagerApp> _loadResourceManager(
     settings: settings,
     windowController: windowController,
     initialDestination: initialDestination,
-    jevAction: pluginHost?.jevAction,
     screenshotAction: pluginHost?.screenshotAction,
     pluginSettings: pluginSettings,
     openClipboardCategoriesOnLaunch:

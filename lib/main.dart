@@ -724,13 +724,6 @@ Future<void> main(List<String> arguments) async {
         return null;
       case 'get_clipboard_only':
         return clipboardOnly();
-      case 'settings_jev':
-        if (clipboardOnly()) return {'enabled': false};
-        final values = Map<String, Object?>.from(call.arguments! as Map);
-        return dependencies.jev.manage(
-          values['action']! as String,
-          Map<String, Object?>.from(values['arguments']! as Map),
-        );
       case 'settings_screenshot':
         final values = Map<String, Object?>.from(call.arguments! as Map);
         return screenshotPlugin.manage(

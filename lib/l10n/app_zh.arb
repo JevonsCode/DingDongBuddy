@@ -4544,137 +4544,12 @@
       }
     }
   },
-  "jevDescription": "为 Agent 提供快速判断、分类与评分。",
-  "jevBundled": "随 DingDong 提供，可按需安装。",
-  "jevInstall": "安装 Jev",
-  "jevUninstall": "卸载",
-  "jevUninstallHint": "卸载会停止新调用并移除密钥，保留用量记录。已发出的请求仍可能计费。",
-  "jevKeyLabel": "TypeSafe API Key",
-  "jevKeySaved": "密钥已存入系统安全存储",
-  "jevKeyMissing": "填写 TypeSafe API Key 后即可配置调用",
-  "jevSaveKey": "保存密钥",
-  "jevRemoveKey": "移除密钥",
-  "jevEnable": "允许 Jev 计费调用",
-  "jevEnableHint": "仅在 Agent 调用 Jev 时发送请求；相关文本会发送至 TypeSafe，Agent 主模型保持原样。",
-  "jevConsole": "账号与账单",
-  "jevVerify": "验证连接（计费）",
-  "jevVerified": "Jev 真实请求成功，用量已记录。",
-  "jevRefresh": "刷新用量",
-  "jevUsageTitle": "Jev 独立用量",
-  "jevUsageHint": "仅统计本机插件收到的 Token 用量。缺少缓存明细时，页脚保留原来的 Jev 总 Token；本表保留已上报的输入、输出用量。",
-  "jevToday": "今日",
-  "jevAllTime": "累计",
-  "jevRequests": "请求次数",
-  "jevInput": "输入 Token",
-  "jevOutput": "输出 Token",
-  "jevUnknown": "用量未知的请求",
-  "jevEmpty": "尚无 Jev 调用记录。",
-  "jevRetry": "重试",
-  "jevStorageError": "无法访问本机安全存储，请重试或检查系统钥匙串访问权限。",
-  "jevKeyError": "请填写完整的 API Key。保存新密钥后会暂停调用，需重新开启。",
-  "jevDisabledError": "请先安装 Jev、保存密钥并允许计费调用。",
-  "jevRequestError": "Jev 未返回有效结果，请检查账号、密钥及网络。没有自动重试，本次用量可能未知。",
-  "jevReconnect": "安装后，在 Agent 中重连 DingDong MCP 以发现 Jev 工具。",
-  "@jevDescription": {
-    "description": "Jev optional plugin settings: jevDescription"
-  },
-  "@jevBundled": {
-    "description": "Jev optional plugin settings: jevBundled"
-  },
-  "@jevInstall": {
-    "description": "Jev optional plugin settings: jevInstall"
-  },
-  "@jevUninstall": {
-    "description": "Jev optional plugin settings: jevUninstall"
-  },
-  "@jevUninstallHint": {
-    "description": "Jev optional plugin settings: jevUninstallHint"
-  },
-  "@jevKeyLabel": {
-    "description": "Jev optional plugin settings: jevKeyLabel"
-  },
-  "@jevKeySaved": {
-    "description": "Jev optional plugin settings: jevKeySaved"
-  },
-  "@jevKeyMissing": {
-    "description": "Jev optional plugin settings: jevKeyMissing"
-  },
-  "@jevSaveKey": {
-    "description": "Jev optional plugin settings: jevSaveKey"
-  },
-  "@jevRemoveKey": {
-    "description": "Jev optional plugin settings: jevRemoveKey"
-  },
-  "@jevEnable": {
-    "description": "Jev optional plugin settings: jevEnable"
-  },
-  "@jevEnableHint": {
-    "description": "Jev optional plugin settings: jevEnableHint"
-  },
-  "@jevConsole": {
-    "description": "Jev optional plugin settings: jevConsole"
-  },
-  "@jevVerify": {
-    "description": "Jev optional plugin settings: jevVerify"
-  },
-  "@jevVerified": {
-    "description": "Jev optional plugin settings: jevVerified"
-  },
-  "@jevRefresh": {
-    "description": "Jev optional plugin settings: jevRefresh"
-  },
-  "@jevUsageTitle": {
-    "description": "Jev optional plugin settings: jevUsageTitle"
-  },
-  "@jevUsageHint": {
-    "description": "Jev optional plugin settings: jevUsageHint"
-  },
-  "@jevToday": {
-    "description": "Jev optional plugin settings: jevToday"
-  },
-  "@jevAllTime": {
-    "description": "Jev optional plugin settings: jevAllTime"
-  },
-  "@jevRequests": {
-    "description": "Jev optional plugin settings: jevRequests"
-  },
-  "@jevInput": {
-    "description": "Jev optional plugin settings: jevInput"
-  },
-  "@jevOutput": {
-    "description": "Jev optional plugin settings: jevOutput"
-  },
-  "@jevUnknown": {
-    "description": "Jev optional plugin settings: jevUnknown"
-  },
-  "@jevEmpty": {
-    "description": "Jev optional plugin settings: jevEmpty"
-  },
-  "@jevRetry": {
-    "description": "Jev optional plugin settings: jevRetry"
-  },
-  "@jevStorageError": {
-    "description": "Jev optional plugin settings: jevStorageError"
-  },
-  "@jevKeyError": {
-    "description": "Jev optional plugin settings: jevKeyError"
-  },
-  "@jevDisabledError": {
-    "description": "Jev optional plugin settings: jevDisabledError"
-  },
-  "@jevRequestError": {
-    "description": "Jev optional plugin settings: jevRequestError"
-  },
-  "@jevReconnect": {
-    "description": "Jev optional plugin settings: jevReconnect"
-  },
   "plugins": "插件",
   "pluginMarket": "插件市场",
   "pluginMarketDescription": "按需选择和管理 DingDong 的扩展功能。",
   "pluginOpen": "管理",
   "pluginBack": "返回插件",
   "pluginUnavailable": "暂时无法加载插件，请从 DingDong 重新打开此窗口。",
-  "jevWebsite": "官方网站",
   "@plugins": {
     "description": "Optional plugin management: plugins"
   },
@@ -4692,9 +4567,6 @@
   },
   "@pluginUnavailable": {
     "description": "Optional plugin management: pluginUnavailable"
-  },
-  "@jevWebsite": {
-    "description": "Optional plugin management: jevWebsite"
   },
   "conversationUsageDetails": "输入 {input} · 输出 {output} · 命中缓存 {cached} · 非缓存 {nonCached}",
   "@conversationUsageDetails": {

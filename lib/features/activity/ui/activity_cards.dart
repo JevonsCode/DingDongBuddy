@@ -242,184 +242,199 @@ class _AgentActivityCardState extends State<_AgentActivityCard>
                           ),
                         ],
                 ),
-                child: Row(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: <Widget>[
-                    Tooltip(
-                      message: reminderDescription(context, reminder),
-                      child: ActivityReminderTint(
-                        colors: reminderColors,
-                        child: PopupSymbolIcon(
-                          'today',
-                          size: 18,
-                          color: reminderColor ?? PopupStyle.of(context).accent,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 9),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          Row(
-                            children: <Widget>[
-                              Expanded(
-                                child: Text(
-                                  widget.activity.source,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: PopupStyle.of(context).textPrimary,
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 3),
-                          Row(
-                            children: <Widget>[
-                              Expanded(
-                                child: Text(
-                                  widget.activity.message,
-                                  key: Key(
-                                    'activity-message-${widget.activity.id}',
-                                  ),
-                                  maxLines: _expanded ? null : 1,
-                                  overflow: _expanded
-                                      ? TextOverflow.visible
-                                      : TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: PopupStyle.of(context).textSecondary,
-                                    fontSize: 10,
-                                  ),
-                                ),
-                              ),
-                              if (_fullMessage != null)
-                                _ActivityExpandButton(
-                                  key: Key(
-                                    'activity-expand-${widget.activity.id}',
-                                  ),
-                                  expanded: _expanded,
-                                  onPressed: () =>
-                                      setState(() => _expanded = !_expanded),
-                                ),
-                            ],
-                          ),
-                          if (_expanded && _fullMessage != null) ...<Widget>[
-                            const SizedBox(height: 5),
-                            ConstrainedBox(
-                              constraints: const BoxConstraints(maxHeight: 180),
-                              child: SingleChildScrollView(
-                                child: SelectableText(
-                                  _fullMessage!,
-                                  key: Key(
-                                    'activity-full-message-${widget.activity.id}',
-                                  ),
-                                  style: TextStyle(
-                                    color: PopupStyle.of(context).textPrimary,
-                                    fontSize: 10,
-                                    height: 1.4,
-                                  ),
-                                ),
-                              ),
+                    // The header row keeps its collapsed layout; the whole
+                    // reply opens below it, under the text column.
+                    Row(
+                      children: <Widget>[
+                        Tooltip(
+                          message: reminderDescription(context, reminder),
+                          child: ActivityReminderTint(
+                            colors: reminderColors,
+                            child: PopupSymbolIcon(
+                              'today',
+                              size: 18,
+                              color:
+                                  reminderColor ??
+                                  PopupStyle.of(context).accent,
                             ),
-                          ],
-                        ],
-                      ),
-                    ),
-                    if (showRecentCount) ...<Widget>[
-                      const SizedBox(width: 5),
-                      SizedBox(
-                        height: 32,
-                        child: Align(
-                          alignment: Alignment.bottomCenter,
-                          child: Tooltip(
-                            message:
-                                widget.showConversationTokenUsage &&
-                                    widget.activity.tokenUsage != null
-                                ? conversationUsageTooltip(
-                                    context.l10n,
-                                    widget.activity.repeatCount,
-                                    widget.activity.tokenUsage!,
-                                  )
-                                : context.l10n
-                                      .repeatcountNotificationsForThisConversation(
-                                        widget.activity.repeatCount,
+                          ),
+                        ),
+                        const SizedBox(width: 9),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Row(
+                                children: <Widget>[
+                                  Expanded(
+                                    child: Text(
+                                      widget.activity.source,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: PopupStyle.of(
+                                          context,
+                                        ).textPrimary,
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
                                       ),
-                            child: ActivityRepeatCount(
-                              key: Key(
-                                'activity-repeat-count-${widget.activity.id}',
+                                    ),
+                                  ),
+                                ],
                               ),
-                              count: recentCount,
-                              label: recentCount > 99 ? '99+' : '+$recentCount',
-                              foregroundColor: PopupStyle.of(
-                                context,
-                              ).activityUnread.withValues(alpha: 0.58),
-                              verticalOffset: 0.5,
+                              const SizedBox(height: 3),
+                              Row(
+                                children: <Widget>[
+                                  Expanded(
+                                    child: Text(
+                                      widget.activity.message,
+                                      key: Key(
+                                        'activity-message-${widget.activity.id}',
+                                      ),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: PopupStyle.of(
+                                          context,
+                                        ).textSecondary,
+                                        fontSize: 10,
+                                      ),
+                                    ),
+                                  ),
+                                  if (_fullMessage != null)
+                                    _ActivityExpandButton(
+                                      key: Key(
+                                        'activity-expand-${widget.activity.id}',
+                                      ),
+                                      expanded: _expanded,
+                                      onPressed: () => setState(
+                                        () => _expanded = !_expanded,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                        if (showRecentCount) ...<Widget>[
+                          const SizedBox(width: 5),
+                          SizedBox(
+                            height: 32,
+                            child: Align(
+                              alignment: Alignment.bottomCenter,
+                              child: Tooltip(
+                                message:
+                                    widget.showConversationTokenUsage &&
+                                        widget.activity.tokenUsage != null
+                                    ? conversationUsageTooltip(
+                                        context.l10n,
+                                        widget.activity.repeatCount,
+                                        widget.activity.tokenUsage!,
+                                      )
+                                    : context.l10n
+                                          .repeatcountNotificationsForThisConversation(
+                                            widget.activity.repeatCount,
+                                          ),
+                                child: ActivityRepeatCount(
+                                  key: Key(
+                                    'activity-repeat-count-${widget.activity.id}',
+                                  ),
+                                  count: recentCount,
+                                  label: recentCount > 99
+                                      ? '99+'
+                                      : '+$recentCount',
+                                  foregroundColor: PopupStyle.of(
+                                    context,
+                                  ).activityUnread.withValues(alpha: 0.58),
+                                  verticalOffset: 0.5,
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                        ],
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(minWidth: 52),
+                          child: Text(
+                            timestamp,
+                            key: Key(
+                              'activity-completed-time-${widget.activity.id}',
+                            ),
+                            maxLines: 2,
+                            softWrap: false,
+                            textAlign: TextAlign.end,
+                            overflow: TextOverflow.clip,
+                            style: TextStyle(
+                              color: PopupStyle.of(context).textSecondary,
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: <FontFeature>[
+                                FontFeature.tabularFigures(),
+                              ],
                             ),
                           ),
                         ),
-                      ),
-                      const SizedBox(width: 5),
-                    ],
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(minWidth: 52),
-                      child: Text(
-                        timestamp,
-                        key: Key(
-                          'activity-completed-time-${widget.activity.id}',
-                        ),
-                        maxLines: 2,
-                        softWrap: false,
-                        textAlign: TextAlign.end,
-                        overflow: TextOverflow.clip,
-                        style: TextStyle(
-                          color: PopupStyle.of(context).textSecondary,
-                          fontSize: 10,
-                          fontWeight: FontWeight.w600,
-                          fontFeatures: <FontFeature>[
-                            FontFeature.tabularFigures(),
-                          ],
-                        ),
-                      ),
+                        if (widget.isSubagent) ...<Widget>[
+                          const SizedBox(width: 7),
+                          AgentSubagentBadge(
+                            key: Key('activity-subagent-${widget.activity.id}'),
+                            compact: true,
+                          ),
+                        ] else if (widget.onTap != null) ...<Widget>[
+                          const SizedBox(width: 7),
+                          Tooltip(
+                            message: widget.activity.opened
+                                ? context.l10n.agentConversationAlreadyOpened
+                                : context.l10n.openAgentConversation,
+                            child: Icon(
+                              Icons.open_in_new_rounded,
+                              key: Key('activity-open-conversation'),
+                              size: 13,
+                              color: widget.activity.opened
+                                  ? openedForeground
+                                  : PopupStyle.of(context).textSecondary,
+                            ),
+                          ),
+                        ] else if (widget.activity.conversationTarget !=
+                            null) ...<Widget>[
+                          const SizedBox(width: 7),
+                          AgentUnknownConversationIcon(
+                            key: Key(
+                              'activity-unknown-conversation-${widget.activity.id}',
+                            ),
+                            compact: true,
+                          ),
+                        ] else
+                          SizedBox(
+                            key: Key(
+                              'activity-open-conversation-placeholder-${widget.activity.id}',
+                            ),
+                            width: 20,
+                          ),
+                      ],
                     ),
-                    if (widget.isSubagent) ...<Widget>[
-                      const SizedBox(width: 7),
-                      AgentSubagentBadge(
-                        key: Key('activity-subagent-${widget.activity.id}'),
-                        compact: true,
-                      ),
-                    ] else if (widget.onTap != null) ...<Widget>[
-                      const SizedBox(width: 7),
-                      Tooltip(
-                        message: widget.activity.opened
-                            ? context.l10n.agentConversationAlreadyOpened
-                            : context.l10n.openAgentConversation,
-                        child: Icon(
-                          Icons.open_in_new_rounded,
-                          key: Key('activity-open-conversation'),
-                          size: 13,
-                          color: widget.activity.opened
-                              ? openedForeground
-                              : PopupStyle.of(context).textSecondary,
+                    if (_expanded && _fullMessage != null)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 27, top: 6),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxHeight: 180),
+                          child: SingleChildScrollView(
+                            child: SelectableText(
+                              _fullMessage!,
+                              key: Key(
+                                'activity-full-message-${widget.activity.id}',
+                              ),
+                              style: TextStyle(
+                                color: PopupStyle.of(context).textPrimary,
+                                fontSize: 10,
+                                height: 1.4,
+                              ),
+                            ),
+                          ),
                         ),
-                      ),
-                    ] else if (widget.activity.conversationTarget !=
-                        null) ...<Widget>[
-                      const SizedBox(width: 7),
-                      AgentUnknownConversationIcon(
-                        key: Key(
-                          'activity-unknown-conversation-${widget.activity.id}',
-                        ),
-                        compact: true,
-                      ),
-                    ] else
-                      SizedBox(
-                        key: Key(
-                          'activity-open-conversation-placeholder-${widget.activity.id}',
-                        ),
-                        width: 20,
                       ),
                   ],
                 ),

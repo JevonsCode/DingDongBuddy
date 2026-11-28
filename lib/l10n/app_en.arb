@@ -4544,137 +4544,12 @@
       }
     }
   },
-  "jevDescription": "Fast judgments, classification and scoring for your Agents.",
-  "@jevDescription": {
-    "description": "Jev optional plugin settings: jevDescription"
-  },
-  "jevBundled": "Install from DingDong when you need it.",
-  "@jevBundled": {
-    "description": "Jev optional plugin settings: jevBundled"
-  },
-  "jevInstall": "Install Jev",
-  "@jevInstall": {
-    "description": "Jev optional plugin settings: jevInstall"
-  },
-  "jevUninstall": "Uninstall",
-  "@jevUninstall": {
-    "description": "Jev optional plugin settings: jevUninstall"
-  },
-  "jevUninstallHint": "Uninstall disables new calls and removes the saved key. Usage history is retained. Requests already sent may still be billed.",
-  "@jevUninstallHint": {
-    "description": "Jev optional plugin settings: jevUninstallHint"
-  },
-  "jevKeyLabel": "TypeSafe API Key",
-  "@jevKeyLabel": {
-    "description": "Jev optional plugin settings: jevKeyLabel"
-  },
-  "jevKeySaved": "Key saved in system secure storage",
-  "@jevKeySaved": {
-    "description": "Jev optional plugin settings: jevKeySaved"
-  },
-  "jevKeyMissing": "Add your TypeSafe API key to get started",
-  "@jevKeyMissing": {
-    "description": "Jev optional plugin settings: jevKeyMissing"
-  },
-  "jevSaveKey": "Save key",
-  "@jevSaveKey": {
-    "description": "Jev optional plugin settings: jevSaveKey"
-  },
-  "jevRemoveKey": "Remove key",
-  "@jevRemoveKey": {
-    "description": "Jev optional plugin settings: jevRemoveKey"
-  },
-  "jevEnable": "Allow paid Jev calls",
-  "@jevEnable": {
-    "description": "Jev optional plugin settings: jevEnable"
-  },
-  "jevEnableHint": "Only when an Agent invokes Jev. Supplied text is sent to TypeSafe; the Agent’s main model stays the same.",
-  "@jevEnableHint": {
-    "description": "Jev optional plugin settings: jevEnableHint"
-  },
-  "jevConsole": "Account & billing",
-  "@jevConsole": {
-    "description": "Jev optional plugin settings: jevConsole"
-  },
-  "jevVerify": "Test connection (billable)",
-  "@jevVerify": {
-    "description": "Jev optional plugin settings: jevVerify"
-  },
-  "jevVerified": "Real Jev request succeeded; usage has been recorded.",
-  "@jevVerified": {
-    "description": "Jev optional plugin settings: jevVerified"
-  },
-  "jevRefresh": "Refresh usage",
-  "@jevRefresh": {
-    "description": "Jev optional plugin settings: jevRefresh"
-  },
-  "jevUsageTitle": "Jev usage",
-  "@jevUsageTitle": {
-    "description": "Jev optional plugin settings: jevUsageTitle"
-  },
-  "jevUsageHint": "Only Token usage received by this device’s plugin is counted. Without cache details, the footer keeps the original Jev total. This table keeps the reported input/output counts.",
-  "@jevUsageHint": {
-    "description": "Jev optional plugin settings: jevUsageHint"
-  },
-  "jevToday": "Today",
-  "@jevToday": {
-    "description": "Jev optional plugin settings: jevToday"
-  },
-  "jevAllTime": "All time",
-  "@jevAllTime": {
-    "description": "Jev optional plugin settings: jevAllTime"
-  },
-  "jevRequests": "Requests",
-  "@jevRequests": {
-    "description": "Jev optional plugin settings: jevRequests"
-  },
-  "jevInput": "Input tokens",
-  "@jevInput": {
-    "description": "Jev optional plugin settings: jevInput"
-  },
-  "jevOutput": "Output tokens",
-  "@jevOutput": {
-    "description": "Jev optional plugin settings: jevOutput"
-  },
-  "jevUnknown": "Requests with unknown usage",
-  "@jevUnknown": {
-    "description": "Jev optional plugin settings: jevUnknown"
-  },
-  "jevEmpty": "No Jev calls recorded yet.",
-  "@jevEmpty": {
-    "description": "Jev optional plugin settings: jevEmpty"
-  },
-  "jevRetry": "Try again",
-  "@jevRetry": {
-    "description": "Jev optional plugin settings: jevRetry"
-  },
-  "jevStorageError": "Could not access local secure storage. Retry or check system keychain access.",
-  "@jevStorageError": {
-    "description": "Jev optional plugin settings: jevStorageError"
-  },
-  "jevKeyError": "Enter a complete API key before enabling calls. Saving a new key pauses calls until you enable them again.",
-  "@jevKeyError": {
-    "description": "Jev optional plugin settings: jevKeyError"
-  },
-  "jevDisabledError": "Install Jev, save a key and allow paid calls first.",
-  "@jevDisabledError": {
-    "description": "Jev optional plugin settings: jevDisabledError"
-  },
-  "jevRequestError": "Jev did not return a valid result. Check the account, key and network. No automatic retry; usage may be unknown.",
-  "@jevRequestError": {
-    "description": "Jev optional plugin settings: jevRequestError"
-  },
-  "jevReconnect": "After installing, reconnect DingDong MCP in your Agent to discover Jev tools.",
-  "@jevReconnect": {
-    "description": "Jev optional plugin settings: jevReconnect"
-  },
   "plugins": "Plugins",
   "pluginMarket": "Plugin market",
   "pluginMarketDescription": "Browse and manage optional DingDong features.",
   "pluginOpen": "Manage",
   "pluginBack": "Back to plugins",
   "pluginUnavailable": "Plugin controls are unavailable. Reopen this window from DingDong.",
-  "jevWebsite": "Official website",
   "@plugins": {
     "description": "Optional plugin management: plugins"
   },
@@ -4692,9 +4567,6 @@
   },
   "@pluginUnavailable": {
     "description": "Optional plugin management: pluginUnavailable"
-  },
-  "@jevWebsite": {
-    "description": "Optional plugin management: jevWebsite"
   },
   "conversationUsageDetails": "Input {input} · Output {output} · Cache hits {cached} · Non-cached {nonCached}",
   "@conversationUsageDetails": {

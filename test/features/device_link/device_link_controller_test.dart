@@ -2214,9 +2214,23 @@ void main() {
   );
 
   test(
-    'clipboard-only mode clears the Agent list on connected phones',
+    'clipboard-only mode clears running tasks but keeps phone reminders',
     () async {
-      final _Harness harness = await _connectedHarness(autoSend: false);
+      final _Harness harness = await _connectedHarness(
+        autoSend: false,
+        agentStateProvider: () => (
+          activities: <AgentActivity>[
+            AgentActivity(
+              id: 'kept',
+              source: 'Codex',
+              message: '之前的提醒',
+              completedAt: DateTime.utc(2026, 11, 28, 8),
+              unseen: true,
+            ),
+          ],
+          activeRuns: <AgentTaskRun>[],
+        ),
+      );
       addTearDown(harness.dispose);
 
       await harness.controller.clearAgentState();
@@ -2225,7 +2239,10 @@ void main() {
         (Map<String, Object?> m) => m['type'] == 'agent.state',
       );
       expect(state['running'], isEmpty);
-      expect(state['completed'], isEmpty);
+      expect(
+        (state['completed']! as List).map((Object? e) => (e! as Map)['id']),
+        <String>['kept'],
+      );
     },
   );
 
