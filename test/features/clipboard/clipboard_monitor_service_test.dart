@@ -78,6 +78,65 @@ void main() {
   );
 
   test(
+    'an empty read is retried until a late screenshot write lands',
+    () async {
+      final source = _FakeClipboardChangeSource();
+      final gateway = _MutableClipboardGateway();
+      final store = InMemoryClipboardStore();
+      final monitor = ClipboardMonitorService(
+        source: source,
+        captureService: ClipboardCaptureService(
+          gateway: gateway,
+          store: store,
+          idGenerator: () => 'late-write',
+        ),
+        emptyReadRetryDelays: const <Duration>[
+          Duration(milliseconds: 5),
+          Duration(milliseconds: 5),
+          Duration(milliseconds: 5),
+        ],
+      );
+      await monitor.start();
+      // The tool cleared the pasteboard; its data is not written yet.
+      source.emit();
+      await Future<void>.delayed(Duration.zero);
+      expect(store.list(limit: 10), isEmpty);
+      gateway.text = 'written after the change notification';
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      expect(
+        store.list(limit: 10).single.content,
+        'written after the change notification',
+      );
+      final readsAfterCapture = gateway.reads;
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(gateway.reads, readsAfterCapture, reason: 'Stop once captured.');
+      await monitor.stop();
+    },
+  );
+
+  test('empty-read retries stop after the configured attempts', () async {
+    final source = _FakeClipboardChangeSource();
+    final gateway = _MutableClipboardGateway();
+    final monitor = ClipboardMonitorService(
+      source: source,
+      captureService: ClipboardCaptureService(
+        gateway: gateway,
+        store: InMemoryClipboardStore(),
+      ),
+      emptyReadRetryDelays: const <Duration>[
+        Duration(milliseconds: 2),
+        Duration(milliseconds: 2),
+      ],
+    );
+    await monitor.start();
+    source.emit();
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(gateway.reads, 3);
+    await monitor.stop();
+  });
+
+  test(
     'monitor captures one record for each platform change while running',
     () async {
       final _FakeClipboardChangeSource source = _FakeClipboardChangeSource();

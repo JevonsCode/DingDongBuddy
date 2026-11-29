@@ -20,13 +20,26 @@ final class ClipboardMonitorService implements ClipboardMonitoring {
     required ClipboardChangeSource source,
     required ClipboardCaptureService captureService,
     void Function()? onCopyDetected,
+    List<Duration> emptyReadRetryDelays = defaultEmptyReadRetryDelays,
   }) : _source = source,
        _captureService = captureService,
-       _onCopyDetected = onCopyDetected;
+       _onCopyDetected = onCopyDetected,
+       _emptyReadRetryDelays = emptyReadRetryDelays;
+
+  /// Screenshot tools may clear the pasteboard and write the encoded image
+  /// later without another change notification, so empty reads are retried.
+  static const List<Duration> defaultEmptyReadRetryDelays = <Duration>[
+    Duration(milliseconds: 150),
+    Duration(milliseconds: 350),
+    Duration(milliseconds: 750),
+    Duration(milliseconds: 1500),
+    Duration(milliseconds: 3000),
+  ];
 
   final ClipboardChangeSource _source;
   final ClipboardCaptureService _captureService;
   final void Function()? _onCopyDetected;
+  final List<Duration> _emptyReadRetryDelays;
   StreamSubscription<void>? _subscription;
   bool _capturing = false;
   bool _capturePending = false;
@@ -66,7 +79,13 @@ final class ClipboardMonitorService implements ClipboardMonitoring {
       // Read again when a newer change arrived instead of dropping it forever.
       while (isRunning && _capturePending) {
         _capturePending = false;
-        await _captureService.capture();
+        var record = await _captureService.capture();
+        for (final Duration delay in _emptyReadRetryDelays) {
+          if (record != null || !isRunning || _capturePending) break;
+          await Future<void>.delayed(delay);
+          if (!isRunning || _capturePending) break;
+          record = await _captureService.capture();
+        }
       }
     } finally {
       _capturing = false;
