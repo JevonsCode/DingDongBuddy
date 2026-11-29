@@ -1,4 +1,12 @@
-# DingDong 1.12.0-beta.2 Manual Regression Checklist
+# DingDong 1.12.0-beta.3 Manual Regression Checklist
+
+## Beta 3 (1.12.0-beta.3)
+
+- Take ten Lark screenshots and ten macOS ⌃⇧⌘4 screenshots to the clipboard;
+  each one appears in clipboard history.
+- A tool that clears the clipboard and writes the image up to 3 s later is
+  still captured; a newer copy during that wait wins.
+- Verify desktop version 1.12.0-beta.3, build 105, and PWA shell 81.
 
 ## Beta 2 feedback (1.12.0-beta.2)
 

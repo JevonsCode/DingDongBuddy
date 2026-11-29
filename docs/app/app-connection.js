@@ -1,12 +1,12 @@
 import {
   relayConnectionWasReplaced,
   shouldReconnectRelay,
-} from "./connection-policy.js?shell=80";
-import { pairingsMatch } from "./pairing-state.js?shell=80";
+} from "./connection-policy.js?shell=81";
+import { pairingsMatch } from "./pairing-state.js?shell=81";
 import {
   agentNotificationKinds,
   wantsAgentNotifications,
-} from "./notification-policy.js?shell=80";
+} from "./notification-policy.js?shell=81";
 import {
   encodedEnvelopeByteLength,
   encodeRelayFrame,
@@ -15,7 +15,7 @@ import {
   openEnvelope,
   relayFrameByteLength,
   sealEnvelope,
-} from "./app-codecs.js?shell=80";
+} from "./app-codecs.js?shell=81";
 
 // Encrypted relay/WebRTC lifecycle and ordered inbound message dispatch.
 export const maximumQueuedInboundEntries = 256;
