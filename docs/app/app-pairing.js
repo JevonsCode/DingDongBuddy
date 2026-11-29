@@ -1,10 +1,10 @@
-import { parseContentTabLaunch } from "./content-navigation.js?shell=80";
-import { base64UrlDecode } from "./app-codecs.js?shell=80";
+import { parseContentTabLaunch } from "./content-navigation.js?shell=81";
+import { base64UrlDecode } from "./app-codecs.js?shell=81";
 import {
   extractPairingFragment,
   isScannedPairing,
   pairingsMatch,
-} from "./pairing-state.js?shell=80";
+} from "./pairing-state.js?shell=81";
 
 // QR launch capture, multi-device replacement, and explicit pairing confirmation.
 export function createPairingController({

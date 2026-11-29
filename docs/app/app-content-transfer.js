@@ -2,11 +2,11 @@ import {
   base64UrlDecode,
   bytesToBase64,
   utf8ByteLength,
-} from "./app-codecs.js?shell=80";
-import { formatBytes, validDate } from "./app-formatters.js?shell=80";
+} from "./app-codecs.js?shell=81";
+import { formatBytes, validDate } from "./app-formatters.js?shell=81";
 
-import { createFileActions } from "./app-file-actions.js?shell=80";
-import { createResumableTransfers } from './resumable-transfer.js?shell=80';
+import { createFileActions } from "./app-file-actions.js?shell=81";
+import { createResumableTransfers } from './resumable-transfer.js?shell=81';
 
 // Bounded clipboard/file transfer plus in-memory Agent feed reconciliation.
 export function createContentTransferController({

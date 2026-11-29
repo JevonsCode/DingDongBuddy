@@ -7,7 +7,7 @@ import {
 } from "./discovery.js";
 import webPush from "web-push";
 
-const serviceVersion = "1.12.0-beta.2";
+const serviceVersion = "1.12.0-beta.3";
 const rateLimitsPerMinute = new Map([
   ["invite-host", 8],
   ["invite-peer", 15],
