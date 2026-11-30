@@ -1,4 +1,4 @@
-import { formatTime } from "./app-formatters.js?shell=81";
+import { formatTime } from "./app-formatters.js?shell=82";
 
 export const downloadHistoryKey = "dingdong.download-history.v1";
 const maximumHistoryEntries = 300;

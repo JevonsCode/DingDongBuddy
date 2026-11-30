@@ -1,5 +1,7 @@
-# DingDong 1.12.0-beta.3
+# DingDong 1.12.0
 
+- Clipboard image history shows thumbnails. Open an item to preview the image at its original proportions and see its file path.
+- Recent notifications now default to one row per reminder. Each row shows its type and can be read independently. Retries of an identified delivery appear once.
 - Clipboard-only mode: keep clipboard history, search, quick paste and sharing with paired devices while Agent features step aside. Agent reminders stay silent on the computer and on phones; switching back restores your previous reminder settings.
 - Phones can choose which reminders to receive (finished, or needs you) and show for each kind whether it will actually ring, including when the computer does not send it.
 - Reminders say what the Agent needs first and expand to the full message on phones and on the computer.
@@ -16,8 +18,10 @@
 
 ---
 
-# DingDong 1.12.0-beta.3 测试版
+# DingDong 1.12.0 正式版
 
+- 剪贴板图片列表新增缩略图，点开可按原比例预览图片并查看文件路径。
+- 最近通知默认逐条显示完成提醒、待处理事项和自定义提醒。每条显示提醒类型，可单独标为已读；重复投递的同一事件只显示一次。
 - 仅剪贴板模式：保留剪贴板历史、搜索、快捷粘贴和跨设备分享，Agent 相关功能暂时收起。电脑和手机上的 Agent 提醒都会静音；切回后恢复原有提醒设置。
 - 手机可以分别选择接收「完成」和「需要你处理」两类提醒，并显示每一类是否真的会响铃，包括电脑端未推送的情况。
 - 提醒先写 Agent 需要你做什么，在手机和电脑上都可以展开查看全文。
@@ -34,8 +38,10 @@
 
 ---
 
-# DingDong 1.12.0-beta.3 beta
+# DingDong 1.12.0 estable
 
+- El historial del portapapeles muestra miniaturas. Abre una imagen para verla con sus proporciones originales y consultar la ruta del archivo.
+- Por defecto, cada aviso aparece en su propia fila con su tipo y se puede marcar como leído por separado. Los reintentos de una misma entrega identificada aparecen una sola vez.
 - Modo solo portapapeles: conserva el historial, la búsqueda, el pegado rápido y el uso compartido con dispositivos vinculados mientras se apartan las funciones de Agents. Los avisos de Agents se silencian en el equipo y en los teléfonos; al volver se recupera tu configuración de avisos.
 - Los teléfonos pueden elegir qué avisos recibir (terminado o te necesita) y muestran para cada tipo si sonará de verdad, también cuando el equipo no lo envía.
 - Los avisos dicen primero qué necesita el Agent y se amplían al mensaje completo en el teléfono y en el equipo.

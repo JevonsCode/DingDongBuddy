@@ -79,7 +79,9 @@ class _ActivityScreenState extends State<ActivityScreen> {
         if (widget.windowVisible != null) widget.windowVisible!,
       ]),
       builder: (BuildContext context, Widget? child) {
-        _scheduleSeenAcknowledgement();
+        if (widget.activityController.groupRepeatedAgentSessions) {
+          _scheduleSeenAcknowledgement();
+        }
         final feed = RecentAgentFeed(
           controller: widget.activityController,
           visible: _windowIsVisible,
@@ -220,12 +222,20 @@ class _ActivityScreenState extends State<ActivityScreen> {
             return _AgentActivityCard(
               key: ValueKey<String>(activity.id),
               activity: activity,
-              isNewThisVisit: isNewThisVisit,
+              isNewThisVisit:
+                  widget.activityController.groupRepeatedAgentSessions
+                  ? isNewThisVisit
+                  : activity.unseen,
               now: (widget.now ?? DateTime.now)(),
               isSubagent: isSubagent,
               showConversationTokenUsage:
                   widget.settingsViewModel.settings.showConversationTokenUsage,
               onTap: _conversationTap(context, activity),
+              onRead:
+                  activity.unseen &&
+                      !widget.activityController.groupRepeatedAgentSessions
+                  ? () => widget.activityController.markOpened(activity)
+                  : null,
               animate:
                   activity.unseen && widget.activityController.revealActive,
             );

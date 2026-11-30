@@ -31,7 +31,7 @@ DingDong 是一个免费开源的桌面小伙伴，帮你整理内容、用好�
 - **数字老实。** 读不到就是未知，不完整的标 `≥`；`*` 只表示用过，不表示成功。
 - **键盘优先。** 每个页面、列表和筛选都能用键盘完成。
 
-**DingDong 1.11.6（构建 89）** 统一动态与剪贴板的回到顶部按钮，并统一列表多选控件。
+**DingDong 1.12.0（构建 106）** 新增剪贴板图片预览，最近通知默认逐条显示，可单独标为已读。
 
 配置方式和数据边界见 [AI+ 使用说明](docs/product/ai-companion.md)，完整入口见[使用文档](docs/product/README.md)。
 
@@ -250,11 +250,11 @@ Android Chrome 链路已经完成包括后台通知在内的端到端实测。iP
 [INSTALL_WITH_AGENT.md](INSTALL_WITH_AGENT.md)。它安装官方 Release，不会克隆
 或编译仓库。
 
-已发布的稳定安装包 · 1.11.6：
+已发布的稳定安装包 · 1.12.0：
 
-- [macOS · Apple 芯片 · 1.11.6](https://github.com/JevonsCode/DingDongBuddy/releases/download/v1.11.6/DingDong-1.11.6-macos-arm64.dmg)
-- [macOS · Intel · 1.11.6](https://github.com/JevonsCode/DingDongBuddy/releases/download/v1.11.6/DingDong-1.11.6-macos-x64.dmg)
-- [Windows x64 · 1.11.6](https://github.com/JevonsCode/DingDongBuddy/releases/download/v1.11.6/DingDong-1.11.6-windows-x64-Setup.exe)
+- [macOS · Apple 芯片 · 1.12.0](https://github.com/JevonsCode/DingDongBuddy/releases/download/v1.12.0/DingDong-1.12.0-macos-arm64.dmg)
+- [macOS · Intel · 1.12.0](https://github.com/JevonsCode/DingDongBuddy/releases/download/v1.12.0/DingDong-1.12.0-macos-x64.dmg)
+- [Windows x64 · 1.12.0](https://github.com/JevonsCode/DingDongBuddy/releases/download/v1.12.0/DingDong-1.12.0-windows-x64-Setup.exe)
 
 macOS 需要 13 或更高版本。快速粘贴需要辅助功能权限；普通剪贴板历史不需要
 “完全磁盘访问”或“屏幕录制”权限。

@@ -8605,6 +8605,24 @@ abstract class DingDongLocalizations {
   /// In en, this message translates to:
   /// **'Hide the full message'**
   String get activityHideFullMessage;
+
+  /// Action for a completed Agent notification.
+  ///
+  /// In en, this message translates to:
+  /// **'View result'**
+  String get notificationViewResult;
+
+  /// Action for a notification that needs user input.
+  ///
+  /// In en, this message translates to:
+  /// **'Respond'**
+  String get notificationRespond;
+
+  /// Acknowledge this individual notification.
+  ///
+  /// In en, this message translates to:
+  /// **'Mark as read'**
+  String get notificationMarkRead;
 }
 
 class _DingDongLocalizationsDelegate

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:dingdong/app/app_theme.dart';
 import 'package:dingdong/core/models/clipboard_record.dart';
 import 'package:dingdong/core/models/resource.dart';
@@ -274,6 +276,99 @@ void main() {
     expect(find.text('Copy count'), findsOneWidget);
     expect(find.text('3'), findsOneWidget);
     expect(find.byKey(const Key('clipboard-details-content')), findsOneWidget);
+  });
+
+  testWidgets('image rows preview local files inline and in details', (
+    WidgetTester tester,
+  ) async {
+    final String path = File('Assets/Symbols/clipboard.png').absolute.path;
+    final DateTime now = DateTime.utc(2026, 11, 30);
+    final ClipboardViewModel model = ClipboardViewModel(
+      InMemoryClipboardStore(<ClipboardRecord>[
+        _record('picture', now).copyWith(content: path, tags: ['image']),
+        _record(
+          'private',
+          now,
+        ).copyWith(content: path, tags: ['image', 'sensitive']),
+      ]),
+    )..load();
+    addTearDown(model.dispose);
+    await tester.pumpWidget(
+      MaterialApp(home: ClipboardManagerScreen(viewModel: model)),
+    );
+
+    Finder previewIn(String key) => find.descendant(
+      of: find.byKey(Key(key)),
+      matching: find.bySemanticsLabel('clipboard.png'),
+    );
+    final Finder row = previewIn('clipboard-manager-row-picture');
+    expect(row, findsOneWidget);
+    Future<void> expectDecoded(Finder preview) async {
+      final Finder pixels = find.descendant(
+        of: preview,
+        matching: find.byType(RawImage),
+        matchRoot: true,
+      );
+      final Stopwatch timeout = Stopwatch()..start();
+      while (tester.widget<RawImage>(pixels).image == null &&
+          timeout.elapsed < const Duration(seconds: 3)) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+      }
+      expect(tester.widget<RawImage>(pixels).image, isNotNull);
+    }
+
+    await expectDecoded(row);
+    expect(previewIn('clipboard-manager-row-private'), findsNothing);
+    await tester.tap(row);
+    await tester.pumpAndSettle();
+    final Finder preview = previewIn('clipboard-details-dialog');
+    expect(preview, findsOneWidget);
+    await expectDecoded(preview);
+    expect(tester.getSize(preview).height, greaterThan(200));
+    expect(find.text(path), findsWidgets);
+  });
+
+  testWidgets('unreadable image files keep their paths available', (
+    WidgetTester tester,
+  ) async {
+    final Directory files = Directory.systemTemp.createTempSync(
+      'dingdong-preview-',
+    );
+    addTearDown(() => files.deleteSync(recursive: true));
+    final File corrupt = File('${files.path}/corrupt.png')
+      ..writeAsStringSync('invalid image bytes');
+    final String paths = '${files.path}/missing.png\n${corrupt.path}';
+    final ClipboardViewModel model = ClipboardViewModel(
+      InMemoryClipboardStore(<ClipboardRecord>[
+        _record(
+          'unavailable',
+          DateTime.utc(2026, 11, 30),
+        ).copyWith(content: paths, tags: ['image']),
+      ]),
+    )..load();
+    addTearDown(model.dispose);
+    await tester.pumpWidget(
+      MaterialApp(home: ClipboardManagerScreen(viewModel: model)),
+    );
+    await tester.tap(
+      find.byKey(const Key('clipboard-manager-row-unavailable')),
+    );
+    await tester.pumpAndSettle();
+
+    final Stopwatch timeout = Stopwatch()..start();
+    while (find.text('Unavailable').evaluate().length < 2 &&
+        timeout.elapsed < const Duration(seconds: 3)) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump();
+    }
+    expect(find.text('Unavailable'), findsNWidgets(2));
+    expect(find.text(paths), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('keyboard activation opens full clipboard details', (

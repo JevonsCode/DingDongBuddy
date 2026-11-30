@@ -611,6 +611,37 @@ void main() {
     expect(delivered, <String>['attention', 'completion', 'attention']);
   });
 
+  test(
+    'a retried delivery is suppressed while equal messages from separate turns remain independent',
+    () async {
+      final delivered = <DingRequest>[];
+      final router = AgentRouter(onDing: delivered.add);
+      Future<HttpResponseData> send(String id) => router.route(
+        HttpRequestData(
+          method: 'POST',
+          uri: '/ding',
+          body: jsonEncode({
+            'source': 'Codex',
+            'conversationId': 'one-chat',
+            'message': 'Done',
+            'deliveryId': id,
+            'fallback': true,
+          }),
+        ),
+      );
+      final responses = await Future.wait([
+        send('stop:1'),
+        send('stop:1'),
+        send('stop:2'),
+      ]);
+      expect(delivered, hasLength(2));
+      expect(
+        responses.where((r) => r.json['status'] == 'suppressed'),
+        hasLength(1),
+      );
+    },
+  );
+
   test('fallback-only notifications are never deduplicated', () async {
     int notificationCount = 0;
     DateTime now = DateTime.utc(2026, 7, 17, 12);

@@ -77,8 +77,9 @@ void main() {
         paragraph.size.width,
         greaterThanOrEqualTo(paragraph.getMaxIntrinsicWidth(double.infinity)),
       );
-      final trailing = find.byKey(
-        Key('activity-open-conversation-placeholder-$id'),
+      final trailing = find.descendant(
+        of: find.byKey(Key('activity-$id')),
+        matching: find.byIcon(Icons.done_rounded),
       );
       expect(
         tester.getRect(finder).right,
@@ -360,6 +361,7 @@ void main() {
     WidgetTester tester,
   ) async {
     final ActivityController activityController = ActivityController(
+      groupRepeatedAgentSessions: true,
       idGenerator: () => 'completed-agent',
       now: () => DateTime.utc(2026, 7, 12, 10),
     );
@@ -410,6 +412,7 @@ void main() {
     WidgetTester tester,
   ) async {
     final ActivityController activityController = ActivityController(
+      groupRepeatedAgentSessions: true,
       idGenerator: () => 'live-unseen-agent',
       now: () => DateTime.utc(2026, 7, 12, 10),
     );
@@ -461,6 +464,7 @@ void main() {
     WidgetTester tester,
   ) async {
     final ActivityController activityController = ActivityController(
+      groupRepeatedAgentSessions: true,
       idGenerator: () => 'hidden-unseen-agent',
       now: () => DateTime.utc(2026, 8, 11, 10),
     );
@@ -577,7 +581,7 @@ void main() {
     );
     await tester.pump();
 
-    expect(find.byTooltip('Open Agent conversation'), findsOneWidget);
+    expect(find.byTooltip('View result'), findsOneWidget);
     await tester.tap(find.byKey(const Key('activity-resumable-agent')));
     await tester.pump();
 
@@ -714,6 +718,7 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
     addTearDown(tester.view.resetPhysicalSize);
     final ActivityController activityController = ActivityController(
+      groupRepeatedAgentSessions: true,
       idGenerator: () => 'repeated-long-agent',
       now: () => DateTime.utc(2026, 7, 22, 10),
     );
@@ -842,6 +847,7 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
     addTearDown(tester.view.resetPhysicalSize);
     final ActivityController activityController = ActivityController(
+      groupRepeatedAgentSessions: true,
       store: InMemoryAgentActivityStore(
         AgentActivityHistory(
           activities: <AgentActivity>[

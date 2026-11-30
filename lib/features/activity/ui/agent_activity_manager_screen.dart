@@ -91,6 +91,11 @@ class AgentActivityManagerScreen extends StatelessWidget {
                     activity: activity,
                     conversationLauncher: conversationLauncher,
                     showConversationTokenUsage: showConversationTokenUsage,
+                    onRead:
+                        activity.unseen &&
+                            !controller.groupRepeatedAgentSessions
+                        ? () => unawaited(_markOpened(activity))
+                        : null,
                     onOpen: () =>
                         unawaited(_openConversation(context, activity)),
                   ),
@@ -103,17 +108,21 @@ class AgentActivityManagerScreen extends StatelessWidget {
     );
   }
 
+  Future<void> _markOpened(AgentActivity activity) async {
+    if (onActivityOpened case final onOpened?) {
+      await onOpened(activity);
+    } else {
+      controller.markOpened(activity);
+    }
+  }
+
   Future<void> _openConversation(
     BuildContext context,
     AgentActivity activity,
   ) async {
     try {
       await conversationLauncher.open(activity.conversationTarget!);
-      if (onActivityOpened case final onOpened?) {
-        await onOpened(activity);
-      } else {
-        controller.markOpened(activity);
-      }
+      await _markOpened(activity);
     } on Object {
       if (!context.mounted) {
         return;
@@ -158,12 +167,14 @@ class _ActivityHistoryRow extends StatelessWidget {
     required this.conversationLauncher,
     required this.showConversationTokenUsage,
     required this.onOpen,
+    this.onRead,
   });
 
   final AgentActivity activity;
   final AgentConversationLauncher conversationLauncher;
   final bool showConversationTokenUsage;
   final VoidCallback onOpen;
+  final VoidCallback? onRead;
 
   @override
   Widget build(BuildContext context) {
@@ -189,8 +200,8 @@ class _ActivityHistoryRow extends StatelessWidget {
       key: Key('agent-activity-row-${activity.id}'),
       color: Colors.transparent,
       child: InkWell(
-        onTap: canOpen ? onOpen : null,
-        mouseCursor: canOpen
+        onTap: canOpen ? onOpen : onRead,
+        mouseCursor: canOpen || onRead != null
             ? SystemMouseCursors.click
             : SystemMouseCursors.basic,
         borderRadius: BorderRadius.circular(8),
@@ -224,7 +235,7 @@ class _ActivityHistoryRow extends StatelessWidget {
                       children: <Widget>[
                         Expanded(
                           child: Text(
-                            activity.source,
+                            '${reminderDisplayName(context, reminder, attention: activity.needsUserAttention)} · ${activity.source}',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: Theme.of(context).textTheme.bodyMedium
@@ -299,7 +310,9 @@ class _ActivityHistoryRow extends StatelessWidget {
                           Tooltip(
                             message: activity.opened
                                 ? context.l10n.agentConversationAlreadyOpened
-                                : context.l10n.openAgentConversation,
+                                : activity.needsUserAttention
+                                ? context.l10n.notificationRespond
+                                : context.l10n.notificationViewResult,
                             child: Icon(
                               Icons.open_in_new_rounded,
                               key: const Key(
@@ -319,7 +332,12 @@ class _ActivityHistoryRow extends StatelessWidget {
                             ),
                             color: colors.onSurfaceVariant,
                           ),
-                        ] else
+                        ] else if (onRead != null)
+                          Tooltip(
+                            message: context.l10n.notificationMarkRead,
+                            child: const Icon(Icons.done_rounded, size: 16),
+                          )
+                        else
                           SizedBox(
                             key: Key(
                               'agent-activity-manager-open-placeholder-${activity.id}',

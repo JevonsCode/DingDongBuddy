@@ -6233,5 +6233,11 @@
   "activityHideFullMessage": "Hide the full message",
   "@activityHideFullMessage": {
     "description": "Tooltip on the button that collapses an expanded Agent reminder card."
-  }
+  },
+  "notificationViewResult": "View result",
+  "notificationRespond": "Respond",
+  "notificationMarkRead": "Mark as read",
+  "@notificationViewResult": {"description": "Action for a completed Agent notification."},
+  "@notificationRespond": {"description": "Action for a notification that needs user input."},
+  "@notificationMarkRead": {"description": "Acknowledge this individual notification."}
 }

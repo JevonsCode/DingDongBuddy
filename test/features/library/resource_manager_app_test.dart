@@ -131,6 +131,7 @@ void main() {
       final clipboard = ClipboardViewModel(InMemoryClipboardStore())..load();
       final store = InMemoryAgentActivityStore();
       final host = ActivityController(
+        groupRepeatedAgentSessions: true,
         store: store,
         now: () => DateTime.utc(2026, 10, 30),
       )..load();

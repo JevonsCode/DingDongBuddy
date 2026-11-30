@@ -168,7 +168,10 @@ void main() {
   test(
     'a grouped update resets opened even when its timestamp is identical',
     () {
-      final controller = ActivityController(now: () => _time)..load();
+      final controller = ActivityController(
+        groupRepeatedAgentSessions: true,
+        now: () => _time,
+      )..load();
       addTearDown(controller.dispose);
       final first = controller
           .record(
@@ -194,7 +197,10 @@ void main() {
   );
 
   test('a delayed launch cannot mark a newer notification opened', () {
-    final controller = ActivityController(now: () => _time)..load();
+    final controller = ActivityController(
+      groupRepeatedAgentSessions: true,
+      now: () => _time,
+    )..load();
     addTearDown(controller.dispose);
     final first = controller
         .record(source: 'Codex', message: 'First', conversationTarget: _target)

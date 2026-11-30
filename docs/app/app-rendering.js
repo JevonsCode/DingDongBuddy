@@ -1,8 +1,8 @@
-import { imageMimeType } from "./app-file-actions.js?shell=81";
+import { imageMimeType } from "./app-file-actions.js?shell=82";
 import {
   agentEventNeedsAttention,
   agentNotificationTitle,
-} from "./notification-policy.js?shell=81";
+} from "./notification-policy.js?shell=82";
 import {
   computerPlatformLabel,
   formatBytes,
@@ -12,7 +12,7 @@ import {
   iconForKind,
   kindLabel,
   validDate,
-} from "./app-formatters.js?shell=81";
+} from "./app-formatters.js?shell=82";
 
 // Feed rendering and direct UI interactions. Network and persistence stay injected.
 export function createAppRenderer({

@@ -4925,4 +4925,13 @@ class DingDongLocalizationsEn extends DingDongLocalizations {
 
   @override
   String get activityHideFullMessage => 'Hide the full message';
+
+  @override
+  String get notificationViewResult => 'View result';
+
+  @override
+  String get notificationRespond => 'Respond';
+
+  @override
+  String get notificationMarkRead => 'Mark as read';
 }

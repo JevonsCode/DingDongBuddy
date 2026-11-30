@@ -3,12 +3,12 @@ import {
   agentNotificationsAreActive,
   wantsAgentKind,
   wantsAgentNotifications,
-} from "./notification-policy.js?shell=81";
+} from "./notification-policy.js?shell=82";
 import {
   pairingForRoom,
   pairingsMatch,
   shouldSkipPairingCleanup,
-} from "./pairing-state.js?shell=81";
+} from "./pairing-state.js?shell=82";
 import {
   apiUrl,
   base64UrlDecode,
@@ -17,8 +17,8 @@ import {
   pushToken,
   sealEnvelope,
   withTimeout,
-} from "./app-codecs.js?shell=81";
-import { idbDelete } from "./app-storage.js?shell=81";
+} from "./app-codecs.js?shell=82";
+import { idbDelete } from "./app-storage.js?shell=82";
 
 // Notification permission, Web Push registration, delivery checks, and help UI.
 export function createAgentNotificationController({

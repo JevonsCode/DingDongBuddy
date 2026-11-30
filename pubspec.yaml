@@ -1,7 +1,7 @@
 name: dingdong
 description: Cross-platform desktop companion for local AI agents.
 publish_to: none
-version: 1.12.0-beta.3+105
+version: 1.12.0+106
 
 environment:
   sdk: ^3.12.2
@@ -16,6 +16,7 @@ dependencies:
       url: https://github.com/JevonsCode/agent-session-launcher.git
       ref: dce8ab5bb68c750f52bb9b0409e8ac7cc52f544a
   characters: ^1.4.1
+  crypto: ^3.0.7
   cryptography: ^2.9.0
   desktop_multi_window:
     path: packages/desktop_multi_window
@@ -43,7 +44,6 @@ dependencies:
   yaml: ^3.1.3
 
 dev_dependencies:
-  crypto: ^3.0.7
   fake_async: ^1.3.3
   flutter_lints: ^6.0.0
   flutter_test:

@@ -60,78 +60,83 @@ class _ClipboardDetailsDialog extends StatelessWidget {
         onClose: onClose,
         closeTooltip: context.l10n.close,
       ),
-      body: SingleChildScrollView(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            GridView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: 2,
-                mainAxisExtent: 52,
-                crossAxisSpacing: 8,
-                mainAxisSpacing: 8,
+      body: ListView(
+        shrinkWrap: true,
+        padding: EdgeInsets.zero,
+        children: <Widget>[
+          if (record.kind == ClipboardKind.image && !record.sensitive)
+            for (final String path in record.filePaths)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: _ClipboardFilePreview(path: path),
               ),
-              itemCount: overview.length,
-              itemBuilder: (BuildContext context, int index) =>
-                  _DetailDatumView(datum: overview[index]),
+          GridView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 2,
+              mainAxisExtent: 52,
+              crossAxisSpacing: 8,
+              mainAxisSpacing: 8,
             ),
-            if (record.groupNames.isNotEmpty) ...<Widget>[
-              const SizedBox(height: 18),
-              _DetailSectionLabel(label: context.l10n.groups),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 7,
-                runSpacing: 7,
-                children: record.groupNames
-                    .map((String value) => _MetaChip(label: value))
-                    .toList(growable: false),
-              ),
-            ],
-            if (record.sources.isNotEmpty) ...<Widget>[
-              const SizedBox(height: 18),
-              _DetailSectionLabel(label: context.l10n.sources),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 7,
-                runSpacing: 7,
-                children: record.sources
-                    .map((String value) => _MetaChip(label: value))
-                    .toList(growable: false),
-              ),
-            ],
+            itemCount: overview.length,
+            itemBuilder: (BuildContext context, int index) =>
+                _DetailDatumView(datum: overview[index]),
+          ),
+          if (record.groupNames.isNotEmpty) ...<Widget>[
             const SizedBox(height: 18),
-            _DetailSectionLabel(label: context.l10n.content),
+            _DetailSectionLabel(label: context.l10n.groups),
             const SizedBox(height: 8),
-            Container(
-              key: const Key('clipboard-details-content'),
-              constraints: const BoxConstraints(minHeight: 130),
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: colors.surfaceContainerLow,
-                borderRadius: BorderRadius.circular(9),
-                border: Border.all(
-                  color: colors.outlineVariant.withValues(alpha: 0.72),
-                ),
-              ),
-              child: SelectableText(
-                record.sensitive
-                    ? context.l10n.sensitiveContentHidden
-                    : record.content,
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                  height: 1.5,
-                  fontFamily: _clipboardKindIsCodeLike(record.kind)
-                      ? 'monospace'
-                      : null,
-                  color: record.sensitive
-                      ? colors.onSurfaceVariant
-                      : colors.onSurface,
-                ),
-              ),
+            Wrap(
+              spacing: 7,
+              runSpacing: 7,
+              children: record.groupNames
+                  .map((String value) => _MetaChip(label: value))
+                  .toList(growable: false),
             ),
           ],
-        ),
+          if (record.sources.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 18),
+            _DetailSectionLabel(label: context.l10n.sources),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 7,
+              runSpacing: 7,
+              children: record.sources
+                  .map((String value) => _MetaChip(label: value))
+                  .toList(growable: false),
+            ),
+          ],
+          const SizedBox(height: 18),
+          _DetailSectionLabel(label: context.l10n.content),
+          const SizedBox(height: 8),
+          Container(
+            key: const Key('clipboard-details-content'),
+            constraints: const BoxConstraints(minHeight: 130),
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: colors.surfaceContainerLow,
+              borderRadius: BorderRadius.circular(9),
+              border: Border.all(
+                color: colors.outlineVariant.withValues(alpha: 0.72),
+              ),
+            ),
+            child: SelectableText(
+              record.sensitive
+                  ? context.l10n.sensitiveContentHidden
+                  : record.content,
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                height: 1.5,
+                fontFamily: _clipboardKindIsCodeLike(record.kind)
+                    ? 'monospace'
+                    : null,
+                color: record.sensitive
+                    ? colors.onSurfaceVariant
+                    : colors.onSurface,
+              ),
+            ),
+          ),
+        ],
       ),
       footer: DesktopDialogFooter(
         density: DesktopDialogDensity.editor,
@@ -151,6 +156,51 @@ class _ClipboardDetailsDialog extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _ClipboardFilePreview extends StatelessWidget {
+  const _ClipboardFilePreview({required this.path, this.thumbnail = false});
+
+  final String path;
+  final bool thumbnail;
+
+  @override
+  Widget build(BuildContext context) {
+    final double height = thumbnail ? 42 : 280;
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        final double width = thumbnail ? height : constraints.maxWidth;
+        final double scale = MediaQuery.devicePixelRatioOf(context);
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(5),
+          child: Image(
+            image: ResizeImage(
+              FileImage(File(path)),
+              width: (width * scale).ceil().clamp(1, 4096),
+              height: (height * scale).ceil(),
+              policy: ResizeImagePolicy.fit,
+            ),
+            width: width,
+            height: height,
+            fit: BoxFit.contain,
+            semanticLabel: File(path).uri.pathSegments.last,
+            errorBuilder: (context, error, stackTrace) => SizedBox(
+              width: width,
+              height: thumbnail ? height : 48,
+              child: Center(
+                child: thumbnail
+                    ? Icon(
+                        Icons.broken_image_outlined,
+                        semanticLabel: context.l10n.unavailable,
+                      )
+                    : Text(context.l10n.unavailable),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

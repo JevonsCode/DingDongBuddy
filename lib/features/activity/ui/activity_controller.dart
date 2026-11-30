@@ -38,7 +38,7 @@ final class ActivityController extends ChangeNotifier {
     DateTime Function()? now,
     int maxItems = defaultAgentActivityMaxItems,
     int countWindowHours = defaultAgentActivityCountHours,
-    bool groupRepeatedAgentSessions = true,
+    this._groupRepeatedAgentSessions = false,
     DingDongLocalizations Function()? localizations,
     this.persistHistory = true,
     this._rememberAcrossRestarts = true,
@@ -49,10 +49,7 @@ final class ActivityController extends ChangeNotifier {
            localizations ??
            (() => lookupDingDongLocalizations(const Locale('en'))),
        _maxItems = _sanitizeMaxItems(maxItems),
-       _countWindowHours = _sanitizeCountHours(countWindowHours),
-       _groupRepeatedAgentSessions = true {
-    _groupRepeatedAgentSessions = groupRepeatedAgentSessions;
-  }
+       _countWindowHours = _sanitizeCountHours(countWindowHours);
 
   final AgentActivityStore _store;
   final String Function() _idGenerator;
@@ -403,8 +400,7 @@ final class ActivityController extends ChangeNotifier {
   /// When grouping is enabled, it updates the matching conversation item
   /// without adding a new recent completion timestamp. If the primary
   /// notification did not have a conversation target yet, the source-only
-  /// item is enriched here. When grouping is disabled, it records an
-  /// independent item instead.
+  /// item is enriched here. Independent rows retain the original notification.
   void recordRepeat({
     required String source,
     required String message,
@@ -419,18 +415,8 @@ final class ActivityController extends ChangeNotifier {
     final String normalizedMessage = message.trim().isEmpty
         ? 'Task complete'
         : message.trim();
-    if (!_groupRepeatedAgentSessions) {
-      record(
-        source: normalizedSource,
-        message: normalizedMessage,
-        conversationTarget: target,
-        notificationKind: notificationKind,
-        tokenUsage: tokenUsage,
-        reminder: reminder,
-        countAsReminder: false,
-      );
-      return;
-    }
+    // The router already paired this fallback with a delivered event.
+    if (!_groupRepeatedAgentSessions) return;
     if (target == null) {
       return;
     }
@@ -730,7 +716,8 @@ final class ActivityController extends ChangeNotifier {
     if (index < 0) return;
     final current = _activities[index];
     if (current.opened || current.sequence != activity.sequence) return;
-    _activities = List.of(_activities)..[index] = current.withOpened();
+    _activities = List.of(_activities)..[index] = current.seen().withOpened();
+    if (unseenCount == 0) _revealActive = false;
     _persist();
     notifyListeners();
   }

@@ -37,6 +37,7 @@ void _remind(ActivityController controller, ReminderProfile reminder) {
 void main() {
   test('a conversation keeps distinct reminder colors in arrival order', () {
     final ActivityController controller = ActivityController(
+      groupRepeatedAgentSessions: true,
       idGenerator: () => 'gradient-agent',
     );
     _remind(controller, _blue);
@@ -58,6 +59,7 @@ void main() {
 
   test('the batch count survives seen and restarts with the next batch', () {
     final ActivityController controller = ActivityController(
+      groupRepeatedAgentSessions: true,
       idGenerator: () => 'batch-agent',
     );
     for (int index = 0; index < 10; index += 1) {
@@ -97,6 +99,7 @@ void main() {
     WidgetTester tester,
   ) async {
     final ActivityController controller = ActivityController(
+      groupRepeatedAgentSessions: true,
       idGenerator: () => 'gradient-card',
       now: () => DateTime.utc(2026, 11, 11, 10),
     );
@@ -134,6 +137,7 @@ void main() {
     WidgetTester tester,
   ) async {
     final ActivityController controller = ActivityController(
+      groupRepeatedAgentSessions: true,
       idGenerator: () => 'gradient-card',
       now: () => DateTime.utc(2026, 11, 11, 10),
     );
