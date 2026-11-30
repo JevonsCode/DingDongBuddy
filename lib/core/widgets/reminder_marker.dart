@@ -6,13 +6,27 @@ import 'package:flutter/material.dart';
 /// Native macOS reminder bubbles are 22-point status-bar height minus 2.
 const double reminderMarkerDiameter = 20;
 
+String reminderDisplayName(
+  BuildContext context,
+  ReminderProfile? p, {
+  bool attention = false,
+}) {
+  return switch (p?.id) {
+    'attention' => context.l10n.needsYourInput2,
+    'completion' => context.l10n.agentCompletionNotifications,
+    _ =>
+      p?.name ??
+          (attention
+              ? context.l10n.needsYourInput2
+              : context.l10n.agentCompletionNotifications),
+  };
+}
+
 String reminderDescription(BuildContext context, ReminderProfile? p) {
   final strings = context.l10n;
-  final name = switch (p?.id) {
-    'completion' => strings.agentCompletionNotifications,
-    'attention' => strings.needsYourInput2,
-    _ => p?.name ?? strings.reminderDefinitionUnavailable,
-  };
+  final name = p == null
+      ? strings.reminderDefinitionUnavailable
+      : reminderDisplayName(context, p);
   final sound = switch (p?.sound) {
     'default' => strings.dingdongClassic,
     'dingSoft' => strings.dingdongSoft,

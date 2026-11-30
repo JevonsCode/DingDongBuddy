@@ -61,6 +61,9 @@ final class CompletionHookNotifier {
       'transcript_path',
       'transcriptPath',
     ]);
+    final turnId = _firstText(input, const ['turn_id', 'turnId']);
+    final hookName = (input['hook_event_name'] as String? ?? 'Stop')
+        .toLowerCase();
     return _transport.request(
       method: 'POST',
       path: '/ding',
@@ -70,6 +73,8 @@ final class CompletionHookNotifier {
         'source': source,
         'flashCount': 4,
         'fallback': true,
+        if (conversationId != null && turnId != null && hookName == 'stop')
+          'deliveryId': 'stop:$turnId',
         if (notificationKind != AgentNotificationKind.completion)
           'notificationKind': notificationKind.apiValue,
         'conversationId': ?conversationId,

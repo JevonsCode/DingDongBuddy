@@ -490,6 +490,7 @@ void main() {
       var trayCount = 0;
       final InMemoryAgentActivityStore store = InMemoryAgentActivityStore();
       final ActivityController controller = ActivityController(
+        groupRepeatedAgentSessions: true,
         store: store,
         idGenerator: () => 'activity-${++id}',
       );
@@ -590,6 +591,7 @@ void main() {
     'opening a grouped conversation acknowledges only its unread repeats',
     () {
       final ActivityController controller = ActivityController(
+        groupRepeatedAgentSessions: true,
         idGenerator: () => 'activity-1',
         now: () => DateTime.utc(2026, 8, 27, 9),
       );
@@ -628,6 +630,7 @@ void main() {
   test('same conversation is one recent item with a repeat count', () {
     DateTime now = DateTime.utc(2026, 7, 12, 10);
     final ActivityController controller = ActivityController(
+      groupRepeatedAgentSessions: true,
       idGenerator: () => 'activity-1',
       now: () => now,
     );
@@ -666,10 +669,9 @@ void main() {
     expect(controller.recentCount, 1);
   });
 
-  test('grouping can be disabled to count repeated sessions separately', () {
+  test('independent sessions are the default and opening is per event', () {
     var id = 0;
     final ActivityController controller = ActivityController(
-      groupRepeatedAgentSessions: false,
       idGenerator: () => 'activity-${id++}',
       now: () => DateTime.utc(2026, 7, 12, 10),
     );
@@ -695,12 +697,16 @@ void main() {
       isTrue,
     );
     expect(controller.recentCount, 2);
+    controller.markOpened(controller.activities.first);
+    expect(controller.activities.first.unseen, isFalse);
+    expect(controller.activities.last.unseen, isTrue);
   });
 
   test(
     'suppressed completion hook repeats an existing item without counting it',
     () {
       final ActivityController controller = ActivityController(
+        groupRepeatedAgentSessions: true,
         idGenerator: () => 'activity-1',
         now: () => DateTime.utc(2026, 7, 12, 10),
       );
@@ -744,9 +750,7 @@ void main() {
       ),
     );
 
-    expect(controller.activities, hasLength(1));
-    expect(controller.activities.single.unseen, isFalse);
-    expect(controller.activities.single.unseenReminderCount, 0);
+    expect(controller.activities, isEmpty);
   });
 
   test('detail retention defaults to 500 without capping the recent count', () {

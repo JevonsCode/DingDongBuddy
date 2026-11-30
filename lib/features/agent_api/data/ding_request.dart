@@ -64,6 +64,7 @@ final class DingRequest {
     this.sound = DingSound.defaultSound,
     this.flashCount = 8,
     this.fallback = false,
+    this.deliveryId,
     this.notificationKind = AgentNotificationKind.completion,
     this.conversationTarget,
     this.tokenUsage,
@@ -95,6 +96,7 @@ final class DingRequest {
       sound: DingSound.parse(json['sound']),
       flashCount: requestedFlashCount.clamp(2, 30),
       fallback: json['fallback'] == true,
+      deliveryId: trimmedOrNull(json['deliveryId'] as String?),
       notificationKind: AgentNotificationKind.parse(notificationKind),
       conversationTarget: _conversationTarget(json, source),
       tokenUsage: ConversationTokenUsage.tryParse(json['tokenUsage']),
@@ -118,6 +120,7 @@ final class DingRequest {
   final DingSound sound;
   final int flashCount;
   final bool fallback;
+  final String? deliveryId;
   final AgentNotificationKind notificationKind;
   final AgentConversationTarget? conversationTarget;
   final ConversationTokenUsage? tokenUsage;
@@ -170,6 +173,7 @@ final class DingRequest {
       sound: sound ?? this.sound,
       flashCount: flashCount,
       fallback: fallback,
+      deliveryId: deliveryId,
       notificationKind: notificationKind ?? this.notificationKind,
       conversationTarget: conversationTarget,
       tokenUsage: tokenUsage ?? this.tokenUsage,

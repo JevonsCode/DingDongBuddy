@@ -93,6 +93,10 @@ class _ManagerRowState extends State<_ManagerRow> {
   @override
   Widget build(BuildContext context) {
     final ColorScheme colors = Theme.of(context).colorScheme;
+    final String? thumbnailPath =
+        widget.record.kind == ClipboardKind.image && !widget.record.sensitive
+        ? widget.record.filePaths.firstOrNull
+        : null;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
       child: Stack(
@@ -175,6 +179,13 @@ class _ManagerRowState extends State<_ManagerRow> {
                               ),
                             ),
                           ),
+                        if (thumbnailPath != null) ...<Widget>[
+                          _ClipboardFilePreview(
+                            path: thumbnailPath,
+                            thumbnail: true,
+                          ),
+                          const SizedBox(width: 8),
+                        ],
                         Expanded(
                           child: Column(
                             mainAxisAlignment: MainAxisAlignment.center,

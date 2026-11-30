@@ -137,7 +137,7 @@ final class SettingsRepository {
       ),
       groupRepeatedAgentSessions: values[20] is bool
           ? values[20]! as bool
-          : true,
+          : false,
       lifecycleTelemetryEnabled: _parseLifecycleTelemetryEnabled(values[21]),
       selectionPlugin: SelectionPluginConfiguration(
         enabled: values[30] is bool ? values[30]! as bool : false,

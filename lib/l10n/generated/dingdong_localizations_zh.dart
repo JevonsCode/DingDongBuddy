@@ -4719,4 +4719,13 @@ class DingDongLocalizationsZh extends DingDongLocalizations {
 
   @override
   String get activityHideFullMessage => '收起全文';
+
+  @override
+  String get notificationViewResult => '查看结果';
+
+  @override
+  String get notificationRespond => '去处理';
+
+  @override
+  String get notificationMarkRead => '标为已读';
 }

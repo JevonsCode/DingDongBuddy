@@ -1,27 +1,27 @@
-import { computerDisplayName } from "./app-formatters.js?shell=81";
-import { renderTransferProgress } from './transfer-progress.js?shell=81';
-import { createFileActions, downloadHistoryKey } from "./app-file-actions.js?shell=81";
+import { computerDisplayName } from "./app-formatters.js?shell=82";
+import { renderTransferProgress } from './transfer-progress.js?shell=82';
+import { createFileActions, downloadHistoryKey } from "./app-file-actions.js?shell=82";
 import {
   defaultDeviceName,
   detectDeviceName,
   shouldUpgradeAutomaticDeviceName,
-} from "./device-name.js?shell=81";
+} from "./device-name.js?shell=82";
 import {
   agentNotificationKindNames,
   agentNotificationKinds,
   applyAgentNotificationDefault,
   wantsAgentNotifications,
-} from "./notification-policy.js?shell=81";
+} from "./notification-policy.js?shell=82";
 import {
   extractPairingFragment,
   normalizePairingRegistry,
   pairingRegistryVersion,
   pairingsMatch,
-} from "./pairing-state.js?shell=81";
+} from "./pairing-state.js?shell=82";
 import {
   createPairingScanner,
   pairingScannerSupported,
-} from "./pairing-scanner.js?shell=81";
+} from "./pairing-scanner.js?shell=82";
 import {
   adjacentContentTab,
   contentScrollIsSnapped,
@@ -29,21 +29,21 @@ import {
   contentTabs,
   isContentTab,
   parseContentTabLaunch,
-} from "./content-navigation.js?shell=81";
-import { idbDelete, idbGet, idbSetMany } from "./app-storage.js?shell=81";
-import { createInstallationController } from "./app-installation.js?shell=81";
-import { createAgentNotificationController } from "./app-notifications.js?shell=81";
-import { createAppRenderer } from "./app-rendering.js?shell=81";
-import { createConnectionController } from "./app-connection.js?shell=81";
-import { createDeviceSettingsController } from "./app-settings.js?shell=81";
-import { createPairingController } from "./app-pairing.js?shell=81";
-import { createContentTransferController } from "./app-content-transfer.js?shell=81";
+} from "./content-navigation.js?shell=82";
+import { idbDelete, idbGet, idbSetMany } from "./app-storage.js?shell=82";
+import { createInstallationController } from "./app-installation.js?shell=82";
+import { createAgentNotificationController } from "./app-notifications.js?shell=82";
+import { createAppRenderer } from "./app-rendering.js?shell=82";
+import { createConnectionController } from "./app-connection.js?shell=82";
+import { createDeviceSettingsController } from "./app-settings.js?shell=82";
+import { createPairingController } from "./app-pairing.js?shell=82";
+import { createContentTransferController } from "./app-content-transfer.js?shell=82";
 import {
   isAndroid,
   isIos,
   isMobileBrowser,
   isStandalone,
-} from "./app-platform.js?shell=81";
+} from "./app-platform.js?shell=82";
 
 const storageKeys = {
   identity: "dingdong.identity.v1",
@@ -63,7 +63,7 @@ const initialReconnectDelayMs = 2400;
 const maximumReconnectDelayMs = 30_000;
 const installVerificationIntervalMs = 3000;
 const installVerificationTimeoutMs = 60 * 1000;
-const currentPwaVersion = "1.12.0-beta.3";
+const currentPwaVersion = "1.12.0";
 // The shell version is the `?shell=` this module was loaded with, so it cannot
 // drift from index.html, the service worker cache, and version.json.
 const currentPwaShellVersion =

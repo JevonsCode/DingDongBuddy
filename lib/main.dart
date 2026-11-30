@@ -257,6 +257,8 @@ Future<void> main(List<String> arguments) async {
     },
     onAgentConversationOpened: (AgentConversationTarget target) async {
       activityController.clearRunForConversation(target);
+      // A SessionStart hook identifies a chat, not an individual notification.
+      if (!activityController.groupRepeatedAgentSessions) return 0;
       final int acknowledged = activityController.markConversationSeen(target);
       await shellGateway.acknowledgeUnreadCount(acknowledged);
       return acknowledged;
@@ -341,7 +343,7 @@ Future<void> main(List<String> arguments) async {
     },
     onSuppressedNotification: (request) async {
       final target = request.conversationTarget;
-      if (target != null || !activityController.groupRepeatedAgentSessions) {
+      if (target != null && activityController.groupRepeatedAgentSessions) {
         activityController.recordRepeat(
           source: request.source ?? 'Agent',
           message: request.message,

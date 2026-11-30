@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:dingdong/core/models/clipboard_record.dart';
 import 'package:dingdong/core/models/resource.dart';
 import 'package:dingdong/core/platform/clipboard_gateway.dart';
@@ -203,6 +204,10 @@ final class AgentRouter {
   final ReminderSoundUpdater? _updateReminderSounds;
   final Map<_NotificationDeduplicationKey, DateTime> _recentPrimaryDings =
       <_NotificationDeduplicationKey, DateTime>{};
+
+  // Hook and MCP senders timestamp each original payload before transport.
+  // Keep only fingerprints so a retry cannot replay a sound or consume a profile twice.
+  final Set<String> _recentDeliveryKeys = <String>{};
 
   static const Duration _completionHookDeduplicationWindow = Duration(
     seconds: 5,
@@ -409,6 +414,27 @@ final class AgentRouter {
           request.body,
           fallbackMessage: '',
         ).copyWith(receivedAt: now.toUtc());
+        final String? deliveryKey = parsed.deliveryId != null
+            ? sha256
+                  .convert(
+                    utf8.encode(
+                      jsonEncode([
+                        parsed.source,
+                        parsed.conversationTarget?.conversationId,
+                        parsed.deliveryId,
+                      ]),
+                    ),
+                  )
+                  .toString()
+            : parsed.createdAt == null
+            ? null
+            : sha256.convert(utf8.encode(request.body)).toString();
+        if (deliveryKey != null && _recentDeliveryKeys.contains(deliveryKey)) {
+          return const HttpResponseData(
+            statusCode: 200,
+            json: {'status': 'suppressed'},
+          );
+        }
         if (parsed.reminderId != null) {
           if (reminderSettings == null) {
             throw const FormatException('Reminder profiles are unavailable.');
@@ -438,6 +464,18 @@ final class AgentRouter {
           parsed,
         );
         await _recordClaudeMcpUse(dingRequest, now.toUtc());
+        // Recheck after asynchronous profile and usage lookups for concurrent retries.
+        if (deliveryKey != null) {
+          if (!_recentDeliveryKeys.add(deliveryKey)) {
+            return const HttpResponseData(
+              statusCode: 200,
+              json: {'status': 'suppressed'},
+            );
+          }
+          if (_recentDeliveryKeys.length > 2048) {
+            _recentDeliveryKeys.remove(_recentDeliveryKeys.first);
+          }
+        }
         final _NotificationDeduplicationKey notificationKey =
             _notificationDeduplicationKey(dingRequest);
         _recentPrimaryDings.removeWhere((

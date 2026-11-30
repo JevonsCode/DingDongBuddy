@@ -47,7 +47,7 @@ void main() {
     expect(settings.notifyAgentAttention, isTrue);
     expect(settings.notifyCodexVoiceActivity, isFalse);
     expect(settings.notifySubagentActivity, isFalse);
-    expect(settings.groupRepeatedAgentSessions, isTrue);
+    expect(settings.groupRepeatedAgentSessions, isFalse);
     expect(settings.showConversationTokenUsage, isTrue);
     expect(settings.lifecycleTelemetryEnabled, isTrue);
     expect(settings.agentActivityMaxItems, 500);

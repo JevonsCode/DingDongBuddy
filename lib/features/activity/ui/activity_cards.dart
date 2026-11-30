@@ -94,9 +94,11 @@ class _AgentActivityCard extends StatefulWidget {
     required this.isSubagent,
     required this.showConversationTokenUsage,
     this.onTap,
+    this.onRead,
     super.key,
   });
 
+  final VoidCallback? onRead;
   final AgentActivity activity;
   final bool isNewThisVisit;
   final DateTime now;
@@ -197,12 +199,12 @@ class _AgentActivityCardState extends State<_AgentActivityCard>
         return Transform.scale(
           scale: 1 + pulse * 0.012,
           child: MouseRegion(
-            cursor: widget.onTap == null
+            cursor: widget.onTap == null && widget.onRead == null
                 ? SystemMouseCursors.basic
                 : SystemMouseCursors.click,
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
-              onTap: widget.onTap,
+              onTap: widget.onTap ?? widget.onRead,
               child: Container(
                 key: Key('activity-${widget.activity.id}'),
                 padding: const EdgeInsets.symmetric(
@@ -271,7 +273,7 @@ class _AgentActivityCardState extends State<_AgentActivityCard>
                                 children: <Widget>[
                                   Expanded(
                                     child: Text(
-                                      widget.activity.source,
+                                      '${reminderDisplayName(context, reminder, attention: widget.activity.needsUserAttention)} · ${widget.activity.source}',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
@@ -388,7 +390,9 @@ class _AgentActivityCardState extends State<_AgentActivityCard>
                           Tooltip(
                             message: widget.activity.opened
                                 ? context.l10n.agentConversationAlreadyOpened
-                                : context.l10n.openAgentConversation,
+                                : widget.activity.needsUserAttention
+                                ? context.l10n.notificationRespond
+                                : context.l10n.notificationViewResult,
                             child: Icon(
                               Icons.open_in_new_rounded,
                               key: Key('activity-open-conversation'),
@@ -407,7 +411,12 @@ class _AgentActivityCardState extends State<_AgentActivityCard>
                             ),
                             compact: true,
                           ),
-                        ] else
+                        ] else if (widget.onRead != null)
+                          Tooltip(
+                            message: context.l10n.notificationMarkRead,
+                            child: const Icon(Icons.done_rounded, size: 15),
+                          )
+                        else
                           SizedBox(
                             key: Key(
                               'activity-open-conversation-placeholder-${widget.activity.id}',

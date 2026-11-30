@@ -97,7 +97,7 @@ final class AppSettings {
     this.notifyCodexVoiceActivity = false,
     this.notifySubagentActivity = false,
     this.notificationRules = NotificationRules.defaultValue,
-    this.groupRepeatedAgentSessions = true,
+    this.groupRepeatedAgentSessions = false,
     this.showConversationTokenUsage = true,
     this.agentActivityMaxItems = 500,
     this.agentActivityCountHours = 24,

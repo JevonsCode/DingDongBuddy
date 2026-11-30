@@ -29,7 +29,10 @@ void main() {
     'only notifications above the visit divider keep colored borders',
     (tester) async {
       var id = 0;
-      final c = ActivityController(idGenerator: () => 'visit-${++id}')..load();
+      final c = ActivityController(
+        groupRepeatedAgentSessions: true,
+        idGenerator: () => 'visit-${++id}',
+      )..load();
       final launcher = _Launcher();
       final visible = ValueNotifier(true);
       addTearDown(c.dispose);
@@ -154,6 +157,30 @@ void main() {
 
   for (final manager in [false, true]) {
     final surface = manager ? 'manager' : 'compact';
+    testWidgets(
+      '$surface displays independent events and acknowledges only the selected row',
+      (tester) async {
+        var id = 0;
+        final controller = ActivityController(
+          idGenerator: () => 'event-${++id}',
+        )..load();
+        final launcher = _Launcher();
+        addTearDown(controller.dispose);
+        addTearDown(launcher.dispose);
+        _record(controller, 'First question');
+        _record(controller, 'Result ready');
+        await tester.pumpWidget(_view(controller, launcher, manager));
+        await tester.pumpAndSettle();
+        expect(find.text('First question'), findsOneWidget);
+        expect(find.text('Result ready'), findsOneWidget);
+        expect(controller.unseenCount, 2);
+        await tester.tap(find.text('Result ready'));
+        await tester.pumpAndSettle();
+        expect(controller.activities.first.opened, isTrue);
+        expect(controller.activities.last.unseen, isTrue);
+        expect(controller.unseenCount, 1);
+      },
+    );
     testWidgets('$surface colors only successfully opened notifications', (
       tester,
     ) async {
@@ -245,6 +272,7 @@ void main() {
 }
 
 ActivityController _controller() => ActivityController(
+  groupRepeatedAgentSessions: true,
   idGenerator: () => 'notification',
   now: () => DateTime.utc(2026, 10, 30),
 )..load();

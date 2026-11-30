@@ -1,4 +1,10 @@
-# DingDong 1.12.0-beta.3 Manual Regression Checklist
+# DingDong 1.12.0 Manual Regression Checklist
+
+## 1.12.0 stable
+
+- Verify build 106 and PWA shell 82.
+- Open a clipboard image from its thumbnail. Confirm the detail shows the image and a missing file still shows its path.
+- With session grouping off, send three reminders to the same chat. Open one and verify the other two retain their unread state. Replay one delivery and verify the count stays at three.
 
 ## Beta 3 (1.12.0-beta.3)
 
