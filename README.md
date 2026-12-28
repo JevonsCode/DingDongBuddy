@@ -1,3 +1,5 @@
+> **[叮咚 2.0 Beta 1 使用说明](BETA.md)** · 本标签的 Rust 桌面端在 [desktop-rust](desktop-rust/)，Android 伴侣在 [mobile](mobile/)。下方保留 1.x 的说明。
+
 <p align="right">
   <strong>English</strong> · <a href="README.zh.md">简体中文</a>
 </p>

@@ -1,5 +1,7 @@
 // Display formatting copied from the PWA (docs/app/app-formatters.js).
 
+import '../l10n/language.dart';
+
 /// Product name for a computer's `Platform.operatingSystem` (PWA
 /// `computerPlatformLabel`); empty when unknown.
 String computerPlatformLabel(String platform) => switch (platform) {
@@ -18,35 +20,42 @@ String symbolForKind(String kind) => switch (kind) {
   _ => 'assets/symbols/text.png',
 };
 
-String kindLabel(String kind) => switch (kind) {
-  'url' => '链接',
-  'command' => '命令',
-  'code' => '代码',
-  'json' => 'JSON',
-  'path' => '路径',
-  'file' => '文件',
-  'image' => '图片',
-  _ => '文本',
-};
+String kindLabel(String kind, {DingLanguage words = DingLanguage.zh}) =>
+    switch (kind) {
+      'url' => words.linkKind,
+      'command' => words.command,
+      'code' => words.code,
+      'json' => 'JSON',
+      'path' => words.path,
+      'file' => words.file,
+      'image' => words.image,
+      _ => words.text,
+    };
 
 String _two(int value) => value.toString().padLeft(2, '0');
 
 /// `2026/10/19 09:41`, as `Intl.DateTimeFormat('zh-CN')` renders it.
-String formatTime(DateTime? value) {
-  if (value == null) return '未记录';
+String formatTime(DateTime? value, {DingLanguage words = DingLanguage.zh}) {
+  if (value == null) return words.unrecorded;
   final DateTime d = value.toLocal();
   return '${d.year}/${_two(d.month)}/${_two(d.day)} ${_two(d.hour)}:${_two(d.minute)}';
 }
 
-String formatLifecycleTime(DateTime? value) {
-  if (value == null) return '未记录';
+String formatLifecycleTime(
+  DateTime? value, {
+  DingLanguage words = DingLanguage.zh,
+}) {
+  if (value == null) return words.unrecorded;
   final DateTime d = value.toLocal();
   return '${formatTime(d)}:${_two(d.second)}';
 }
 
-String formatDuration(Duration duration) {
+String formatDuration(
+  Duration duration, {
+  DingLanguage words = DingLanguage.zh,
+}) {
   int seconds = duration.inSeconds;
-  if (seconds < 1) return '不足 1 秒';
+  if (seconds < 1) return words.underSecond;
   final int days = seconds ~/ 86400;
   seconds %= 86400;
   final int hours = seconds ~/ 3600;
@@ -54,11 +63,11 @@ String formatDuration(Duration duration) {
   final int minutes = seconds ~/ 60;
   seconds %= 60;
   final List<String> parts = <String>[
-    if (days > 0) '$days 天',
-    if (hours > 0) '$hours 小时',
-    if (minutes > 0) '$minutes 分',
+    if (days > 0) words.days(days),
+    if (hours > 0) words.hours(hours),
+    if (minutes > 0) words.minutes(minutes),
   ];
-  if (seconds > 0 || parts.isEmpty) parts.add('$seconds 秒');
+  if (seconds > 0 || parts.isEmpty) parts.add(words.seconds(seconds));
   return parts.join(' ');
 }
 
@@ -80,3 +89,23 @@ String? workspaceName(String? path) {
 
 DateTime? parseDate(Object? value) =>
     value is String ? DateTime.tryParse(value)?.toLocal() : null;
+
+String compactTime(
+  DateTime? value, {
+  DateTime? now,
+  DingLanguage words = DingLanguage.zh,
+}) {
+  if (value == null) return '';
+  final d = value.toLocal();
+  final today = (now ?? DateTime.now()).toLocal();
+  final day = DateTime.utc(
+    today.year,
+    today.month,
+    today.day,
+  ).difference(DateTime.utc(d.year, d.month, d.day)).inDays;
+  final time = '${_two(d.hour)}:${_two(d.minute)}';
+  if (day == 0) return time;
+  if (day == 1) return words.yesterday(time);
+  if (d.year != today.year) return '${d.year}/${d.month}/${d.day}';
+  return words.shortDate(d.month, d.day, time);
+}

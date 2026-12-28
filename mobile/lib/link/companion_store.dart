@@ -33,6 +33,49 @@ final class PairingRecord {
   /// empty means the computer's own name is shown.
   String remark;
 
+  // Store identifiers only, never a second copy of clipboard text or files.
+  final Set<String> favorites = {};
+  final Set<String> pendingSeen = {};
+  final Set<String> missedKeys = {};
+  // Per-computer tombstones survive read receipts, history paging, and
+  // reconnects. A late delivery must never revive a resolved decision.
+  final Set<String> resolvedActivityIds = {};
+  final Set<String> suspendedActivityIds = {};
+  final Map<String, DateTime> snoozedUntil = {};
+  // Only the opaque Android tag and ID of its current request. An Android
+  // notification may outlive the desktop's bounded history snapshot.
+  final Map<String, String> postedRequests = {};
+
+  void trackPost(AgentEvent event, {bool quiet = false}) {
+    final tag = event.notificationTag(room);
+    if (quiet && !postedRequests.containsKey(tag)) return;
+    postedRequests.remove(tag);
+    if (event.needsAttention) postedRequests[tag] = event.seenKey;
+    if (postedRequests.length > 256) {
+      postedRequests.remove(postedRequests.keys.first);
+    }
+  }
+
+  bool resolve(String id) {
+    if (id.isEmpty || id.length > 200) return false;
+    pendingSeen.remove(id);
+    suspendedActivityIds.remove(id);
+    final added = resolvedActivityIds.add(id);
+    if (resolvedActivityIds.length > 4096) {
+      resolvedActivityIds.remove(resolvedActivityIds.first);
+    }
+    return added;
+  }
+
+  void setFavorite(String id, bool enabled) {
+    if (enabled) {
+      favorites.add(id);
+      if (favorites.length > 200) favorites.remove(favorites.first);
+    } else {
+      favorites.remove(id);
+    }
+  }
+
   /// What this phone calls the computer.
   String get label => remark.isNotEmpty ? remark : hostName;
 
@@ -48,7 +91,7 @@ final class PairingRecord {
       final DevicePairingPayload payload = DevicePairingPayload.fromJson(
         Map<String, Object?>.from(value['pair']! as Map),
       );
-      return PairingRecord(
+      final record = PairingRecord(
         payload: payload,
         hostName: value['hostName'] is String
             ? value['hostName']! as String
@@ -62,6 +105,69 @@ final class PairingRecord {
         lastSyncedAt: DateTime.tryParse('${value['lastSyncedAt'] ?? ''}'),
         remark: value['remark'] is String ? value['remark']! as String : '',
       );
+      for (final key in ['favorites', 'pendingSeen']) {
+        final ids = value[key];
+        if (ids is List) {
+          (key == 'favorites' ? record.favorites : record.pendingSeen).addAll(
+            ids
+                .whereType<String>()
+                .where((id) => id.isNotEmpty && id.length <= 200)
+                .take(200),
+          );
+        }
+      }
+      if (value['missedKeys'] case final List keys) {
+        record.missedKeys.addAll(
+          keys
+              .whereType<String>()
+              .where((key) => key.length <= 256)
+              .take(CompanionStore.maximumEventsPerComputer),
+        );
+      }
+      if (value['resolvedActivityIds'] case final List ids) {
+        for (final id in ids.whereType<String>()) {
+          record.resolve(id);
+        }
+      }
+      if (value['suspendedActivityIds'] case final List ids) {
+        record.suspendedActivityIds.addAll(
+          ids
+              .whereType<String>()
+              .where(
+                (id) =>
+                    id.isNotEmpty &&
+                    id.length <= 200 &&
+                    !record.resolvedActivityIds.contains(id),
+              )
+              .take(512),
+        );
+      }
+      if (value['postedRequests'] case final Map entries) {
+        for (final entry in entries.entries.take(256)) {
+          final tag = entry.key;
+          final id = entry.value;
+          if (tag is String &&
+              RegExp(r'^[0-9a-f]{64}$').hasMatch(tag) &&
+              id is String &&
+              id.isNotEmpty &&
+              id.length <= 200) {
+            record.postedRequests[tag] = id;
+          }
+        }
+      }
+      if (value['snoozedUntil'] case final Map entries) {
+        for (final entry in entries.entries.take(
+          CompanionStore.maximumEventsPerComputer,
+        )) {
+          final until = DateTime.tryParse('${entry.value}');
+          if (until != null &&
+              entry.key is String &&
+              (entry.key as String).length <= 256) {
+            record.snoozedUntil[entry.key as String] = until;
+          }
+        }
+      }
+      return record;
     } on Object {
       return null;
     }
@@ -70,6 +176,19 @@ final class PairingRecord {
   Map<String, Object?> toJson() => <String, Object?>{
     'pair': payload.toJson(),
     'hostName': hostName,
+    if (favorites.isNotEmpty) 'favorites': favorites.toList(),
+    if (pendingSeen.isNotEmpty) 'pendingSeen': pendingSeen.toList(),
+    if (missedKeys.isNotEmpty) 'missedKeys': missedKeys.toList(),
+    if (resolvedActivityIds.isNotEmpty)
+      'resolvedActivityIds': resolvedActivityIds.toList(),
+    if (suspendedActivityIds.isNotEmpty)
+      'suspendedActivityIds': suspendedActivityIds.toList(),
+    if (postedRequests.isNotEmpty) 'postedRequests': postedRequests,
+    if (snoozedUntil.isNotEmpty)
+      'snoozedUntil': {
+        for (final entry in snoozedUntil.entries)
+          entry.key: entry.value.toUtc().toIso8601String(),
+      },
     'agentNotificationsEnabled': agentNotificationsEnabled,
     'vibrationEnabled': vibrationEnabled,
     'manualDisconnect': manualDisconnect,

@@ -1,0 +1,8 @@
+date,source,total_tokens,input_tokens,output_tokens,cached_input_tokens,cache_write_input_tokens,reasoning_output_tokens,non_cached_tokens,total_confidence,date_attribution,breakdown_complete,event_count,partial_event_count,coverage_status,coverage_diagnostics,internal_function
+2026-02-05,codex,100,80,20,5,0,,95,exact,exact,true,1,0,partial_or_unavailable,"daily_attribution_gap,incomplete_cumulative_totals",
+2026-02-05,pi,10,7,3,2,0,,8,exact,exact,true,1,0,partial_or_unavailable,"daily_attribution_gap,incomplete_cumulative_totals",
+2026-02-06,claude-code,31,27,4,4,0,,27,exact,exact,true,2,0,partial_or_unavailable,"daily_attribution_gap,incomplete_cumulative_totals",
+2026-02-06,codex,50,35,15,3,0,,47,exact,exact,true,1,0,partial_or_unavailable,"daily_attribution_gap,incomplete_cumulative_totals",
+2026-02-07,pi,9,,4,,,,,lower_bound,exact,false,1,1,partial_or_unavailable,"daily_attribution_gap,incomplete_cumulative_totals",
+2026-02-08,codex,70,50,20,3,0,,67,exact,uncertain,true,2,0,partial_or_unavailable,"daily_attribution_gap,incomplete_cumulative_totals",
+2026-02-09,codex,10,7,3,1,0,,9,exact,exact,true,1,0,partial_or_unavailable,"daily_attribution_gap,incomplete_cumulative_totals",

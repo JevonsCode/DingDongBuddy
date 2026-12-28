@@ -1,0 +1,283 @@
+{
+  "claude-code": {
+    "name": "Claude Code",
+    "detect": [
+      {
+        "command": "claude"
+      },
+      {
+        "path": "~/.claude.json"
+      },
+      {
+        "path": "~/.claude"
+      }
+    ],
+    "requiresAppData": false,
+    "mcp": {
+      "file": "~/.claude.json",
+      "format": "claude-json"
+    },
+    "hooks": {
+      "file": "~/.claude/settings.json",
+      "format": "claude-hooks",
+      "events": {
+        "notification": "Notification",
+        "permissionRequest": "PermissionRequest",
+        "sessionStart": "SessionStart",
+        "userPromptSubmit": "UserPromptSubmit",
+        "stop": "Stop",
+        "preCompact": "PreCompact"
+      }
+    },
+    "permissions": {
+      "file": "~/.claude/settings.json"
+    },
+    "instructions": {
+      "file": "~/.claude/CLAUDE.md"
+    }
+  },
+  "claude-desktop": {
+    "name": "Claude Desktop",
+    "os": [
+      "macos",
+      "windows"
+    ],
+    "detect": [
+      {
+        "path": "{appData}/Claude"
+      }
+    ],
+    "requiresAppData": true,
+    "mcp": {
+      "file": "{appData}/Claude/claude_desktop_config.json",
+      "format": "mcp-servers-json"
+    }
+  },
+  "codex": {
+    "name": "Codex",
+    "detect": [
+      {
+        "command": "codex"
+      },
+      {
+        "path": "{home}/config.toml"
+      }
+    ],
+    "home": {
+      "env": "CODEX_HOME",
+      "default": "~/.codex"
+    },
+    "requiresAppData": false,
+    "mcp": {
+      "file": "{home}/config.toml",
+      "format": "codex-toml"
+    },
+    "hooks": {
+      "file": "{home}/hooks.json",
+      "tomlFile": "{home}/config.toml",
+      "format": "codex-hooks",
+      "events": {
+        "permissionRequest": "PermissionRequest",
+        "sessionStart": "SessionStart",
+        "userPromptSubmit": "UserPromptSubmit",
+        "stop": "Stop",
+        "preCompact": "PreCompact"
+      }
+    },
+    "instructions": {
+      "file": "{home}/AGENTS.md",
+      "overrideFile": "{home}/AGENTS.override.md"
+    }
+  },
+  "cursor": {
+    "name": "Cursor",
+    "detect": [
+      {
+        "command": "cursor"
+      },
+      {
+        "path": "~/.cursor"
+      }
+    ],
+    "requiresAppData": false,
+    "mcp": {
+      "file": "~/.cursor/mcp.json",
+      "format": "mcp-servers-json"
+    },
+    "hooks": {
+      "file": "~/.cursor/hooks.json",
+      "format": "cursor-hooks",
+      "events": {
+        "sessionStart": "sessionStart",
+        "userPromptSubmit": "beforeSubmitPrompt",
+        "stop": "stop",
+        "agentResponse": "afterAgentResponse"
+      }
+    }
+  },
+  "gemini-cli": {
+    "name": "Gemini CLI",
+    "detect": [
+      {
+        "command": "gemini"
+      },
+      {
+        "path": "{home}/.gemini/settings.json"
+      }
+    ],
+    "home": {
+      "env": "GEMINI_CLI_HOME",
+      "default": "~"
+    },
+    "requiresAppData": false,
+    "mcp": {
+      "file": "{home}/.gemini/settings.json",
+      "format": "mcp-servers-json"
+    }
+  },
+  "kiro": {
+    "name": "Kiro",
+    "detect": [
+      {
+        "command": "kiro"
+      },
+      {
+        "command": "kiro-cli"
+      },
+      {
+        "path": "{home}/settings/mcp.json"
+      }
+    ],
+    "home": {
+      "env": "KIRO_HOME",
+      "default": "~/.kiro"
+    },
+    "requiresAppData": false,
+    "mcp": {
+      "file": "{home}/settings/mcp.json",
+      "format": "kiro-json"
+    }
+  },
+  "qwen-code": {
+    "name": "Qwen Code",
+    "detect": [
+      {
+        "command": "qwen"
+      },
+      {
+        "path": "{home}/settings.json"
+      }
+    ],
+    "home": {
+      "env": "QWEN_HOME",
+      "default": "~/.qwen"
+    },
+    "requiresAppData": false,
+    "mcp": {
+      "file": "{home}/settings.json",
+      "format": "mcp-servers-json"
+    }
+  },
+  "opencode": {
+    "name": "OpenCode",
+    "detect": [
+      {
+        "command": "opencode"
+      },
+      {
+        "path": "{configHome}/opencode/opencode.json"
+      },
+      {
+        "path": "{configHome}/opencode/opencode.jsonc"
+      }
+    ],
+    "manualWhenEnv": [
+      "OPENCODE_CONFIG",
+      "OPENCODE_CONFIG_CONTENT",
+      "OPENCODE_CONFIG_DIR"
+    ],
+    "requiresAppData": false,
+    "mcp": {
+      "file": [
+        "{configHome}/opencode/opencode.jsonc",
+        "{configHome}/opencode/opencode.json"
+      ],
+      "format": "opencode-json"
+    }
+  },
+  "antigravity": {
+    "name": "Antigravity",
+    "detect": [
+      {
+        "command": "antigravity"
+      },
+      {
+        "path": "~/.gemini/antigravity"
+      },
+      {
+        "path": "~/.gemini/config"
+      }
+    ],
+    "requiresAppData": false
+  },
+  "antigravity-cli": {
+    "name": "Antigravity CLI",
+    "detect": [
+      {
+        "command": "agy"
+      },
+      {
+        "path": "~/.gemini/antigravity-cli"
+      }
+    ],
+    "requiresAppData": false
+  },
+  "copilot-cli": {
+    "name": "GitHub Copilot CLI",
+    "detect": [
+      {
+        "command": "copilot"
+      },
+      {
+        "path": "~/.copilot"
+      }
+    ],
+    "requiresAppData": false
+  },
+  "grok-build": {
+    "name": "Grok Build",
+    "detect": [
+      {
+        "command": "grok"
+      },
+      {
+        "path": "~/.grok"
+      }
+    ],
+    "requiresAppData": false
+  },
+  "pi": {
+    "name": "Pi",
+    "detect": [
+      {
+        "command": "pi"
+      },
+      {
+        "path": "~/.pi/agent"
+      }
+    ],
+    "requiresAppData": false
+  },
+  "windsurf": {
+    "name": "Windsurf",
+    "detect": [
+      {
+        "command": "windsurf"
+      },
+      {
+        "path": "~/.codeium/windsurf"
+      }
+    ],
+    "requiresAppData": false
+  }
+}

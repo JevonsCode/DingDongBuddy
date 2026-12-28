@@ -1,0 +1,4 @@
+date,source,total_tokens,input_tokens,output_tokens,cached_input_tokens,cache_write_input_tokens,reasoning_output_tokens,non_cached_tokens,total_confidence,date_attribution,breakdown_complete,event_count,partial_event_count,coverage_status,coverage_diagnostics,internal_function
+2025-12-31,codex,150,100,50,30,0,9,120,exact,exact,true,1,0,partial_or_unavailable,"malformed_usage_rows,no_importable_logs,source_missing",
+2026-01-01,claude-code,17,12,,,,,,lower_bound,exact,false,1,1,partial_or_unavailable,"malformed_usage_rows,no_importable_logs,source_missing",
+2026-01-01,dingdong,150,100,50,30,0,9,120,exact,exact,true,1,0,partial_or_unavailable,"malformed_usage_rows,no_importable_logs,source_missing",connectionTest

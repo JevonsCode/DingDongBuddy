@@ -1,13 +1,15 @@
 name: dingdong_mobile
 description: DingDong Android companion.
 publish_to: none
-version: 0.3.0+6
+version: 0.4.7+14
 
 environment:
   sdk: ^3.12.2
 
 dependencies:
+  characters: ^1.4.1
   connectivity_plus: ^7.3.1
+  crypto: ^3.0.7
   dingdong_link_protocol:
     path: ../packages/dingdong_link_protocol
   file_picker: ^10.3.3
@@ -15,6 +17,8 @@ dependencies:
     sdk: flutter
   flutter_foreground_task: ^11.0.3
   flutter_local_notifications: ^22.3.2
+  flutter_localizations:
+    sdk: flutter
   path_provider: ^2.1.5
 
 dev_dependencies:

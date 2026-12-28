@@ -4,7 +4,8 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:dingdong_link_protocol/dingdong_link_protocol.dart';
-import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
+import 'package:flutter/foundation.dart'
+    show debugPrint, kDebugMode, visibleForTesting;
 
 enum LinkState {
   connecting,
@@ -26,8 +27,13 @@ abstract interface class LinkSocket {
 
 typedef LinkSocketConnector = Future<LinkSocket> Function(Uri uri);
 
-Future<LinkSocket> connectIoSocket(Uri uri) async {
-  final Future<WebSocket> connecting = WebSocket.connect(uri.toString());
+Future<LinkSocket> connectIoSocket(Uri uri) => _openIoSocket(uri, null);
+
+Future<LinkSocket> _openIoSocket(Uri uri, HttpClient? client) async {
+  final Future<WebSocket> connecting = WebSocket.connect(
+    uri.toString(),
+    customClient: client,
+  );
   final WebSocket socket;
   try {
     socket = await connecting.timeout(const Duration(seconds: 15));
@@ -70,6 +76,8 @@ final class _IoLinkSocket implements LinkSocket {
   String? get closeReason => _socket.closeReason;
 }
 
+enum RelaySendFailure implements Exception { offline, changed }
+
 /// One encrypted relay session with a paired computer, joining as the `peer`
 /// side like the PWA (docs/app/app-connection.js). It never answers WebRTC
 /// offers; after `welcome` it asks the desktop to keep this device on the
@@ -100,9 +108,47 @@ final class RelayPeer {
   final SecureMessageCodec _codec;
   final DateTime Function() _clock;
 
+  HttpClient? _opening;
   LinkSocket? _socket;
   StreamSubscription<dynamic>? _subscription;
   Timer? _retryTimer;
+  Timer? _handshakeTimer;
+  DateTime? _handshakeDeadline;
+
+  void _cancelHandshake() {
+    _handshakeTimer?.cancel();
+    _handshakeTimer = null;
+    _handshakeDeadline = null;
+  }
+
+  // Bound the relay ready and host welcome steps independently. A relay
+  // answering heartbeats does not prove the paired host got our hello.
+  void _expectHandshake() {
+    _cancelHandshake();
+    const Duration limit = Duration(seconds: 12);
+    _handshakeDeadline = _clock().add(limit);
+    _handshakeTimer = Timer(limit, _handshakeExpired);
+  }
+
+  void _handshakeExpired() {
+    if (_closed || _handshakeDeadline == null || _socket == null) return;
+    _dropSocket('Handshake timed out');
+    _scheduleRetry();
+  }
+
+  void _dropSocket(String reason) {
+    _cancelHandshake();
+    _generation += 1;
+    _opening?.close(force: true);
+    _opening = null;
+    unawaited(_subscription?.cancel());
+    _subscription = null;
+    final LinkSocket? socket = _socket;
+    _socket = null;
+    _helloSent = false;
+    unawaited(socket?.close(1000, reason));
+  }
+
   Duration _retry;
   int _generation = 0;
   bool _closed = false;
@@ -155,17 +201,10 @@ final class RelayPeer {
       networkAvailable();
       return;
     }
-    if (_state == LinkState.connecting) return;
-    final LinkSocket? socket = _socket;
-    if (socket == null) return;
+    if (_socket == null && _state != LinkState.connecting) return;
     _log('network changed; reconnecting');
     _retry = _initialRetry;
-    _generation += 1;
-    unawaited(_subscription?.cancel());
-    _subscription = null;
-    _socket = null;
-    _helloSent = false;
-    unawaited(socket.close(1000, 'Network changed'));
+    _dropSocket('Network changed');
     _setState(LinkState.offline);
     connect();
   }
@@ -175,7 +214,13 @@ final class RelayPeer {
   void tick([DateTime? now]) {
     final DateTime current = now ?? _clock();
     if (_closed) return;
-    if (_state == LinkState.connected && _socket != null) {
+    final DateTime? deadline = _handshakeDeadline;
+    if (deadline != null && !current.isBefore(deadline)) {
+      _handshakeExpired();
+      return;
+    }
+    if ((_state == LinkState.connected || _state == LinkState.waiting) &&
+        _socket != null) {
       _checkLiveness(current);
       return;
     }
@@ -191,7 +236,10 @@ final class RelayPeer {
   /// Puts the peer in the connected state without a computer, for tests of
   /// the liveness watchdog.
   @visibleForTesting
-  void debugMarkConnectedForTest() => _state = LinkState.connected;
+  void debugMarkConnectedForTest() {
+    _cancelHandshake();
+    _state = LinkState.connected;
+  }
 
   /// Whether the relay answers the text frame "ping" itself (newer relays
   /// advertise it in /v1/config). Older relays would forward it to the
@@ -235,7 +283,10 @@ final class RelayPeer {
 
   Future<void> close({LinkState finalState = LinkState.disconnected}) async {
     _closed = true;
+    _cancelHandshake();
     _generation += 1;
+    _opening?.close(force: true);
+    _opening = null;
     _retryTimer?.cancel();
     await _subscription?.cancel();
     final LinkSocket? socket = _socket;
@@ -248,13 +299,13 @@ final class RelayPeer {
     final LinkSocket? socket = _socket;
     if (socket == null ||
         (_state != LinkState.connected && message['type'] != 'hello')) {
-      throw StateError('电脑当前不在线');
+      throw RelaySendFailure.offline;
     }
     final String frame = encodeDeviceLinkRelayFrame(
       type: 'data',
       envelope: await _codec.seal(message),
     );
-    if (!identical(socket, _socket)) throw StateError('连接已经变化，请重试');
+    if (!identical(socket, _socket)) throw RelaySendFailure.changed;
     socket.add(frame);
   }
 
@@ -264,9 +315,27 @@ final class RelayPeer {
     _setState(LinkState.connecting);
     final LinkSocket socket;
     try {
-      socket = await _connector(
-        deviceLinkRelaySocketUri(pairing.relayUrl, pairing.room, 'peer'),
+      final Uri uri = deviceLinkRelaySocketUri(
+        pairing.relayUrl,
+        pairing.room,
+        'peer',
       );
+      if (_connector == connectIoSocket) {
+        // Cancel the underlying HTTP upgrade on a route change. Just
+        // ignoring a late result could evict the new peer on the relay.
+        final HttpClient client = HttpClient();
+        _opening = client;
+        try {
+          socket = await _openIoSocket(uri, client);
+        } finally {
+          if (identical(_opening, client)) {
+            _opening = null;
+            client.close(force: true);
+          }
+        }
+      } else {
+        socket = await _connector(uri);
+      }
     } on Object {
       if (generation == _generation && !_closed) _scheduleRetry();
       return;
@@ -275,13 +344,19 @@ final class RelayPeer {
       await socket.close(1000, 'Superseded');
       return;
     }
+    // Do not apply an unanswered ping from the previous route to this one.
+    _pingSentAt = null;
+    _lastInboundAt = null;
     _socket = socket;
+    _expectHandshake();
     _subscription = socket.stream.listen(
       (dynamic data) {
         if (data is! String) return;
         _inbound = _inbound
             .then((_) => _handleFrame(data, generation))
-            .catchError((Object error) => _log('frame failed: $error'));
+            .catchError(
+              (Object error) => _log('frame failed: ${error.runtimeType}'),
+            );
       },
       onDone: () => _ended(generation, socket),
       onError: (Object _) => _ended(generation, socket),
@@ -291,6 +366,7 @@ final class RelayPeer {
 
   void _ended(int generation, LinkSocket socket) {
     if (generation != _generation || _closed) return;
+    _cancelHandshake();
     _socket = null;
     _subscription = null;
     _helloSent = false;
@@ -306,7 +382,7 @@ final class RelayPeer {
   void _scheduleRetry() {
     _setState(LinkState.offline);
     final Duration delay = _retry;
-    _nextRetryAt = DateTime.now().add(delay + const Duration(seconds: 5));
+    _nextRetryAt = _clock().add(delay + const Duration(seconds: 5));
     _retry = Duration(
       milliseconds: min(
         _maximumRetry.inMilliseconds,
@@ -319,8 +395,9 @@ final class RelayPeer {
   }
 
   Future<void> _handleFrame(String raw, int generation) async {
-    if (generation != _generation) return;
+    if (generation != _generation || _closed || _socket == null) return;
     _lastInboundAt = _clock();
+    _pingSentAt = null;
     if (raw == relayHeartbeatResponse) return;
     if (utf8.encode(raw).length > deviceLinkMaximumRelayFrameBytes) return;
     final Object? decoded;
@@ -332,14 +409,17 @@ final class RelayPeer {
     if (decoded is! Map) return;
     final Object? type = decoded['type'];
     if (type == 'relay') {
-      _log('relay event ${decoded['event']}');
       switch (decoded['event']) {
         case 'ready':
-          if (_state == LinkState.connecting) _setState(LinkState.waiting);
+          if (_state == LinkState.connecting) {
+            if (!_helloSent) _cancelHandshake();
+            _setState(LinkState.waiting);
+          }
         case 'host_joined':
-          _retry = _initialRetry;
+          if (isConnected) return;
           await _sendHello();
         case 'host_left':
+          _cancelHandshake();
           _helloSent = false;
           _setState(LinkState.waiting);
       }
@@ -354,8 +434,11 @@ final class RelayPeer {
       _log('dropped an envelope that did not decrypt: ${error.runtimeType}');
       return;
     }
-    if (generation != _generation) return;
+    if (generation != _generation || _closed || _socket == null) return;
     if (message['type'] == 'welcome') {
+      if (!_helloSent) return;
+      _cancelHandshake();
+      _retry = _initialRetry;
       _setState(LinkState.connected);
       await send(<String, Object?>{
         'type': 'settings.update',
@@ -363,21 +446,28 @@ final class RelayPeer {
         'transportPreference': 'serviceRelay',
       });
     }
-    await _onMessage(message);
+    // Frames still in flight when the desktop left must not repopulate a
+    // disconnected clipboard or raise an alert before the next handshake.
+    if (generation == _generation && !_closed && isConnected) {
+      await _onMessage(message);
+    }
   }
 
   Future<void> _sendHello() async {
     if (_helloSent) return;
     _helloSent = true;
+    _expectHandshake();
+    final int generation = _generation;
     try {
       await send(_hello());
     } on Object {
-      _helloSent = false;
+      if (_generation == generation) _handshakeExpired();
     }
   }
 
-  void _log(String text) =>
-      debugPrint('DingDongRelay[${pairing.hostName}] $text');
+  void _log(String text) {
+    if (kDebugMode) debugPrint('DingDongRelay $text');
+  }
 
   void _setState(LinkState next) {
     if (_state == next) return;

@@ -1,0 +1,199 @@
+{
+  "base": {
+    "codex": [
+      {
+        "type": "session_meta",
+        "payload": {
+          "id": "synthetic-codex-session"
+        }
+      },
+      {
+        "type": "event_msg",
+        "timestamp": "2026-02-05T10:00:00Z",
+        "payload": {
+          "type": "token_count",
+          "info": {
+            "total_token_usage": {
+              "total_tokens": 100,
+              "input_tokens": 80,
+              "output_tokens": 20,
+              "cached_input_tokens": 5
+            }
+          }
+        }
+      },
+      {
+        "type": "event_msg",
+        "timestamp": "2026-02-06T10:00:00Z",
+        "payload": {
+          "type": "token_count",
+          "info": {
+            "total_token_usage": {
+              "total_tokens": 150,
+              "input_tokens": 115,
+              "output_tokens": 35,
+              "cached_input_tokens": 8
+            }
+          }
+        }
+      }
+    ],
+    "claude": [
+      {
+        "type": "assistant",
+        "timestamp": "2026-02-05T11:00:00Z",
+        "sessionId": "synthetic-claude-session",
+        "requestId": "synthetic-stream",
+        "message": {
+          "content": "SYNTHETIC-SHOULD-NOT-BE-PERSISTED",
+          "usage": {
+            "input_tokens": 4,
+            "output_tokens": 2,
+            "cache_read_input_tokens": 2,
+            "cache_creation_input_tokens": 0
+          }
+        }
+      },
+      {
+        "type": "assistant",
+        "timestamp": "2026-02-05T11:00:00Z",
+        "sessionId": "synthetic-claude-session",
+        "requestId": "synthetic-stream",
+        "message": {
+          "content": "SYNTHETIC-SHOULD-NOT-BE-PERSISTED",
+          "usage": {
+            "input_tokens": 9,
+            "output_tokens": 2,
+            "cache_read_input_tokens": 2,
+            "cache_creation_input_tokens": 0
+          }
+        }
+      }
+    ],
+    "pi": [
+      {
+        "type": "session",
+        "id": "synthetic-pi-session"
+      },
+      {
+        "type": "message",
+        "id": "synthetic-reply",
+        "timestamp": "2026-02-05T10:00:00Z",
+        "message": {
+          "role": "assistant",
+          "usage": {
+            "input": 5,
+            "output": 3,
+            "cacheRead": 2,
+            "cacheWrite": 0,
+            "totalTokens": 10
+          }
+        }
+      }
+    ]
+  },
+  "append": {
+    "codex": [
+      {
+        "type": "event_msg",
+        "timestamp": "2026-02-07T10:00:00Z",
+        "payload": {
+          "type": "token_count",
+          "info": {
+            "total_token_usage": {
+              "input_tokens": 160
+            }
+          }
+        }
+      },
+      {
+        "type": "event_msg",
+        "timestamp": "2026-02-08T10:00:00Z",
+        "payload": {
+          "type": "token_count",
+          "info": {
+            "total_token_usage": {
+              "total_tokens": 200,
+              "input_tokens": 150,
+              "output_tokens": 50,
+              "cached_input_tokens": 10
+            }
+          }
+        }
+      },
+      {
+        "type": "event_msg",
+        "timestamp": "2026-02-08T10:00:00Z",
+        "payload": {
+          "type": "token_count",
+          "info": {
+            "total_token_usage": {
+              "total_tokens": 20,
+              "input_tokens": 15,
+              "output_tokens": 5,
+              "cached_input_tokens": 1
+            }
+          }
+        }
+      },
+      {
+        "type": "event_msg",
+        "timestamp": "2026-02-09T10:00:00Z",
+        "payload": {
+          "type": "token_count",
+          "info": {
+            "total_token_usage": {
+              "total_tokens": 30,
+              "input_tokens": 22,
+              "output_tokens": 8,
+              "cached_input_tokens": 2
+            }
+          }
+        }
+      }
+    ],
+    "claude": [
+      {
+        "type": "assistant",
+        "timestamp": "2026-02-06T11:00:00Z",
+        "sessionId": "synthetic-claude-session",
+        "requestId": "synthetic-stream",
+        "message": {
+          "content": "SYNTHETIC-SHOULD-NOT-BE-PERSISTED",
+          "usage": {
+            "input_tokens": 15,
+            "output_tokens": 2,
+            "cache_read_input_tokens": 2,
+            "cache_creation_input_tokens": 0
+          }
+        }
+      },
+      {
+        "type": "assistant",
+        "timestamp": "2026-02-06T11:00:00Z",
+        "sessionId": "synthetic-claude-session",
+        "requestId": "synthetic-independent",
+        "message": {
+          "content": "SYNTHETIC-SHOULD-NOT-BE-PERSISTED",
+          "usage": {
+            "input_tokens": 8,
+            "output_tokens": 2,
+            "cache_read_input_tokens": 2,
+            "cache_creation_input_tokens": 0
+          }
+        }
+      }
+    ],
+    "pi": [
+      {
+        "type": "compaction",
+        "id": "synthetic-summary",
+        "timestamp": "2026-02-07T10:00:00Z",
+        "usage": {
+          "input": 5,
+          "output": 4
+        }
+      }
+    ]
+  }
+}

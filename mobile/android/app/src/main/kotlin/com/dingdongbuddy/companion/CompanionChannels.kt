@@ -8,6 +8,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.net.Uri
 import android.os.Build
+import java.io.File
 
 /**
  * Android notification channels, one per reminder kind, created natively so
@@ -25,19 +26,29 @@ object CompanionChannels {
     private const val GROUP_AGENT = "agent"
     private val retiredChannels = listOf("agent_completion_v1", "agent_attention_v1")
 
+    // Shared with LanguagePreference. Names can be updated in place while
+    // channel ids and all user-controlled notification options stay intact.
+    fun isEnglish(context: Context): Boolean = runCatching {
+        val pref = File(context.filesDir, "dingdong-language")
+        pref.length() == 2L && pref.readText() == "en"
+    }.getOrDefault(false)
+
     fun ensure(context: Context) {
+        val en = isEnglish(context)
         val manager = context.getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannelGroup(NotificationChannelGroup(GROUP_AGENT, "Agent 提醒"))
+        manager.createNotificationChannelGroup(
+            NotificationChannelGroup(GROUP_AGENT, if (en) "AI alerts" else "Agent 提醒"),
+        )
         val audio = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_NOTIFICATION)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build()
         val completion = NotificationChannel(
             COMPLETION,
-            "Agent 完成",
+            if (en) "Task completed" else "Agent 完成",
             NotificationManager.IMPORTANCE_DEFAULT,
         ).apply {
-            description = "Agent 完成一轮任务时提醒。"
+            description = if (en) "Get an alert when an agent finishes a task." else "Agent 完成一轮任务时提醒。"
             group = GROUP_AGENT
             setSound(rawUri(context, "agent_completion"), audio)
             enableVibration(true)
@@ -46,10 +57,10 @@ object CompanionChannels {
         }
         val attention = NotificationChannel(
             ATTENTION,
-            "Agent 需要你处理",
+            if (en) "Action required" else "Agent 需要你处理",
             NotificationManager.IMPORTANCE_HIGH,
         ).apply {
-            description = "Agent 等待你确认、授权或回答问题时提醒。"
+            description = if (en) "An agent is waiting for approval or an answer." else "Agent 等待你确认、授权或回答问题时提醒。"
             group = GROUP_AGENT
             setSound(rawUri(context, "agent_attention"), audio)
             enableVibration(true)
@@ -59,10 +70,10 @@ object CompanionChannels {
         }
         val connection = NotificationChannel(
             CONNECTION,
-            "连接状态",
+            if (en) "Connection status" else "连接状态",
             NotificationManager.IMPORTANCE_MIN,
         ).apply {
-            description = "保持与电脑的加密连接，用于及时收到 Agent 提醒。"
+            description = if (en) "Keep an encrypted connection for timely AI alerts." else "保持与电脑的加密连接，用于及时收到 Agent 提醒。"
             setShowBadge(false)
             setSound(null, null)
         }
@@ -70,10 +81,10 @@ object CompanionChannels {
         // missed while offline: shown, but without ringing hours later.
         val late = NotificationChannel(
             LATE,
-            "延迟送达的提醒",
+            if (en) "Delayed alerts" else "延迟送达的提醒",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "离线或被系统暂停期间错过、恢复连接后补发的 Agent 提醒，不响铃。"
+            description = if (en) "Receive missed alerts silently after reconnecting." else "离线或被系统暂停期间错过、恢复连接后补发的 Agent 提醒，不响铃。"
             group = GROUP_AGENT
             setSound(null, null)
             enableVibration(false)

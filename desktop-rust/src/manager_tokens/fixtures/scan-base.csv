@@ -1,0 +1,5 @@
+date,source,total_tokens,input_tokens,output_tokens,cached_input_tokens,cache_write_input_tokens,reasoning_output_tokens,non_cached_tokens,total_confidence,date_attribution,breakdown_complete,event_count,partial_event_count,coverage_status,coverage_diagnostics,internal_function
+2026-02-05,claude-code,13,11,2,2,0,,11,exact,exact,true,1,0,complete_scan,,
+2026-02-05,codex,100,80,20,5,0,,95,exact,exact,true,1,0,complete_scan,,
+2026-02-05,pi,10,7,3,2,0,,8,exact,exact,true,1,0,complete_scan,,
+2026-02-06,codex,50,35,15,3,0,,47,exact,exact,true,1,0,complete_scan,,

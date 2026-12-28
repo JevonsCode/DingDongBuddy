@@ -1,66 +1,286 @@
-import 'dart:ui' show PathMetric;
+import 'dart:async';
 
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
+import '../l10n/localizations.dart';
+import 'clip_text.dart';
 import 'companion_controller.dart';
 import 'formatters.dart';
+import 'inbox_widgets.dart';
+import 'reading_text.dart';
 import 'tokens.dart';
 import 'widgets.dart';
 
-/// "收到的内容": items the computer shared (`.clipboard-card`).
-class ClipboardPanel extends StatelessWidget {
+enum _Filter { all, favorite, text, link, code, file }
+
+class ClipboardPanel extends StatefulWidget {
   const ClipboardPanel({
     super.key,
+    required this.scroll,
     required this.controller,
     required this.computer,
+    required this.query,
+    required this.resetQuery,
   });
-
   final CompanionController controller;
+  final ScrollController scroll;
   final ComputerView computer;
+  final String query;
+  final VoidCallback resetQuery;
+
+  @override
+  State<ClipboardPanel> createState() => _ClipboardPanelState();
+}
+
+class _ClipboardPanelState extends State<ClipboardPanel>
+    with AutomaticKeepAliveClientMixin {
+  ScrollController get _scroll => widget.scroll;
+  _Filter _filter = _Filter.all;
+  String get _query => widget.query;
+  Timer? _lookup;
+  int _searchRevision = 0;
+  bool _searching = false;
+  bool _searchFailed = false;
+  Map<String, String> _excerpts = const {};
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshSearch();
+  }
+
+  void _refreshSearch() {
+    _lookup?.cancel();
+    final revision = ++_searchRevision;
+    _excerpts = const {};
+    _searchFailed = false;
+    final room = widget.computer.room;
+    final query = _query;
+    _searching =
+        query.isNotEmpty && widget.computer.longTextVersions.isNotEmpty;
+    if (!_searching) return;
+    _lookup = Timer(const Duration(milliseconds: 140), () async {
+      final result = await widget.controller.findLongClips(room, query);
+      if (!mounted || revision != _searchRevision) return;
+      setState(() {
+        _searching = false;
+        _searchFailed = result == null;
+        _excerpts = result ?? const {};
+      });
+    });
+  }
+
+  @override
+  void didUpdateWidget(ClipboardPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.query != widget.query ||
+        oldWidget.computer.room != widget.computer.room ||
+        (_query.isNotEmpty &&
+            !setEquals(
+              oldWidget.computer.longTextVersions,
+              widget.computer.longTextVersions,
+            ))) {
+      _refreshSearch();
+    }
+    if (oldWidget.query != widget.query) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _scroll.hasClients) _scroll.jumpTo(0);
+      });
+    }
+  }
+
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  void dispose() {
+    _lookup?.cancel();
+    super.dispose();
+  }
+
+  bool _matches(Map<String, Object?> item) {
+    if (item['sensitive'] == true) {
+      return _filter == _Filter.all && _query.isEmpty;
+    }
+    final kind = item['kind'];
+    final file = item['fileName'] != null || kind == 'file' || kind == 'image';
+    final bool match = switch (_filter) {
+      _Filter.all => true,
+      _Filter.favorite => item['favorite'] == true,
+      _Filter.link => kind == 'url',
+      _Filter.file => file,
+      _Filter.code => kind == 'code' || kind == 'command' || kind == 'json',
+      _Filter.text => !file && (kind == 'text' || kind == 'path'),
+    };
+    if (!match || _query.isEmpty) return match;
+    if (_excerpts.containsKey(item['version'])) return true;
+    return [
+      'title',
+      'preview',
+      'fileName',
+      'source',
+    ].any((key) => (item[key] as String? ?? '').toLowerCase().contains(_query));
+  }
+
+  void _update(_Filter filter) {
+    setState(() => _filter = filter);
+    if (_scroll.hasClients) _scroll.jumpTo(0);
+  }
 
   @override
   Widget build(BuildContext context) {
-    final DingTokens t = DingTokens.of(context);
-    final List<Map<String, Object?>> items = computer.items;
-    final Set<String> pending = computer.pendingFiles;
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
-      children: <Widget>[
-        SectionHeading(
-          title: '收到的内容',
-          trailing: Text(
-            computer.lastSyncAt == null
-                ? '尚未同步'
-                : formatTime(computer.lastSyncAt),
-            style: TextStyle(
-              fontSize: 10,
-              fontWeight: FontWeight.w600,
-              color: t.textSecondary,
+    super.build(context);
+    final t = DingTokens.of(context);
+    final computer = widget.computer;
+    final items = computer.items;
+    final results = items.where(_matches).toList();
+    final pending = computer.pendingFiles;
+    final favorites = items
+        .where((item) => item['sensitive'] != true && item['favorite'] == true)
+        .length;
+    final filtered = _query.isNotEmpty || _filter != _Filter.all;
+    final controller = widget.controller;
+    return CustomScrollView(
+      controller: _scroll,
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          sliver: SliverToBoxAdapter(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                FilterStrip<_Filter>(
+                  selected: _filter,
+                  options: {
+                    _Filter.all: context.words.all,
+                    _Filter.favorite: favorites > 0
+                        ? '${context.words.starred} $favorites'
+                        : context.words.starred,
+                    _Filter.text: context.words.text,
+                    _Filter.link: context.words.links,
+                    _Filter.code: context.words.code,
+                    _Filter.file: context.words.files,
+                  },
+                  onChange: _update,
+                ),
+                if (results.isNotEmpty && _query.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(3, 3, 3, 9),
+                    child: Text(
+                      _searching
+                          ? context.words.searchingText
+                          : context.words.matches(results.length),
+                      style: TextStyle(fontSize: 12, color: t.textSecondary),
+                    ),
+                  )
+                else
+                  const SizedBox(height: 5),
+              ],
             ),
           ),
         ),
-        if (items.isEmpty)
-          const ListEmpty(
-            image: 'assets/symbols/clipboard.png',
-            title: '列表还是空的',
-            body: '只有电脑主动发送，或为此设备开启自动发送后，新内容才会出现在这里。',
+        if (_searchFailed)
+          SliverToBoxAdapter(
+            child: TextButton.icon(
+              icon: const Icon(Icons.refresh_rounded),
+              label: Text(context.words.searchUnavailable),
+              onPressed: () => setState(_refreshSearch),
+            ),
+          ),
+        if (results.isEmpty && _searching)
+          SliverToBoxAdapter(
+            child: LinearProgressIndicator(
+              semanticsLabel: context.words.searchingText,
+              backgroundColor: t.accentSoft,
+            ),
+          )
+        else if (results.isEmpty)
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: InboxEmpty(
+              mascot: _query.isNotEmpty
+                  ? 'assets/dingdong-icon.png'
+                  : 'assets/dingdong-rest-icon.png',
+              title: !filtered
+                  ? context.words.emptyClips
+                  : _filter == _Filter.favorite && _query.isEmpty
+                  ? context.words.emptyStars
+                  : context.words.noMatches,
+              body: !filtered
+                  ? context.words.clipHint
+                  : _filter == _Filter.favorite && _query.isEmpty
+                  ? context.words.starHint
+                  : context.words.searchHint,
+              onReset: filtered
+                  ? () {
+                      widget.resetQuery();
+                      _update(_Filter.all);
+                    }
+                  : null,
+            ),
           )
         else
-          for (final Map<String, Object?> item in items) ...<Widget>[
-            _ClipboardCard(
-              item: item,
-              hostName: computer.label,
-              showHostName: controller.computers.length > 1,
-              connected: computer.connected,
-              pending: pending.contains(item['id']),
-              onCopy: () => controller.copyItem(item['id']! as String),
-              onDownload: () => controller.sendForActive(
-                'requestFile',
-                <String, Object?>{'itemId': item['id']},
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            sliver: SliverList.builder(
+              itemCount: results.length,
+              itemBuilder: (context, index) {
+                final item = results[index];
+                final id = item['id']! as String;
+                return _ClipboardCard(
+                  key: ValueKey(id),
+                  item: item,
+                  excerpt: _excerpts[item['version']],
+                  query: _query,
+                  first: _query.isNotEmpty && index == 0,
+                  last: index == results.length - 1,
+                  start: index == 0 || (_query.isNotEmpty && index == 1),
+                  controller: controller,
+                  computer: computer,
+                  pending: pending.contains(id),
+                  onFavorite: () {
+                    HapticFeedback.selectionClick();
+                    controller.setFavorite(
+                      computer.room,
+                      id,
+                      item['favorite'] != true,
+                    );
+                  },
+                  onCopy: () => controller.copyItem(
+                    computer.room,
+                    id,
+                    item['version'] as String?,
+                  ),
+                  onDownload: () => controller.send({
+                    'cmd': 'requestFile',
+                    'room': computer.room,
+                    'itemId': id,
+                    'version': item['fileVersion'],
+                  }),
+                );
+              },
+            ),
+          ),
+        if (results.isNotEmpty && _query.isEmpty)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(18, 4, 18, 10),
+              child: Text(
+                [
+                  context.words.items(results.length),
+                  if (computer.lastSyncAt case final sync?)
+                    context.words.lastSync(
+                      compactTime(sync, words: context.words),
+                    ),
+                ].join('  ·  '),
+                textAlign: TextAlign.center,
+                style: TextStyle(color: t.textSecondary, fontSize: 12),
               ),
             ),
-            const SizedBox(height: 9),
-          ],
+          ),
       ],
     );
   }
@@ -68,317 +288,487 @@ class ClipboardPanel extends StatelessWidget {
 
 class _ClipboardCard extends StatelessWidget {
   const _ClipboardCard({
+    super.key,
     required this.item,
-    required this.hostName,
-    required this.showHostName,
-    required this.connected,
+    required this.excerpt,
+    required this.query,
+    required this.first,
+    required this.start,
+    required this.last,
+    required this.controller,
+    required this.computer,
     required this.pending,
     required this.onCopy,
     required this.onDownload,
+    required this.onFavorite,
   });
-
   final Map<String, Object?> item;
-  final String hostName;
-
-  /// With several computers paired, each item names the one it came from.
-  final bool showHostName;
-  final bool connected;
+  final String? excerpt;
+  final String query;
+  final bool first;
+  final bool start;
+  final bool last;
+  final CompanionController controller;
+  final ComputerView computer;
   final bool pending;
   final VoidCallback onCopy;
   final VoidCallback onDownload;
+  final VoidCallback onFavorite;
 
   @override
   Widget build(BuildContext context) {
-    final DingTokens t = DingTokens.of(context);
-    final String kind = item['kind'] as String? ?? 'text';
-    final String? fileName = item['fileName'] as String?;
-    final bool sensitive = item['sensitive'] == true;
-    final String title = (item['title'] as String?)?.isNotEmpty == true
-        ? item['title']! as String
-        : kindLabel(kind);
-    final String preview = sensitive
-        ? '敏感内容未自动同步'
-        : fileName != null
-        ? '$fileName · ${formatBytes(item['fileSize'] as int?)}'
-        : (item['preview'] as String?) ?? '内容不可用';
-    final bool downloadable = item['downloadable'] != false;
-    final Widget action = fileName != null
-        ? _CardAction(
-            label: !downloadable
-                ? '过大'
-                : pending
-                ? '获取中…'
-                : '下载',
-            onPressed: downloadable && connected && !pending
-                ? onDownload
-                : null,
-          )
-        : _CardAction(
-            label: '复制',
-            icon: 'assets/symbols/copy.png',
-            onPressed: sensitive || item['hasContent'] != true ? null : onCopy,
-          );
-    return Container(
-      decoration: BoxDecoration(
-        color: t.surface,
-        border: Border.all(color: t.border),
-        borderRadius: BorderRadius.circular(DingRadius.card),
-      ),
-      child: Column(
-        children: <Widget>[
-          Padding(
-            padding: const EdgeInsets.all(12),
-            child: Row(
-              children: <Widget>[
-                Container(
-                  width: 38,
-                  height: 38,
-                  decoration: BoxDecoration(
-                    color: t.field,
-                    borderRadius: BorderRadius.circular(10),
+    final t = DingTokens.of(context);
+    final kind = item['kind'] as String? ?? 'text';
+    final sensitive = item['sensitive'] == true;
+    final file = sensitive ? null : item['fileName'] as String?;
+    final size = file == null ? '' : formatBytes(item['fileSize'] as int?);
+    final favorite = item['favorite'] == true;
+    final source = sensitive ? null : item['source'] as String?;
+    final updated = parseDate(item['updatedAt']);
+    final stamp = compactTime(updated, words: context.words);
+    final origin = [
+      computer.label,
+      if (source != null && source.isNotEmpty && source != computer.label)
+        source,
+      if (updated != null) formatTime(updated, words: context.words),
+    ].join('  ·  ');
+    final raw = sensitive ? '' : (item['title'] as String? ?? '').trim();
+    final title = sensitive
+        ? context.words.sensitive
+        : raw.isEmpty
+        ? file ?? kindLabel(kind, words: context.words)
+        : raw;
+    final preview = sensitive
+        ? context.words.privateHint
+        : file ??
+              excerpt ??
+              item['preview'] as String? ??
+              context.words.unavailable;
+    final code = kind == 'code' || kind == 'json' || kind == 'command';
+    final downloadable = item['downloadable'] != false;
+    final VoidCallback? action = sensitive
+        ? null
+        : file == null
+        ? (item['hasContent'] == true ? onCopy : null)
+        : downloadable && computer.connected && !pending
+        ? onDownload
+        : null;
+    final label = file == null
+        ? context.words.copy
+        : !downloadable
+        ? context.words.tooLarge
+        : pending
+        ? context.words.fetching
+        : computer.connected
+        ? context.words.download
+        : context.words.offline;
+    final actionIcon = file == null
+        ? Icons.copy_rounded
+        : Icons.file_download_outlined;
+    final glyph = _ClipGlyph(kind: kind, sensitive: sensitive, file: file);
+    void details() {
+      final navigator = Navigator.of(context);
+      showInboxSheet(
+        context,
+        controller: controller,
+        room: computer.room,
+        available: (current) => current.items.any(
+          (entry) =>
+              entry['id'] == item['id'] &&
+              entry['sensitive'] != true &&
+              entry['version'] == item['version'] &&
+              entry['fileVersion'] == item['fileVersion'] &&
+              (item['version'] == null || current.connected) &&
+              entry['title'] == item['title'] &&
+              entry['preview'] == item['preview'] &&
+              entry['fileName'] == item['fileName'] &&
+              entry['source'] == item['source'],
+        ),
+        title: title,
+        summary: origin,
+        children: [
+          const SizedBox(height: 5),
+          Row(
+            children: [
+              glyph,
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  [
+                    kindLabel(kind, words: context.words),
+                    if (size.isNotEmpty) size,
+                  ].join('  ·  '),
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: t.textSecondary,
                   ),
-                  alignment: Alignment.center,
-                  child: DingSymbol(symbolForKind(kind), opacity: 0.75),
                 ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w700,
-                          color: t.text,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        preview,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11,
-                          height: 1.42,
-                          color: t.textSecondary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 10),
-                action,
-              ],
-            ),
-          ),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            decoration: BoxDecoration(
-              border: Border(top: BorderSide(color: t.border)),
-            ),
-            child: Row(
-              children: <Widget>[
-                Expanded(
-                  child: Text(switch (item['source']) {
-                    final String source when showHostName =>
-                      '$hostName · $source',
-                    final String source => source,
-                    _ => hostName,
-                  }, style: TextStyle(fontSize: 10, color: t.textSecondary)),
-                ),
-                Text(
-                  formatTime(parseDate(item['updatedAt'])),
-                  style: TextStyle(fontSize: 10, color: t.textSecondary),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// `.card-copy`: the accent action on a clipboard card.
-class _CardAction extends StatelessWidget {
-  const _CardAction({required this.label, required this.onPressed, this.icon});
-
-  final String label;
-  final String? icon;
-  final VoidCallback? onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    final DingTokens t = DingTokens.of(context);
-    final bool enabled = onPressed != null;
-    final Color foreground = enabled ? t.onAccent : t.textSecondary;
-    return Material(
-      color: enabled ? t.accent : t.field,
-      borderRadius: BorderRadius.circular(9),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(9),
-        onTap: onPressed,
-        child: Container(
-          constraints: const BoxConstraints(minHeight: 40),
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              if (icon != null) ...<Widget>[
-                Image.asset(
-                  icon!,
-                  width: 15,
-                  height: 15,
-                  color: foreground,
-                  colorBlendMode: BlendMode.srcIn,
-                ),
-                const SizedBox(width: 6),
-              ],
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
-                  color: foreground,
-                ),
+              ),
+              ListenableBuilder(
+                listenable: controller,
+                builder: (context, _) {
+                  final entry = controller.computers
+                      .where((c) => c.room == computer.room)
+                      .firstOrNull
+                      ?.items
+                      .where((clip) => clip['id'] == item['id'])
+                      .firstOrNull;
+                  return _Star(
+                    favorite: entry?['favorite'] == true,
+                    onTap: entry == null || entry['sensitive'] == true
+                        ? null
+                        : () => controller.setFavorite(
+                            computer.room,
+                            entry['id']! as String,
+                            entry['favorite'] != true,
+                          ),
+                  );
+                },
               ),
             ],
           ),
-        ),
-      ),
-    );
-  }
-}
-
-/// `.section-heading`.
-class SectionHeading extends StatelessWidget {
-  const SectionHeading({super.key, required this.title, this.trailing});
-
-  final String title;
-  final Widget? trailing;
-
-  @override
-  Widget build(BuildContext context) {
-    final DingTokens t = DingTokens.of(context);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(2, 0, 2, 11),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: <Widget>[
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.only(top: 3),
+          const SizedBox(height: 14),
+          if (item['version'] case final String version
+              when item['truncated'] == true)
+            ClipText(
+              controller: controller,
+              room: computer.room,
+              version: version,
+              openFull: excerpt != null && query.isNotEmpty,
+              preview: preview,
+              code: code,
+              query: query,
+            )
+          else
+            ReadingText(
+              preview,
+              query: query,
+              style: TextStyle(
+                fontSize: 16,
+                height: 1.65,
+                color: t.text,
+                fontFamily: code ? 'monospace' : null,
+              ),
+            ),
+          if (item['truncated'] == true && item['version'] == null)
+            Padding(
+              padding: const EdgeInsets.only(top: 15),
               child: Text(
-                title,
+                context.words.previewHint,
                 style: TextStyle(
-                  fontSize: 19,
-                  height: 1.25,
-                  letterSpacing: -0.35,
-                  fontWeight: FontWeight.w700,
-                  color: t.text,
+                  color: t.textSecondary,
+                  fontSize: 13,
+                  height: 1.5,
                 ),
+              ),
+            ),
+          const SizedBox(height: 18),
+        ],
+        footer: DingButton(
+          icon: actionIcon,
+          expand: true,
+          label: file == null ? context.words.copyAll : label,
+          onPressed: action == null
+              ? null
+              : () {
+                  navigator.pop();
+                  action();
+                },
+        ),
+      );
+    }
+
+    final body = preview.trim();
+    final showTitle =
+        raw.isNotEmpty &&
+        !_repeatsPreview(
+          raw,
+          body,
+          kindLabel(kind, words: context.words),
+          query,
+        );
+    final primary = showTitle || body.isEmpty ? title : body;
+    final mono = code && !showTitle;
+    final large = MediaQuery.textScalerOf(context).scale(15) > 20;
+    final text = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        MatchText(
+          primary,
+          query: query,
+          maxLines: large ? 3 : 2,
+          excerpt: true,
+          style: TextStyle(
+            fontSize: mono || (kind == 'url' && !showTitle) ? 14 : 15,
+            height: 1.4,
+            fontWeight: showTitle || file != null
+                ? FontWeight.w500
+                : FontWeight.w400,
+            color: t.text,
+            fontFamily: mono ? 'monospace' : null,
+          ),
+        ),
+        if (showTitle && body.isNotEmpty && body != primary)
+          Padding(
+            padding: const EdgeInsets.only(top: 3),
+            child: MatchText(
+              body,
+              query: query,
+              excerpt: true,
+              maxLines: query.isEmpty ? 1 : 2,
+              style: TextStyle(
+                fontSize: code ? 13 : 14,
+                height: 1.45,
+                fontFamily: code ? 'monospace' : null,
+                color: t.textSecondary,
               ),
             ),
           ),
-          ?trailing,
-        ],
-      ),
+      ],
     );
-  }
-}
-
-/// `.list-empty`: dashed placeholder with a mascot or symbol.
-class ListEmpty extends StatelessWidget {
-  const ListEmpty({
-    super.key,
-    required this.image,
-    required this.title,
-    required this.body,
-    this.compact = false,
-  });
-
-  final String image;
-  final String title;
-  final String body;
-  final bool compact;
-
-  @override
-  Widget build(BuildContext context) {
-    final DingTokens t = DingTokens.of(context);
-    return CustomPaint(
-      painter: _DashedBorder(color: t.border, radius: DingRadius.card),
-      child: Container(
-        constraints: BoxConstraints(minHeight: compact ? 142 : 220),
-        padding: const EdgeInsets.all(24),
-        alignment: Alignment.center,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            if (image.contains('/symbols/'))
-              DingSymbol(image, size: compact ? 42 : 52, opacity: 0.75)
-            else
-              DingMascot(image, size: compact ? 42 : 52),
-            const SizedBox(height: 12),
-            Text(
-              title,
-              style: TextStyle(
-                fontSize: 14,
-                fontWeight: FontWeight.w700,
-                color: t.text,
-              ),
-            ),
-            const SizedBox(height: 5),
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 280),
-              child: Text(
-                body,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 11,
-                  height: 1.5,
-                  color: t.textSecondary,
-                ),
-              ),
-            ),
-          ],
+    final sourceHit =
+        query.isNotEmpty && source?.toLowerCase().contains(query) == true;
+    final metadata = [
+      if (file != null && action == null) label,
+      if (sourceHit)
+        source!
+      else if (size.isNotEmpty)
+        size
+      else if (source != null && source.isNotEmpty && source != computer.label)
+        source,
+    ].join('  ·  ');
+    final hasMeta = metadata.isNotEmpty || stamp.isNotEmpty;
+    final meta = Row(
+      children: [
+        glyph,
+        const SizedBox(width: 6),
+        Expanded(
+          child: _ClipMeta(source: metadata, stamp: stamp, query: query),
+        ),
+      ],
+    );
+    final actions = [
+      _Star(favorite: favorite, onTap: onFavorite),
+      DingAction(
+        label: label,
+        icon: actionIcon,
+        color: t.accent,
+        onPressed: action,
+        size: 19,
+      ),
+    ];
+    const radius = Radius.circular(16);
+    return Padding(
+      padding: EdgeInsets.only(bottom: first ? 6 : 0),
+      child: Material(
+        color: t.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(
+            top: start ? radius : Radius.zero,
+            bottom: last || first ? radius : Radius.zero,
+          ),
+          side: first
+              ? BorderSide(color: t.accent, width: 1.5)
+              : BorderSide.none,
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: sensitive ? null : details,
+          child: Container(
+            margin: const EdgeInsets.only(left: 15),
+            padding: const EdgeInsets.fromLTRB(0, 11, 6, 11),
+            decoration: !first && !last
+                ? BoxDecoration(
+                    border: Border(
+                      bottom: BorderSide(color: t.border, width: .6),
+                    ),
+                  )
+                : null,
+            child: sensitive
+                ? Row(
+                    children: [
+                      glyph,
+                      const SizedBox(width: 9),
+                      Expanded(
+                        child: Text(
+                          title,
+                          style: TextStyle(
+                            fontSize: 14,
+                            color: t.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  )
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: large
+                                ? meta
+                                : Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                      text,
+                                      if (hasMeta) ...[
+                                        const SizedBox(height: 5),
+                                        meta,
+                                      ],
+                                    ],
+                                  ),
+                          ),
+                          ...actions,
+                        ],
+                      ),
+                      if (large) text,
+                    ],
+                  ),
+          ),
         ),
       ),
     );
   }
 }
 
-class _DashedBorder extends CustomPainter {
-  const _DashedBorder({required this.color, required this.radius});
-
-  final Color color;
-  final double radius;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final Paint paint = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1;
-    final Path path = Path()
-      ..addRRect(
-        RRect.fromRectAndRadius(
-          Offset.zero & size,
-          Radius.circular(radius),
-        ).deflate(0.5),
-      );
-    for (final PathMetric metric in path.computeMetrics()) {
-      double distance = 0;
-      while (distance < metric.length) {
-        canvas.drawPath(metric.extractPath(distance, distance + 4), paint);
-        distance += 7;
-      }
-    }
+// The desktop uses the first non-empty line (possibly ellipsized) as a
+// title. Preserve a distinct title, including a search hit only it contains.
+bool _repeatsPreview(String title, String body, String kind, String query) {
+  if (body.isEmpty) return false;
+  if (query.isNotEmpty &&
+      title.toLowerCase().contains(query) &&
+      !body.toLowerCase().contains(query)) {
+    return false;
   }
+  if (title == kind || title == body) return true;
+  final newline = body.indexOf('\n');
+  if (newline >= 0 && title == body.substring(0, newline).trimRight()) {
+    return true;
+  }
+  return title.length > 1 &&
+      title.endsWith('…') &&
+      body.startsWith(title.substring(0, title.length - 1));
+}
+
+/// Keep the clock intact. Let the actual rendered widths decide when to
+/// break the line, including during rotation or a change of text scale.
+class _ClipMeta extends StatelessWidget {
+  const _ClipMeta({
+    required this.source,
+    required this.stamp,
+    required this.query,
+  });
+
+  final String source;
+  final String stamp;
+  final String query;
 
   @override
-  bool shouldRepaint(_DashedBorder old) =>
-      old.color != color || old.radius != radius;
+  Widget build(BuildContext context) {
+    final style = TextStyle(
+      fontSize: 12,
+      height: 1.4,
+      color: DingTokens.of(context).textSecondary,
+    );
+    return Wrap(
+      spacing: 9,
+      children: [
+        if (source.isNotEmpty)
+          MatchText(
+            source,
+            query: query,
+            maxLines: 1,
+            excerpt: true,
+            style: style,
+          ),
+        if (stamp.isNotEmpty) Text(stamp, style: style),
+      ],
+    );
+  }
+}
+
+class _Star extends StatelessWidget {
+  const _Star({required this.favorite, required this.onTap});
+  final bool favorite;
+  final VoidCallback? onTap;
+  @override
+  Widget build(BuildContext context) {
+    final t = DingTokens.of(context);
+    return Semantics(
+      toggled: favorite,
+      child: IconButton(
+        tooltip: favorite ? context.words.unstar : context.words.star,
+        onPressed: onTap,
+        color: favorite ? t.star : t.textSecondary,
+        icon: AnimatedSwitcher(
+          duration: dingMotion(context, 185),
+          switchInCurve: Curves.easeOutBack,
+          transitionBuilder: (child, animation) =>
+              ScaleTransition(scale: animation, child: child),
+          child: Icon(
+            favorite ? Icons.star_rounded : Icons.star_border_rounded,
+            key: ValueKey(favorite),
+            size: 21,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// A quiet icon beside the source identifies the type without a second label.
+class _ClipGlyph extends StatelessWidget {
+  const _ClipGlyph({
+    required this.kind,
+    required this.sensitive,
+    required this.file,
+  });
+  final String kind;
+  final bool sensitive;
+  final String? file;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = DingTokens.of(context);
+    final icon = switch (sensitive ? 'private' : kind) {
+      'private' => Icons.lock_outline_rounded,
+      'url' => Icons.link_rounded,
+      'command' => Icons.terminal_rounded,
+      'code' || 'json' => Icons.code_rounded,
+      'path' => Icons.folder_open_rounded,
+      'image' => Icons.image_outlined,
+      'file' => Icons.description_outlined,
+      _ => Icons.notes_rounded,
+    };
+    final ext = file?.split('.').lastOrNull ?? '';
+    final longName =
+        file != null &&
+        file!.length > 24 &&
+        file!.contains('.') &&
+        RegExp(r'^[a-zA-Z0-9]{1,4}$').hasMatch(ext);
+    return Semantics(
+      label: sensitive
+          ? context.words.privateHint
+          : kindLabel(kind, words: context.words),
+      child: ExcludeSemantics(
+        child: longName
+            ? Text(
+                ext.toUpperCase(),
+                textScaler: MediaQuery.textScalerOf(
+                  context,
+                ).clamp(maxScaleFactor: 1.25),
+                style: TextStyle(
+                  fontSize: 11,
+                  color: t.textSecondary,
+                  fontWeight: FontWeight.w500,
+                ),
+              )
+            : Icon(icon, color: t.textSecondary, size: sensitive ? 18 : 16),
+      ),
+    );
+  }
 }

@@ -52,6 +52,10 @@
             </intent-filter>
         </activity>
 
+        <receiver
+            android:name="com.dexterous.flutterlocalnotifications.ActionBroadcastReceiver"
+            android:exported="false" />
+
         <!-- flutter_foreground_task's service hosts the Dart isolate that owns
              the relay sockets. Do not rename it. -->
         <service

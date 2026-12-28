@@ -1,0 +1,1056 @@
+mod search_terms;
+
+use super::*;
+use gpui_component::input::InputEvent;
+use gpui_component::slider::{Slider, SliderEvent, SliderState, SliderValue};
+
+use gpui_component::{
+    button::{Button, ButtonVariants},
+    menu::{DropdownMenu, PopupMenuItem},
+};
+
+fn settings_layout(w: &Window) -> (bool, f32, f32) {
+    let rail = match crate::locale::language_code() {
+        "zh" => 174.,
+        "es" => 228.,
+        _ => 208.,
+    };
+    let compact = w.viewport_size().width < px(rail + 584.);
+    let margin = if compact { 16. } else { 22. };
+    (compact, margin, rail)
+}
+
+pub(crate) fn settings_width(w: &Window) -> Pixels {
+    let (compact, margin, rail) = settings_layout(w);
+    let available = w.viewport_size().width - px(if compact { 0. } else { rail });
+    available - px(2. * margin)
+}
+
+// Native names stay readable even if the current UI language is unfamiliar.
+// Return owned text so a second catalog lookup cannot turn 中文 into Chinese.
+fn language_option(translated: &str, native: &str, short: bool) -> String {
+    if short || translated == native {
+        native.to_owned()
+    } else {
+        format!("{translated} · {native}")
+    }
+}
+
+// A page can own multiple related sections. Filtering still operates on individual
+// sections, so a search for a paste permission takes you to just that control.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Pane {
+    title: &'static str,
+    icon: &'static str,
+    group: u8,
+}
+
+fn pane_for(section: &'static str) -> Pane {
+    let (title, icon, group) = match section {
+        "通用" | "外观" => ("通用与外观", "settings", 0),
+        "键盘快捷键" | "快捷粘贴权限" => ("快捷键", "keyboard", 0),
+        "剪贴板历史" => (section, "clipboard", 0),
+        "通知（声音）" => ("通知与声音", "bell", 1),
+        "最近通知" => (section, "history", 1),
+        "Agent 回复尾部" => ("回复尾部", "text", 1),
+        "Agent API" => (section, "plug", 1),
+        "占用" => ("系统占用", "database", 2),
+        _ => (section, "refresh", 2),
+    };
+    Pane { title, icon, group }
+}
+
+fn is_available(section: &str, only: bool) -> bool {
+    !(only
+        && matches!(
+            section,
+            "最近通知" | "通知（声音）" | "Agent 回复尾部" | "Agent API"
+        ))
+}
+
+fn selected_pane(available: &[Pane], requested: &str) -> Option<Pane> {
+    available
+        .iter()
+        .find(|pane| pane.title == requested)
+        .or_else(|| available.first())
+        .copied()
+}
+
+fn settings_link(
+    id: &'static str,
+    text: &'static str,
+    p: Palette,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    focusable_control(row().id(id), p)
+        .h(px(32.))
+        .gap(px(5.))
+        .px(px(6.))
+        .rounded(px(7.))
+        .cursor_pointer()
+        .hover(move |v| v.bg(rgb(p.selection)))
+        .child(label(text, 13., p.accent))
+        .child(icon("chevron-right", p.accent, 14.))
+        .on_click(click)
+}
+
+fn theme_option(
+    key: &'static str,
+    caption: &'static str,
+    selected: bool,
+    p: Palette,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let glyph = match key {
+        "light" => "sun",
+        "dark" => "moon",
+        _ => "monitor",
+    };
+    let tint = if selected { p.accent } else { p.sub };
+    focusable_control(row().id(key), p)
+        .h(px(31.))
+        .px(px(11.))
+        .gap(px(6.))
+        .rounded(px(7.))
+        .cursor_pointer()
+        .when(selected, |v| v.bg(rgb(p.surface)).shadow_sm())
+        .when(!selected, |v| v.hover(move |v| v.bg(rgb(p.selection))))
+        .child(icon(glyph, tint, 15.))
+        .child(label(caption, 13., tint))
+        .on_click(click)
+}
+
+pub(super) struct Navigation {
+    usage: Entity<storage_usage::StorageUsage>,
+    recent: Entity<activity_history::ActivityHistory>,
+    footer: Entity<footer::FooterSettings>,
+    pub(super) search: Entity<InputState>,
+    port: Entity<InputState>,
+    opacity: Entity<SliderState>,
+    _opacity_watch: Subscription,
+    _port_watch: Subscription,
+    launch_at_login: Result<bool, String>,
+    pub(super) scroll: ScrollHandle,
+    directory: ScrollHandle,
+    panes: std::cell::RefCell<Vec<Pane>>,
+    active: &'static str,
+    filtered: Option<&'static str>,
+    visible: std::cell::Cell<Option<Pane>>,
+    _watch: Subscription,
+}
+
+impl Navigation {
+    pub(super) fn showing_reminders(&self) -> bool {
+        self.visible.get() == Some(pane_for("通知（声音）"))
+    }
+
+    fn select(&mut self, pane: Pane, cx: &App) {
+        if self.search.read(cx).value().trim().is_empty() {
+            self.active = pane.title;
+        } else {
+            self.filtered = Some(pane.title);
+        }
+        self.scroll.set_offset(point(px(0.), px(0.)));
+    }
+
+    pub(super) fn usage_mode_changed(&self, on: bool, cx: &mut App) {
+        self.usage
+            .update(cx, |v, c| v.clipboard_mode_changed(on, c));
+    }
+    pub(super) fn new(
+        store: Rc<Store>,
+        owner: WeakEntity<Workspace>,
+        appearance: Appearance,
+        w: &mut Window,
+        cx: &mut Context<Panel>,
+    ) -> Self {
+        let search = cx.new(|c| InputState::new(w, c).placeholder(crate::locale::ui("搜索设置")));
+        let opacity = cx.new(|_| {
+            SliderState::new()
+                .min(82.)
+                .max(100.)
+                .step(1.)
+                .default_value(f32::from(saved_opacity(&store)))
+        });
+        let opacity_watch = cx.subscribe(&opacity, |s, _, ev: &SliderEvent, c| {
+            if let SliderEvent::Change(SliderValue::Single(n)) = ev {
+                let n = n.round().clamp(82., 100.) as u8;
+                match s
+                    .store
+                    .set_setting(OPACITY_KEY, &(f32::from(n) / 100.).to_string())
+                {
+                    Ok(()) => s.status.opacity.set(n),
+                    Err(e) => s.error = e.to_string(),
+                }
+                c.refresh_windows();
+            }
+        });
+        let port = cx.new(|c| {
+            InputState::new(w, c).default_value(
+                crate::api_port::preference(&store)
+                    .unwrap_or(crate::api_port::DEFAULT)
+                    .to_string(),
+            )
+        });
+        let port_watch = cx.subscribe(&port, |s, field, ev: &InputEvent, c| {
+            if matches!(ev, InputEvent::Change) {
+                if let Ok(value) = crate::api_port::parse(&field.read(c).value())
+                    && let Err(err) = s
+                        .store
+                        .set_setting(crate::api_port::KEY, &value.to_string())
+                {
+                    s.error = err.to_string();
+                }
+                c.notify();
+            }
+        });
+        let scroll = ScrollHandle::new();
+        let watch = cx.subscribe(&search, |s, _, ev: &InputEvent, c| {
+            if matches!(ev, InputEvent::Change) {
+                if let Some(nav) = &mut s.settings_nav {
+                    nav.filtered = None;
+                    nav.scroll.set_offset(point(px(0.), px(0.)));
+                }
+                if s.shortcut_recording.take().is_some() {
+                    s.error.clear();
+                }
+                c.notify();
+            }
+        });
+        Self {
+            usage: cx.new(|c| {
+                storage_usage::StorageUsage::new(
+                    store.dir.clone(),
+                    appearance.clone(),
+                    owner.clone(),
+                    c,
+                )
+            }),
+            recent: cx.new(|c| {
+                activity_history::ActivityHistory::new(
+                    store.clone(),
+                    owner,
+                    appearance.clone(),
+                    w,
+                    c,
+                )
+            }),
+            footer: cx.new(|c| footer::FooterSettings::new(store, appearance, w, c)),
+            search,
+            port,
+            opacity,
+            _opacity_watch: opacity_watch,
+            _port_watch: port_watch,
+            launch_at_login: crate::startup_preferences::launch_at_login()
+                .map_err(|e| e.to_string()),
+            scroll,
+            directory: Default::default(),
+            panes: Default::default(),
+            active: pane_for("通用").title,
+            filtered: None,
+            visible: Default::default(),
+            _watch: watch,
+        }
+    }
+}
+
+fn matches_section(title: &str, keywords: &str, query: &str, only: bool) -> bool {
+    if query.trim().is_empty() {
+        return true;
+    }
+    let translated = std::iter::once(title)
+        .chain(keywords.split_whitespace())
+        .filter_map(crate::locale::search_term)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let terms = format!("{title} {keywords} {translated}").to_lowercase();
+    let (common, mode) = search_terms::phrases(title, crate::locale::language_code(), only);
+    query.split_whitespace().all(|word| {
+        let word = word.to_lowercase();
+        terms.contains(&word) || common.contains(&word) || mode.contains(&word)
+    })
+}
+
+impl Panel {
+    pub(crate) fn focus_updates(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.focus_settings_section("更新", w, c);
+    }
+
+    pub(crate) fn focus_shortcuts(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.focus_settings_section("键盘快捷键", w, c);
+    }
+
+    fn focus_settings_section(
+        &mut self,
+        section: &'static str,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        if let Some(nav) = &mut self.settings_nav {
+            if !nav.search.read(c).value().is_empty() {
+                nav.search.update(c, |v, c| v.set_value("", w, c));
+            }
+            w.focus(&self.focus);
+            nav.active = pane_for(section).title;
+            nav.filtered = None;
+            nav.scroll.set_offset(point(px(0.), px(0.)));
+            self.shortcut_recording = None;
+            c.notify();
+        }
+    }
+    pub(super) fn options(&self, p: Palette, w: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let nav = self.settings_nav.as_ref().expect("settings navigation");
+
+        let query = nav.search.read(cx).value();
+        let theme = self.appearance.mode();
+        let only = self.status.clipboard_mode.get();
+        let on = self.status.monitoring.get();
+        let permitted = self
+            .store
+            .setting(crate::store::clipboard_api::PERMISSION)
+            .as_deref()
+            == Some("true");
+        let mut workspaces = segment_strip(p);
+        for (index, name) in ["动态", "资源库", "剪贴板"].into_iter().enumerate() {
+            workspaces = workspaces.child(segment(
+                ("default-workspace", index),
+                name,
+                self.status.default_tab.get() == index,
+                p,
+                cx.listener(move |s, _, _, c| {
+                    match s.store.set_setting("default_tab", &index.to_string()) {
+                        Ok(()) => s.status.default_tab.set(index),
+                        Err(e) => s.error = e.to_string(),
+                    }
+                    c.notify();
+                }),
+            ));
+        }
+        let mut themes = segment_strip(p);
+        for (k, l) in [("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")] {
+            themes = themes.child(theme_option(
+                k,
+                l,
+                k == theme,
+                p,
+                cx.listener(move |s, _, window, c| {
+                    if let Err(e) = s.store.set_setting("theme", k) {
+                        s.error = e.to_string();
+                    } else {
+                        let _ = s.owner.update(c, |v, c| {
+                            v.theme.set(k);
+                            apply_appearance(k, Some(window), c);
+                            c.notify();
+                        });
+                    }
+                    c.refresh_windows();
+                }),
+            ));
+        }
+        let monitor = switch_control(
+            "monitor",
+            on,
+            p,
+            cx.listener(move |s, _, _, c| {
+                let current = s.status.monitoring.get();
+                if let Err(err) = s
+                    .owner
+                    .update(c, |v, c| v.set_monitoring(!current, c))
+                    .and_then(|saved| saved)
+                {
+                    s.error = err.to_string();
+                }
+                c.notify();
+            }),
+        );
+
+        let data = form_card(p)
+            .child(described_form_row(
+                p,
+                "监听系统剪贴板",
+                "DingDong 运行期间捕获文本、文件和图片。",
+                false,
+                monitor,
+            ))
+            .when(!only, |card| {
+                card.child(described_form_row(
+                    p,
+                    "允许 Agent 读取剪贴板正文",
+                    "默认关闭。关闭时只返回元数据；开启后，敏感记录仍需调用方明确请求。",
+                    true,
+                    switch_control(
+                        "agent-clipboard-body",
+                        permitted,
+                        p,
+                        cx.listener(move |s, _, _, c| {
+                            if let Err(err) = s.store.set_setting(
+                                crate::store::clipboard_api::PERMISSION,
+                                if permitted { "false" } else { "true" },
+                            ) {
+                                s.error = err.to_string();
+                            }
+                            c.refresh_windows();
+                        }),
+                    ),
+                ))
+            });
+        let appearance = form_card(p)
+            .child(form_row(p, "主题", false, themes))
+            .child(form_row(p, "语言", true, {
+                use crate::locale::Preference;
+                let active = Preference::read(&self.store);
+                let short = settings_width(w) < px(510.);
+                let mut choices = segment_strip(p);
+                for (i, (language, key, native)) in [
+                    (Preference::System, "跟随系统", None),
+                    (Preference::English, "英语", Some("English")),
+                    (Preference::Chinese, "中文", Some("中文")),
+                    (Preference::Spanish, "西班牙语", Some("Español")),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let name = crate::locale::ui(key);
+                    let caption = native.map_or_else(
+                        || name.to_owned(),
+                        |native| language_option(name, native, short),
+                    );
+                    choices = choices.child(segment(
+                        ("appearance-language", i),
+                        caption,
+                        active == language,
+                        p,
+                        cx.listener(move |s, _, _, c| {
+                            if let Err(e) = crate::locale::save(&s.store, language) {
+                                s.error = e.to_string();
+                            }
+                            c.refresh_windows();
+                        }),
+                    ));
+                }
+                choices
+            }))
+            .child(form_row(
+                p,
+                crate::locale::message(
+                    "窗口透明度 · {opacity}%",
+                    &[("opacity", &self.status.opacity.get().to_string())],
+                ),
+                true,
+                div().w(px(220.)).child(Slider::new(&nav.opacity)),
+            ))
+            .when(!only, |card| {
+                card.child(form_row(p, "默认页面", true, workspaces))
+            });
+        let general = form_card(p)
+            .child(described_form_row(
+                p,
+                "仅剪贴板模式",
+                "暂停 AI 提醒，保留剪贴板历史、快捷粘贴和设备分享。关闭后恢复原有 AI 设置。",
+                false,
+                switch_control(
+                    "clipboard-only-mode",
+                    only,
+                    p,
+                    cx.listener(move |s, _, _, c| {
+                        let next = !s.status.clipboard_mode.get();
+                        match s.store.set_setting(
+                            crate::clipboard_mode::KEY,
+                            if next { "true" } else { "false" },
+                        ) {
+                            Ok(()) => {
+                                s.status.clipboard_mode.set(next);
+                                s.shortcut_recording = None;
+                                if let Some(nav) = &s.settings_nav {
+                                    nav.usage
+                                        .update(c, |v, c| v.clipboard_mode_changed(next, c));
+                                }
+                                let _ = s
+                                    .status
+                                    .events
+                                    .try_send(crate::platform::Event::ClipboardModeChanged);
+                            }
+                            Err(error) => s.error = error.to_string(),
+                        }
+                        c.refresh_windows();
+                    }),
+                ),
+            ))
+            .when(cfg!(windows), |card| match &nav.launch_at_login {
+                Ok(on) => {
+                    let on = *on;
+                    card.child(described_form_row(
+                        p,
+                        "开机启动",
+                        "登录此电脑后自动启动 DingDong。",
+                        true,
+                        switch_control(
+                            "launch-at-login",
+                            on,
+                            p,
+                            cx.listener(move |s, _, _, c| {
+                                match crate::startup_preferences::set_launch_at_login(&s.store, !on)
+                                {
+                                    Ok(()) => {
+                                        if let Some(nav) = &mut s.settings_nav {
+                                            nav.launch_at_login = Ok(!on);
+                                        }
+                                    }
+                                    Err(err) => s.error = err.to_string(),
+                                }
+                                c.notify();
+                            }),
+                        ),
+                    ))
+                }
+                Err(err) => card.child(form_row(
+                    p,
+                    "开机启动",
+                    false,
+                    label(err.clone(), 12., p.danger),
+                )),
+            })
+            .child(form_row(
+                p,
+                "设备",
+                true,
+                settings_link(
+                    "open-devices",
+                    "管理设备",
+                    p,
+                    cx.listener(|s, _, w, c| s.present(Page::Devices, w, c)),
+                ),
+            ))
+            .child(form_row(
+                p,
+                "旧版数据",
+                true,
+                settings_link(
+                    "import-legacy",
+                    if self.importing {
+                        "读取中…"
+                    } else {
+                        "从目录导入"
+                    },
+                    p,
+                    cx.listener(|s, _, _, c| s.import_legacy(c)),
+                ),
+            ));
+        let reminders = self
+            .reminder_panel
+            .as_ref()
+            .expect("settings reminder panel");
+        let notification_terms = if only || query.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                "通知与声音 这条消息会提醒我吗？ 试一下 预判 等待授权 进度更新 任务完成 声音方案 通知与铃声 提醒 声音 社区声音 语音 音效 试听 网站与投稿 免打扰 静默 静默时段 时段 完成 仅在需要我时提醒 确认 授权 接手 attention {}",
+                reminders.read(cx).search_terms()
+            )
+        };
+        let port_value = crate::api_port::parse(&nav.port.read(cx).value());
+        let needs_restart = port_value
+            .as_ref()
+            .is_ok_and(|v| *v != self.status.loaded_port_preference);
+        let agents = form_card(p)
+            .child(form_row(
+                p,
+                "本地端口",
+                false,
+                row()
+                    .gap(px(8.))
+                    .child(div().w(px(120.)).child(Input::new(&nav.port)))
+                    .when(needs_restart, |r| {
+                        r.child(button(
+                            "restart-api-port",
+                            "重新启动",
+                            true,
+                            p,
+                            cx.listener(|s, _, _, c| match crate::api_port::restart() {
+                                Ok(()) => c.quit(),
+                                Err(err) => {
+                                    s.error = err.to_string();
+                                    c.notify();
+                                }
+                            }),
+                        ))
+                    }),
+            ))
+            .child(form_row(
+                p,
+                "Agent 连接中心",
+                true,
+                settings_link(
+                    "agent-api-center",
+                    "打开",
+                    p,
+                    cx.listener(|s, _, w, c| s.present(Page::AgentApi, w, c)),
+                ),
+            ))
+            .child(form_row(
+                p,
+                "Agent 客户端",
+                true,
+                settings_link(
+                    "scan",
+                    "发现 Agent",
+                    p,
+                    cx.listener(|s, _, w, c| s.present(Page::Agents, w, c)),
+                ),
+            ))
+            .child(form_row(
+                p,
+                "Agent 适配器",
+                true,
+                settings_link(
+                    "settings-agent-adapters",
+                    "高级配置",
+                    p,
+                    cx.listener(|s, _, w, c| s.present(Page::AgentAdapters, w, c)),
+                ),
+            ));
+        let history = column()
+            .gap(px(18.))
+            .child(data)
+            .when_some(self.retention_form.clone(), |v, form| v.child(form));
+        let sections = vec![
+            (
+                "通用",
+                "仅剪贴板模式 开机启动 开机自启 登录此电脑后自动启动 DingDong 设备 配对 导入 旧版数据",
+                column()
+                    .child(general)
+                    .when(!self.import_status.is_empty(), |v| {
+                        v.child(label(self.import_status.clone(), 12., p.sub))
+                    })
+                    .into_any_element(),
+            ),
+            (
+                "外观",
+                "主题 语言 英语 English 中文 西班牙语 Español 窗口透明度 跟随系统 浅色 深色 默认页面 工作区 动态 资源库 剪贴板",
+                appearance.into_any_element(),
+            ),
+            (
+                "键盘快捷键",
+                "系统范围 快捷键 全局唤起 打开主面板 动态 资源库 剪贴板 组合键 恢复",
+                self.shortcut_group(p, cx),
+            ),
+            #[cfg(windows)]
+            (
+                "快捷粘贴权限",
+                "权限已授予 刷新状态",
+                // Windows has no separate accessibility grant for sending paste input.
+                form_card(p)
+                    .child(form_row(
+                        p,
+                        "权限已授予",
+                        false,
+                        settings_link(
+                            "refresh-paste-permission",
+                            "刷新状态",
+                            p,
+                            cx.listener(|_, _, _, c| c.notify()),
+                        ),
+                    ))
+                    .into_any_element(),
+            ),
+            (
+                "剪贴板历史",
+                "监听系统剪贴板 允许 Agent 读取剪贴板正文 保留天数 最多条数 记录",
+                history.into_any_element(),
+            ),
+            (
+                "通知（声音）",
+                notification_terms.as_str(),
+                reminders.clone().into_any_element(),
+            ),
+            (
+                "最近通知",
+                "Agent 动态 合并同会话提醒 重启后保留记录 详细记录上限 计数时间范围 记录与计数 小时",
+                nav.recent.clone().into_any_element(),
+            ),
+            (
+                "Agent 回复尾部",
+                "会话 Token 用量 Prompt Skill MCP 符号 恢复默认 预览",
+                nav.footer.clone().into_any_element(),
+            ),
+            (
+                "Agent API",
+                "Agent 连接中心 手动设置 Agent 客户端 发现 Agent 接入 本地端口 重启 适配器 高级配置 YAML Adapter",
+                column()
+                    .gap(px(8.))
+                    .child(agents)
+                    .child(label(
+                        port_value.err().map(|e| e.to_string()).unwrap_or_else(|| {
+                            crate::locale::ui("更改端口将在下次启动叮咚时生效。").into()
+                        }),
+                        12.,
+                        p.sub,
+                    ))
+                    .into_any_element(),
+            ),
+            (
+                "占用",
+                "系统占用 空间 内存 存储 清理 图片 文件 文本 Agent 历史 数据目录 适配器",
+                nav.usage.clone().into_any_element(),
+            ),
+            (
+                "更新",
+                "版本 允许安装测试版 Beta 匿名安装与更新统计 版本发布 上报问题 提出需求 官方网站 检查更新 检查新版本",
+                self.status.release.clone().into_any_element(),
+            ),
+        ];
+        let (compact, margin, rail) = settings_layout(w);
+        let mut panes = Vec::new();
+        let visible = sections
+            .into_iter()
+            .filter_map(|(title, keywords, body)| {
+                if !is_available(title, only) {
+                    return None;
+                }
+                let pane = pane_for(title);
+                let keywords = if only {
+                    match title {
+                        "键盘快捷键" => "快捷键 系统范围 全局唤起 打开剪贴板",
+                        "占用" => "系统占用 空间 内存 存储 清理 图片 文件 文本 数据目录",
+                        "外观" => "主题 语言 英语 English 中文 西班牙语 Español 窗口透明度 跟随系统 浅色 深色",
+                        "剪贴板历史" => "监听系统剪贴板 保留天数 最多条数 记录",
+                        _ => keywords,
+                    }
+                } else {
+                    keywords
+                };
+                if !matches_section(title, keywords, &query, only)
+                    && !matches_section(pane.title, "", &query, only)
+                {
+                    return None;
+                }
+                if !panes.contains(&pane) {
+                    panes.push(pane);
+                }
+                Some((pane, title, body))
+            })
+            .collect::<Vec<_>>();
+        let requested = if query.trim().is_empty() {
+            nav.active
+        } else {
+            nav.filtered.unwrap_or("")
+        };
+        let active = selected_pane(&panes, requested);
+        // A filtered result may be shown before it is explicitly selected.
+        // Keyboard commands must follow the pane actually rendered.
+        nav.visible.set(active);
+        nav.panes.replace(panes.clone());
+        let mut directory = column()
+            .id("settings-directory")
+            .track_scroll(&nav.directory)
+            .overflow_y_scroll()
+            .w(px(rail - 1.))
+            .h_full()
+            .flex_none()
+            .px(px(10.))
+            .pb(px(18.))
+            .gap(px(3.))
+            .child(
+                row()
+                    .h(px(61.))
+                    .map(zoomable_title)
+                    .pl(px(12.))
+                    .flex_none()
+                    .child(label("设置", 18., p.ink)),
+            );
+        let mut last_group = None;
+        for (index, &pane) in panes.iter().enumerate() {
+            if query.trim().is_empty() && last_group.is_some_and(|group| group != pane.group) {
+                directory = directory.child(
+                    div()
+                        .h(px(1.))
+                        .mx(px(10.))
+                        .my(px(7.))
+                        .bg(rgb(p.divider))
+                        .flex_none(),
+                );
+            }
+            last_group = Some(pane.group);
+            let current = active == Some(pane);
+            directory = directory.child(
+                focusable_control(row().id(("settings-anchor", index)), p)
+                    .w_full()
+                    .flex_none()
+                    .min_h(px(38.))
+                    .py(px(8.))
+                    .gap(px(9.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(current, |d| d.bg(rgb(p.selection)))
+                    .when(!current, |d| d.hover(move |d| d.bg(rgb(p.field))))
+                    .child(icon(pane.icon, if current { p.accent } else { p.sub }, 16.))
+                    .child(
+                        label(pane.title, 14., if current { p.accent } else { p.ink })
+                            .min_w_0()
+                            .flex_1(),
+                    )
+                    .on_click(cx.listener(move |s, _, w, c| s.select_pane(pane, w, c))),
+            );
+        }
+        let heading = active.map(|pane| pane.title).unwrap_or("搜索设置");
+        let header = if compact && !panes.is_empty() {
+            let view = cx.weak_entity();
+            Button::new("settings-compact-nav")
+                .ghost()
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(label(heading, 16., p.ink).font_weight(FontWeight::NORMAL))
+                        .child(icon("chevron-down", p.sub, 16.)),
+                )
+                .dropdown_menu(move |mut menu, _, _| {
+                    menu = menu.scrollable(true).max_h(px(360.));
+                    for &pane in &panes {
+                        let view = view.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(crate::locale::ui(pane.title))
+                                .checked(Some(pane) == active)
+                                .on_click(move |_, w, c| {
+                                    let _ = view.update(c, |s, c| s.select_pane(pane, w, c));
+                                }),
+                        );
+                    }
+                    menu
+                })
+                .into_any_element()
+        } else {
+            label(heading, 18., p.ink).into_any_element()
+        };
+        let mut content = column()
+            .id("preferences-scroll")
+            .track_scroll(&nav.scroll)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(margin))
+            .pb(px(20.))
+            .gap(px(18.));
+        for (pane, title, body) in visible {
+            if Some(pane) != active {
+                continue;
+            }
+            content = content.child(
+                column()
+                    .w_full()
+                    .flex_none()
+                    .gap(px(8.))
+                    .when(matches!(title, "外观" | "快捷粘贴权限"), |v| {
+                        v.child(label(title, 15., p.ink).pl(px(2.)))
+                    })
+                    .when_some(
+                        match title {
+                            "快捷粘贴权限" => {
+                                Some("使用全局快捷键后，DingDong 可返回原应用并粘贴所选内容。")
+                            }
+                            "剪贴板历史" => Some(if only {
+                                "剪贴板历史保存在此设备上。"
+                            } else {
+                                "历史仅保存在本机；是否允许 Agent 读取正文由下方开关控制。"
+                            }),
+                            "键盘快捷键" if only => Some("设置打开剪贴板的全局快捷键。"),
+                            "最近通知" => {
+                                Some("完成详情仅保存在本机；用于统计的元数据只包含完成时间。")
+                            }
+                            "Agent API" => Some("DingDong 仅监听本机回环地址。"),
+                            _ => None,
+                        },
+                        |v, explanation| v.child(label(explanation, 12., p.sub)),
+                    )
+                    .child(body),
+            );
+        }
+        if active.is_none() {
+            content = content.child(
+                column()
+                    .items_center()
+                    .pt(px(60.))
+                    .gap(px(12.))
+                    .child(icon("search", p.dim, 24.))
+                    .child(label("没有匹配的设置，试试其他关键词。", 14., p.sub))
+                    .child(choice(
+                        "reset-settings-filter",
+                        "清除搜索",
+                        true,
+                        p,
+                        cx.listener(|s, _, w, c| s.clear_filter(w, c)),
+                    )),
+            );
+        }
+        row()
+            .size_full()
+            .items_start()
+            .bg(rgb(p.bg))
+            .when(!compact, |r| {
+                r.child(
+                    scroll_region(&nav.directory, directory)
+                        .id("settings-directory-viewport")
+                        .w(px(rail))
+                        .h_full()
+                        .border_r_1()
+                        .border_color(rgb(p.divider))
+                        .flex_none(),
+                )
+            })
+            .child(
+                column()
+                    .h_full()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        row()
+                            .h(px(64.))
+                            .flex_none()
+                            .px(px(margin))
+                            .gap(px(12.))
+                            .child(if compact {
+                                row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .child(header)
+                                    .child(div().flex_1().h_full().map(zoomable_title))
+                            } else {
+                                row()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .h_full()
+                                    .map(zoomable_title)
+                                    .child(header)
+                            })
+                            .child(
+                                div()
+                                    .w(px(if compact { 176. } else { 202. }))
+                                    .min_w_0()
+                                    .child(search_input(&nav.search, p, cx)),
+                            )
+                            .when(cfg!(windows), |v| {
+                                v.child(close_control(
+                                    p,
+                                    cx.listener(|s, _, w, c| s.request_close(w, c)),
+                                ))
+                            }),
+                    )
+                    .child(scroll_region(&nav.scroll, content).id("settings-body-viewport")),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn move_settings_pane(
+        &mut self,
+        forward: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(nav) = self.settings_nav.as_ref() else {
+            return false;
+        };
+        let next = {
+            let panes = nav.panes.borrow();
+            let Some(index) = panes.iter().position(|p| Some(*p) == nav.visible.get()) else {
+                return false;
+            };
+            if forward {
+                panes[(index + 1) % panes.len()]
+            } else {
+                panes[(index + panes.len() - 1) % panes.len()]
+            }
+        };
+        self.select_pane(next, w, cx);
+        true
+    }
+
+    fn select_pane(&mut self, pane: Pane, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(nav) = &mut self.settings_nav {
+            nav.select(pane, cx);
+            w.focus(&self.focus);
+            if self.shortcut_recording.take().is_some() {
+                self.error.clear();
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn clear_filter(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(nav) = &self.settings_nav {
+            nav.search.update(cx, |s, c| s.set_value("", w, c));
+            w.focus(&self.focus);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        is_available, language_option, matches_section, pane_for, search_terms, selected_pane,
+    };
+
+    #[test]
+    fn language_names_keep_the_native_spelling_without_repeating_it() {
+        for (local, native, expected) in [
+            ("英语", "English", "英语 · English"),
+            ("English", "English", "English"),
+            ("Inglés", "English", "Inglés · English"),
+            ("中文", "中文", "中文"),
+            ("Chinese", "中文", "Chinese · 中文"),
+            ("Chino", "中文", "Chino · 中文"),
+            ("西班牙语", "Español", "西班牙语 · Español"),
+            ("Spanish", "Español", "Spanish · Español"),
+            ("Español", "Español", "Español"),
+        ] {
+            assert_eq!(language_option(local, native, false), expected);
+            assert_eq!(language_option(local, native, true), native);
+        }
+    }
+
+    #[test]
+    fn related_controls_keep_one_pane_and_search_falls_back_only_among_matches() {
+        assert_eq!(pane_for("通用"), pane_for("外观"));
+        assert_eq!(pane_for("快捷粘贴权限"), pane_for("键盘快捷键"));
+        let panes = [pane_for("剪贴板历史"), pane_for("通知（声音）")];
+        assert_eq!(selected_pane(&panes, "通知与声音"), Some(panes[1]));
+        assert_eq!(selected_pane(&panes, "更新"), Some(panes[0]));
+        assert_eq!(selected_pane(&[], "更新"), None);
+    }
+
+    #[test]
+    fn clipboard_mode_never_lists_agent_or_notification_settings() {
+        for section in ["最近通知", "通知（声音）", "Agent 回复尾部", "Agent API"] {
+            assert!(!is_available(section, true));
+            assert!(is_available(section, false));
+        }
+        for section in ["外观", "占用", "剪贴板历史", "更新", "键盘快捷键"] {
+            assert!(is_available(section, true));
+        }
+    }
+
+    #[test]
+    fn original_localized_descriptions_follow_the_visible_clipboard_mode() {
+        for (lang, term) in [
+            ("zh", "敏感记录"),
+            ("en", "sensitive records"),
+            ("es", "registros confidenciales"),
+        ] {
+            let (_, compact) = search_terms::phrases("剪贴板历史", lang, true);
+            let (_, full) = search_terms::phrases("剪贴板历史", lang, false);
+            assert!(full.contains(term));
+            assert!(!compact.contains(term));
+        }
+    }
+    #[test]
+    fn multiword_search_preserves_whole_sections_and_ignores_case() {
+        assert!(matches_section(
+            "剪贴板历史",
+            "允许 Agent 读取正文",
+            " agent  剪贴板 ",
+            false
+        ));
+        assert!(!matches_section("外观", "主题 深色", "深色 帆船", false));
+        assert!(matches_section("通用", "启动", "  ", false));
+    }
+}

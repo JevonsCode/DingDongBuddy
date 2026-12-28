@@ -1,0 +1,15 @@
+case	mode	body	definitions	inputs	field_order	missing	result
+readers-a	manual	给 {{读者}} 总结 {{ 版本 }} 的变更；谢谢 {{读者}}。🌍	版本=1=1.12.0	读者=测试组	读者,版本		给 测试组 总结 1.12.0 的变更；谢谢 测试组。🌍
+readers-b	manual	给 {{读者}} 总结 {{ 版本 }} 的变更；谢谢 {{读者}}。🌍	版本=1=1.12.0	读者=开发者	读者,版本		给 开发者 总结 1.12.0 的变更；谢谢 开发者。🌍
+missing-and-blank	manual	{{ z }}|{{a}}|{{z}}|{{ 可选 }}	z=1=1;a=1=~;可选=0=备用	z= ;可选=	z,a,可选	z,a	{{ z }}|{{a}}|{{z}}|
+defaults	manual	{{ z }}|{{a}}|{{z}}|{{ 可选 }}	z=1=1;a=1=~;可选=0=备用	a=A	z,a,可选		1|A|1|备用
+optional-empty	manual	[[{{可选}}]]	可选=0=备用	可选=	可选		[[]]
+legacy-code	plain	指令␍␊{{变量}} {{ run({{x}}) }} \{{变量}} 🚲	变量=1=默认	变量=真实			指令␍␊{{变量}} {{ run({{x}}) }} \{{变量}} 🚲
+escapes	manual	\{{x}}|\\{{x}}|\\\{{x}}|C:\tmp\文|{{x}}		x=值	x		{{x}}|\值|\{{x}}|C:\tmp\文|值
+invalid-nested	manual	🦊{{api.call()}} {{ run({{x}}) }} {{2x}} {{}} {{     }} {{oops {{x}}		x=值			🦊{{api.call()}} {{ run({{x}}) }} {{2x}} {{}} {{     }} {{oops {{x}}
+non-recursive-values	manual	{"n":"{{_猫2}}"} {{_猫2}}		_猫2={{again}}	_猫2		{"n":"{{again}}"} {{again}}
+first-definition	manual	{{z}}|{{a}}|{{z}}	z=0=前;unused=1=额外;z=0=后;a=0=~		z,a		前||前
+spaces-preserved	manual	[{{读者}}]␍␊[{{读者}}]		读者=  小王  	读者		[  小王  ]␍␊[  小王  ]
+local-only-text	manual	无需变量🌈					无需变量🌈
+unclosed-after-valid	manual	{{已有}}+{{未闭 {{已有}}		已有=猫	已有		猫+{{未闭 {{已有}}
+empty	manual	␀					␀

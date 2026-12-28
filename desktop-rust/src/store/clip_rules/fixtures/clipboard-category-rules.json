@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "ticket",
+      "name": "工单",
+      "enabled": true,
+      "kinds": [
+        "text"
+      ],
+      "contentPattern": "^CASE-\\d+",
+      "sourcePattern": "editor",
+      "minCharacters": 5,
+      "caseSensitive": false
+    },
+    {
+      "id": "all",
+      "name": "全部记录",
+      "enabled": true,
+      "kinds": [],
+      "caseSensitive": false
+    }
+  ]
+}

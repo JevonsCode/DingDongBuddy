@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "localDevice": {
+    "id": "old-desktop-fixture",
+    "name": "Old Windows",
+    "platform": "windows"
+  },
+  "computerName": "Old Windows Discovery",
+  "devices": [
+    {
+      "id": "old-computer",
+      "name": "Test computer",
+      "remark": "Machine label",
+      "kind": "computer",
+      "platform": "windows",
+      "room": "BAQEBAQEBAQEBAQEBAQEBA",
+      "secret": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+      "lanAddress": "192.168.201.17",
+      "connectionSide": "peer",
+      "transportPreference": "automatic",
+      "autoSendClipboard": true,
+      "receiveAgentNotifications": false,
+      "vibrationEnabled": false,
+      "manuallyDisconnected": true,
+      "pairedAt": "2026-12-01T04:00:00.000Z",
+      "sharedClipboardItemIds": [],
+      "lastSeenAt": "2026-12-01T08:00:00.000Z"
+    },
+    {
+      "id": "old-phone",
+      "name": "Test phone",
+      "kind": "phone",
+      "platform": "android",
+      "room": "BQUFBQUFBQUFBQUFBQUFBQ",
+      "secret": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI",
+      "relayUrl": "http://127.0.0.1:9",
+      "connectionSide": "host",
+      "transportPreference": "localNetwork",
+      "autoSendClipboard": false,
+      "receiveAgentNotifications": true,
+      "vibrationEnabled": false,
+      "manuallyDisconnected": true,
+      "pairedAt": "2026-12-01T04:00:00.000Z",
+      "agentNotificationKinds": [
+        "attention"
+      ],
+      "sharedClipboardItemIds": [
+        "shared-history",
+        "unknown"
+      ]
+    }
+  ]
+}

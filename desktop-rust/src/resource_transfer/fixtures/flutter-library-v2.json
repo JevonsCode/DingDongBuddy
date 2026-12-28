@@ -1,0 +1,78 @@
+{
+  "service": "DingDongBuddy",
+  "schemaVersion": 2,
+  "generatedAt": "2026-07-13T00:00:00.000Z",
+  "selectedIds": [
+    "prompt-old",
+    "skill-old",
+    "online-old"
+  ],
+  "items": [
+    {
+      "id": "prompt-old",
+      "type": "prompt",
+      "group": "QA",
+      "title": "prompt-old",
+      "content": "Review\tthis change.",
+      "tags": [
+        "testing"
+      ],
+      "agentSessionName": "ReviewP",
+      "pinned": true,
+      "enabled": true,
+      "activation": "always",
+      "candidateCount": 0,
+      "usageCount": 6,
+      "invocationCount": 0,
+      "createdAt": "2026-07-13T00:00:00.000Z",
+      "updatedAt": "2026-07-13T00:00:00.000Z"
+    },
+    {
+      "id": "skill-old",
+      "type": "skill",
+      "group": "QA",
+      "title": "skill-old",
+      "content": "# Portable skill",
+      "tags": [
+        "testing"
+      ],
+      "pinned": false,
+      "enabled": false,
+      "activation": "taskMatch",
+      "skillDeliveryByAgent": {
+        "codex": "dynamic"
+      },
+      "candidateCount": 0,
+      "usageCount": 0,
+      "invocationCount": 0,
+      "createdAt": "2026-07-13T00:00:00.000Z",
+      "updatedAt": "2026-07-13T00:00:00.000Z",
+      "requiresRuleReview": true,
+      "portableRules": [
+        {
+          "field": "source",
+          "operator": "equals",
+          "value": "Codex"
+        }
+      ]
+    },
+    {
+      "id": "online-old",
+      "type": "knowledge",
+      "group": "QA",
+      "title": "online-old",
+      "tags": [
+        "testing"
+      ],
+      "pinned": false,
+      "enabled": true,
+      "activation": "taskMatch",
+      "candidateCount": 0,
+      "usageCount": 0,
+      "invocationCount": 0,
+      "createdAt": "2026-07-13T00:00:00.000Z",
+      "updatedAt": "2026-07-13T00:00:00.000Z",
+      "contentURL": "https://example.invalid/knowledge.md"
+    }
+  ]
+}

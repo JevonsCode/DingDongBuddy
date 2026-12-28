@@ -16,10 +16,12 @@ import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterView
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.util.concurrent.Executors
 
 /**
  * Hosts the Flutter UI and the few Android-only calls Dart cannot make
@@ -28,9 +30,18 @@ import java.io.File
 class MainActivity : FlutterActivity() {
     private var channel: MethodChannel? = null
     private var pendingLaunchText: String? = null
+    private val downloadCopies = Executors.newSingleThreadExecutor()
+
+    override fun onDestroy() {
+        downloadCopies.shutdown()
+        super.onDestroy()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Flutter draws focus on the selected control. Android's extra
+        // highlight on the host view outlines the entire app on key input.
+        findViewById<FlutterView>(FLUTTER_VIEW_ID)?.setDefaultFocusHighlightEnabled(false)
         pendingLaunchText = launchText(intent)
     }
 
@@ -61,6 +72,11 @@ class MainActivity : FlutterActivity() {
             }
             "scanQr" -> scanQr(result)
             "deviceName" -> result.success(deviceName())
+            "appVersion" -> result.success(packageManager.getPackageInfo(packageName, 0).versionName)
+            "refreshNotificationChannels" -> {
+                CompanionChannels.ensure(this)
+                result.success(null)
+            }
             "isXiaomi" -> result.success(
                 Build.MANUFACTURER.equals("Xiaomi", true) ||
                     Build.BRAND.equals("Redmi", true) ||
@@ -121,7 +137,7 @@ class MainActivity : FlutterActivity() {
             .addOnFailureListener { result.error("scan_failed", it.message, null) }
     }
 
-    /** Copies a finished download into the public Downloads collection. */
+    /** Keep the UI responsive while copying a file from the service cache. */
     private fun saveToDownloads(call: MethodCall, result: MethodChannel.Result) {
         val path = call.argument<String>("path")
         val name = call.argument<String>("name")
@@ -130,34 +146,48 @@ class MainActivity : FlutterActivity() {
             result.error("bad_args", "path and name are required", null)
             return
         }
-        try {
-            val source = File(path)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, name)
-                    put(MediaStore.Downloads.MIME_TYPE, mime)
-                    put(MediaStore.Downloads.IS_PENDING, 1)
-                }
-                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    ?: throw IllegalStateException("MediaStore refused the download")
-                contentResolver.openOutputStream(uri).use { output ->
-                    source.inputStream().use { it.copyTo(output!!) }
-                }
-                values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                contentResolver.update(uri, values, null, null)
-                result.success("${Environment.DIRECTORY_DOWNLOADS}/$name")
-            } else {
-                // Android 8–9 would need storage permission for public
-                // Downloads; keep the file in the app's own download folder.
-                val directory = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-                    ?: throw IllegalStateException("No external files directory")
-                source.copyTo(File(directory, name), overwrite = true)
-                result.success(File(directory, name).path)
+        downloadCopies.execute {
+            try {
+                val destination = copyDownload(File(path), name, mime)
+                runOnUiThread { result.success(destination) }
+            } catch (error: Exception) {
+                runOnUiThread { result.error("save_failed", error.message, null) }
             }
-        } catch (error: Exception) {
-            result.error("save_failed", error.message, null)
         }
+    }
+
+    private fun copyDownload(source: File, name: String, mime: String): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            // On Android 8–9 no storage permission is needed in this directory.
+            val directory = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                ?: throw IllegalStateException("No external files directory")
+            return savePrivateDownload(source, directory, name).path
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, name)
+            put(MediaStore.Downloads.MIME_TYPE, mime)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("MediaStore refused the download")
+        try {
+            val output = checkNotNull(contentResolver.openOutputStream(uri))
+            output.use { target -> source.inputStream().use { it.copyTo(target) } }
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            check(contentResolver.update(uri, values, null, null) > 0)
+        } catch (error: Exception) {
+            runCatching { contentResolver.delete(uri, null, null) }
+            throw error
+        }
+        // Android may have assigned a suffix to avoid overwriting an older file.
+        val savedName = runCatching {
+            val fields = arrayOf(MediaStore.Downloads.DISPLAY_NAME)
+            contentResolver.query(uri, fields, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        }.getOrNull() ?: name
+        return "${Environment.DIRECTORY_DOWNLOADS}/$savedName"
     }
 
     private fun deviceName(): String {
@@ -166,7 +196,9 @@ class MainActivity : FlutterActivity() {
         val model = Build.MODEL.orEmpty()
         val manufacturer = Build.MANUFACTURER.orEmpty()
         val name = if (model.startsWith(manufacturer, ignoreCase = true)) model else "$manufacturer $model"
-        return name.trim().ifEmpty { "Android 手机" }.take(32)
+        return name.trim().ifEmpty {
+            if (CompanionChannels.isEnglish(this)) "Android phone" else "Android 手机"
+        }.take(32)
     }
 
     private fun openAppDetails(): Boolean =
