@@ -459,14 +459,21 @@ void main() {
     expect(website, isNot(contains('Intel Mac OS X')));
     expect(website, isNot(contains('knowledge')));
     expect(website, isNot(contains('知识库')));
-    expect(website, contains('activeTab: "library"'));
+    expect(website, contains('activeTab: "clipboard"'));
     expect(website, isNot(contains('./assets/symbols/refresh.png')));
     final published = jsonDecode(releaseMetadata) as Map<String, dynamic>;
     final publishedVersion = published['latestVersion'] as String;
-    expect(
-      website,
-      contains('<span class="demo-version">v$publishedVersion</span>'),
-    );
+    expect(website, contains('Stable $publishedVersion'));
+    expect(website, contains('稳定版 $publishedVersion'));
+    expect(website, contains('id="beta"'));
+    expect(website, contains('releases/tag/v2.0.0-beta.1'));
+    expect(website, contains('href="#stable" data-i18n="hero.download"'));
+    // Pages overlays the homepage only when every direct download is stable.
+    final directVersions = RegExp(r'releases/download/([^/"]+)/')
+        .allMatches(website)
+        .map((match) => match[1]);
+    expect(directVersions, hasLength(3));
+    expect(directVersions.toSet(), {'v$publishedVersion'});
     expect(website, contains('class="macos-menu-bar"'));
     expect(website, isNot(contains('class="macos-window-controls"')));
     for (final String color in <String>[
@@ -481,13 +488,11 @@ void main() {
     expect(website, contains('id="resources"'));
     expect(website, contains('class="resource-map"'));
     expect(website, contains('class="conversation-grid"'));
-    expect(website, contains('"hero.title.clipboard": "复制过的，一搜就有。"'));
-    expect(website, contains('"hero.title.resources": "Agent 配置，只写一遍。"'));
-    expect(website, contains('"hero.title.alerts": "Agent 干完活，DingDong 叫你。"'));
-    expect(
-      website,
-      contains('"hero.title.alerts": "When an Agent is done, DingDong rings."'),
-    );
+    expect(website, contains('"hero.head": "复制过的，"'));
+    expect(website, contains('"hero.tail": "一搜就有。"'));
+    expect(website, contains('"hero.try": "试用 Windows 2.0 Beta"'));
+    expect(website, contains('"hero.try": "Try 2.0 Beta for Windows"'));
+    expect(website, contains('query.addEventListener("input", applySearch)'));
     // The overlapping principle/feature grids were merged into one list,
     // and the private pet repository no longer has a landing-page section.
     expect(website, contains('class="feature-list"'));
@@ -499,8 +504,8 @@ void main() {
       lessThan(website.indexOf('class="conversation-receipt"')),
     );
     expect(
-      website.indexOf('class="conversation-receipt"'),
-      lessThan(website.indexOf('class="product-stage"')),
+      website.indexOf('class="product-stage"'),
+      lessThan(website.indexOf('class="conversation-receipt"')),
     );
     expect(website, contains('class="terminal-demo-intro"'));
     expect(website, contains('class="terminal-demo-prompt"'));

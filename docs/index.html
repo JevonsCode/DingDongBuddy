@@ -3,11 +3,11 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>DingDong — a desktop companion for your clipboard and AI Agents</title>
-    <meta name="description" content="DingDong is a free, open-source desktop companion for macOS and Windows. Search and reuse what you copy, share one set of Prompts, Skills, and MCP servers across Agents, and get a ring when an Agent finishes or needs you.">
+    <title>DingDong — Clipboard history, AI resources and reminders</title>
+    <meta name="description" content="Search clipboard history, share prompts and skills across AI agents, and keep track of questions that need your reply. Try DingDong 2.0 Beta 1 for Windows or download the stable app for Mac and Windows.">
     <link rel="canonical" href="https://xn--8ovp9s.xn--m8txu.com/DingDongBuddy/">
     <link rel="icon" href="./assets/dingdong-icon.png">
-    <link rel="stylesheet" href="./styles.css?v=20261010-v16">
+    <link rel="stylesheet" href="./styles.css?v=2-beta1-1">
   </head>
   <body>
     <header class="site-header">
@@ -16,7 +16,7 @@
         <span>DingDong</span>
       </a>
 
-      <nav aria-label="Primary navigation">
+      <nav id="site-nav" aria-label="Primary navigation">
         <a href="#features" data-i18n="nav.product">Features</a>
         <a href="#devices" data-i18n="nav.devices">Devices</a>
         <a href="#resources" data-i18n="nav.resources">Resources</a>
@@ -31,67 +31,32 @@
         <button class="active" type="button" data-lang="en">EN</button>
         <button type="button" data-lang="zh">中文</button>
       </div>
+      <button type="button" id="menu-toggle" aria-controls="site-nav" aria-expanded="false" data-i18n-aria-label="nav.menu" aria-label="Menu">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" width="20" height="20" aria-hidden="true"><path d="M2 5h16M2 10h16M2 15h16"/></svg>
+      </button>
     </header>
 
     <main>
       <section class="hero" id="product">
         <div class="hero-copy">
-          <p class="hero-kicker" data-i18n="hero.eyebrow">Free and open source, for macOS and Windows</p>
+          <a class="hero-kicker" href="#beta"><span class="release-light" aria-hidden="true"></span>DingDong 2.0 Beta 1 <span aria-hidden="true">→</span></a>
           <h1 class="hero-title">
-            <span data-i18n="hero.title.clipboard">Everything you copied, one search away.</span>
-            <span data-i18n="hero.title.resources">Agent setup, written once.</span>
-            <span data-i18n="hero.title.alerts">When an Agent is done, DingDong rings.</span>
+            <span data-i18n="hero.head">Your clipboard,</span>
+            <span class="hero-accent" data-i18n="hero.tail">one search away.</span>
           </h1>
-          <p class="lede" data-i18n="hero.lede">DingDong lives in your menu bar or system tray. Search and reuse the text, images, and files you copy. Keep one set of Prompts, Skills, and MCP servers for Codex, Claude Code, and other Agents. When an Agent finishes, gets stuck, or needs a decision, you hear it on your computer and can see it on your phone.</p>
+          <p class="lede" data-i18n="hero.lede">Find that link you copied yesterday. Keep prompts and skills together, and see when an AI agent needs your reply.</p>
           <div class="actions">
-            <a class="primary" href="https://github.com/JevonsCode/DingDongBuddy/releases/tag/v1.12.0" data-i18n="hero.download">Download stable 1.12.0</a>
-            <a class="secondary" href="#mcp" data-i18n="hero.connect">Connect your Agent</a>
-            <a class="github-star" href="https://github.com/JevonsCode/DingDongBuddy" target="_blank" rel="noopener noreferrer" aria-label="Star DingDongBuddy on GitHub" data-i18n-aria-label="hero.starAria">
-              <img src="./assets/symbols/github.svg" alt="">
-              <span data-i18n="hero.star">Star DingDongBuddy</span>
+            <a class="primary" href="https://github.com/JevonsCode/DingDongBuddy/releases/tag/v2.0.0-beta.1">
+              <svg viewBox="0 0 18 18" width="16" height="16" aria-hidden="true" fill="currentColor"><path d="M0 2.5 7.4 1.45v6.9H0zm8.6-1.2L18 0v8.35H8.6zM0 9.55h7.4v6.95L0 15.45zm8.6 0H18V18l-9.4-1.33z"/></svg>
+              <span data-i18n="hero.try">Try 2.0 Beta for Windows</span>
             </a>
+            <a class="secondary" href="#stable" data-i18n="hero.download">Stable 1.12.0</a>
           </div>
-          <div class="conversation-receipt" role="group" aria-labelledby="hero-receipt-title">
-            <div class="conversation-receipt-copy">
-              <h4 id="hero-receipt-title" data-i18n="chatFooter.title">See which resources were available.</h4>
-              <p data-i18n="chatFooter.body">Supported Agents end each reply with a DingDong line: the Prompts in effect, the Skills that matched, the MCP servers available, and the Token total when the session reports one. Claude Code can also show it in the status line, next to your existing HUD.</p>
-              <p class="conversation-receipt-note" data-i18n="chatFooter.note">A * after a Skill means its full instructions were loaded. A * after an MCP means one of its tools was called, even if the call failed. Prompts carry no marker. You can hide the Token total in Settings.</p>
-            </div>
-            <div class="conversation-receipt-sample">
-              <div class="terminal-demo-intro">
-                <p><strong>agent</strong> <span>DingDong</span></p>
-                <p data-i18n="chatFooter.sampleHint">Try a message below to see a simulated reply and resource line.</p>
-              </div>
-              <div class="terminal-demo-output" id="terminal-demo-output" role="log" aria-live="polite" aria-busy="false">
-                <p class="terminal-demo-submitted" id="terminal-demo-submitted" hidden></p>
-                <p id="terminal-demo-answer" data-i18n="chatFooter.sampleAnswer">Done. The layout and local preview have been checked.</p>
-                <code class="terminal-demo-dingdong" id="terminal-demo-dingdong"></code>
-              </div>
-              <form class="terminal-demo-prompt" id="terminal-demo-form">
-                <span aria-hidden="true">›</span>
-                <input id="terminal-demo-input" type="text" maxlength="180" autocomplete="off" spellcheck="false" aria-describedby="terminal-demo-hint" data-i18n-aria-label="chatFooter.sampleInputLabel">
-                <button type="submit" data-i18n="chatFooter.sampleSend" aria-label="Send demo message" data-i18n-aria-label="chatFooter.sampleSendAria">Send</button>
-              </form>
-              <span class="terminal-demo-input-hint" id="terminal-demo-hint" data-i18n="chatFooter.sampleInputHint">Press Enter to run a simulated reply.</span>
-              <div class="terminal-demo-status">
-                <span>~/DingDongBuddy</span>
-                <span data-i18n="chatFooter.sampleStatus">Agent · connected</span>
-              </div>
-            </div>
-          </div>
+          <p class="hero-platforms" data-i18n="hero.platforms">Free and open source · Stable for macOS and Windows</p>
+          <a class="hero-guide" href="#mcp" data-i18n="hero.connect">Connect your AI agent →</a>
         </div>
 
-        <div class="product-stage" aria-label="DingDong product preview">
-          <div class="macos-menu-bar">
-            <div class="macos-alert-palette" aria-label="DingDong macOS menu bar alert color previews">
-              <span class="menu-alert is-orange"><span class="mascot-swap mascot-swap-ding menu-alert-mascot" aria-hidden="true"><img class="mascot-frame mascot-frame-one" src="./assets/dingdong-alert-icon.png" alt=""><img class="mascot-frame mascot-frame-two" src="./assets/dingdong-alert-icon-2.png" alt=""></span><b>1</b></span>
-              <span class="menu-alert is-pink"><span class="mascot-swap mascot-swap-ding menu-alert-mascot" aria-hidden="true"><img class="mascot-frame mascot-frame-one" src="./assets/dingdong-alert-icon.png" alt=""><img class="mascot-frame mascot-frame-two" src="./assets/dingdong-alert-icon-2.png" alt=""></span><b>7</b></span>
-              <span class="menu-alert is-blue"><span class="mascot-swap mascot-swap-ding menu-alert-mascot" aria-hidden="true"><img class="mascot-frame mascot-frame-one" src="./assets/dingdong-alert-icon.png" alt=""><img class="mascot-frame mascot-frame-two" src="./assets/dingdong-alert-icon-2.png" alt=""></span><b>27</b></span>
-              <span class="menu-alert is-green"><span class="mascot-swap mascot-swap-ding menu-alert-mascot" aria-hidden="true"><img class="mascot-frame mascot-frame-one" src="./assets/dingdong-alert-icon.png" alt=""><img class="mascot-frame mascot-frame-two" src="./assets/dingdong-alert-icon-2.png" alt=""></span><b>2</b></span>
-              <span class="menu-alert is-purple"><span class="mascot-swap mascot-swap-ding menu-alert-mascot" aria-hidden="true"><img class="mascot-frame mascot-frame-one" src="./assets/dingdong-alert-icon.png" alt=""><img class="mascot-frame mascot-frame-two" src="./assets/dingdong-alert-icon-2.png" alt=""></span><b>99+</b></span>
-            </div>
-          </div>
-
+        <div class="product-stage" role="group" aria-label="DingDong product preview" data-i18n-aria-label="demo.caption">
           <div class="demo-window">
             <div class="demo-title">
               <div class="demo-title-copy">
@@ -99,8 +64,7 @@
                   <img src="./assets/dingdong-icon.png" alt="">
                 </button>
                 <div class="demo-title-lockup">
-                  <strong>DingDong</strong>
-                  <span class="demo-version">v1.12.0</span>
+                  <strong data-i18n="demo.caption">Interactive preview</strong>
                 </div>
               </div>
               <div class="demo-title-actions" aria-hidden="true">
@@ -110,17 +74,13 @@
               </div>
             </div>
 
-            <div class="demo-tabs" role="tablist" aria-label="DingDong views">
-              <button type="button" role="tab" data-demo-tab="today" aria-selected="false"><img src="./assets/symbols/today.png" alt=""><span data-i18n="demo.today">Dynamic</span></button>
-              <button type="button" role="tab" data-demo-tab="library" aria-selected="true"><img src="./assets/symbols/library.png" alt=""><span data-i18n="demo.library">Library</span></button>
-              <button type="button" role="tab" data-demo-tab="clipboard" aria-selected="false"><img src="./assets/symbols/clipboard.png" alt=""><span data-i18n="demo.clipboard">Clipboard</span></button>
-            </div>
-
             <div class="demo-panel" id="demo-panel" role="tabpanel" aria-live="polite"></div>
-
-            <div class="demo-footer">
-              <span data-i18n="demo.footer">API listening on 127.0.0.1:2333 · ⌘⇧V ready</span>
+            <div class="demo-tabs" role="tablist" aria-label="DingDong views">
+              <button type="button" role="tab" data-demo-tab="today" aria-selected="false"><img src="./assets/symbols/today.png" alt=""><span data-i18n="demo.today">Activity</span></button>
+              <button type="button" role="tab" data-demo-tab="library" aria-selected="false"><img src="./assets/symbols/library.png" alt=""><span data-i18n="demo.library">Library</span></button>
+              <button type="button" role="tab" data-demo-tab="clipboard" aria-selected="true"><img src="./assets/symbols/clipboard.png" alt=""><span data-i18n="demo.clipboard">Clipboard</span></button>
             </div>
+
           </div>
 
           <div class="demo-copy-simulator">
@@ -162,6 +122,34 @@
             <dd data-i18n="features.local.body">Clipboard history and resources are stored locally. Agents can’t read clipboard content until you turn that on in Settings.</dd>
           </div>
         </dl>
+          <div class="conversation-receipt" role="group" aria-labelledby="hero-receipt-title">
+            <div class="conversation-receipt-copy">
+              <h4 id="hero-receipt-title" data-i18n="chatFooter.title">See which resources were available.</h4>
+              <p data-i18n="chatFooter.body">Supported Agents end each reply with a DingDong line: the Prompts in effect, the Skills that matched, the MCP servers available, and the Token total when the session reports one. Claude Code can also show it in the status line, next to your existing HUD.</p>
+              <p class="conversation-receipt-note" data-i18n="chatFooter.note">A * after a Skill means its full instructions were loaded. A * after an MCP means one of its tools was called, even if the call failed. Prompts carry no marker. You can hide the Token total in Settings.</p>
+            </div>
+            <div class="conversation-receipt-sample">
+              <div class="terminal-demo-intro">
+                <p><strong>agent</strong> <span>DingDong</span></p>
+                <p data-i18n="chatFooter.sampleHint">Try a message below to see a simulated reply and resource line.</p>
+              </div>
+              <div class="terminal-demo-output" id="terminal-demo-output" role="log" aria-live="polite" aria-busy="false">
+                <p class="terminal-demo-submitted" id="terminal-demo-submitted" hidden></p>
+                <p id="terminal-demo-answer" data-i18n="chatFooter.sampleAnswer">Done. The layout and local preview have been checked.</p>
+                <code class="terminal-demo-dingdong" id="terminal-demo-dingdong"></code>
+              </div>
+              <form class="terminal-demo-prompt" id="terminal-demo-form">
+                <span aria-hidden="true">›</span>
+                <input id="terminal-demo-input" type="text" maxlength="180" autocomplete="off" spellcheck="false" aria-describedby="terminal-demo-hint" data-i18n-aria-label="chatFooter.sampleInputLabel">
+                <button type="submit" data-i18n="chatFooter.sampleSend" aria-label="Send demo message" data-i18n-aria-label="chatFooter.sampleSendAria">Send</button>
+              </form>
+              <span class="terminal-demo-input-hint" id="terminal-demo-hint" data-i18n="chatFooter.sampleInputHint">Press Enter to run a simulated reply.</span>
+              <div class="terminal-demo-status">
+                <span>~/DingDongBuddy</span>
+                <span data-i18n="chatFooter.sampleStatus">Agent · connected</span>
+              </div>
+            </div>
+          </div>
       </section>
 
       <section class="device-section" id="devices">
@@ -614,6 +602,15 @@
       </section>
 
       <section class="sound-section" id="sounds">
+          <div class="macos-menu-bar">
+            <div class="macos-alert-palette" aria-label="DingDong macOS menu bar alert color previews">
+              <span class="menu-alert is-orange"><span class="mascot-swap mascot-swap-ding menu-alert-mascot" aria-hidden="true"><img class="mascot-frame mascot-frame-one" src="./assets/dingdong-alert-icon.png" alt=""><img class="mascot-frame mascot-frame-two" src="./assets/dingdong-alert-icon-2.png" alt=""></span><b>1</b></span>
+              <span class="menu-alert is-pink"><span class="mascot-swap mascot-swap-ding menu-alert-mascot" aria-hidden="true"><img class="mascot-frame mascot-frame-one" src="./assets/dingdong-alert-icon.png" alt=""><img class="mascot-frame mascot-frame-two" src="./assets/dingdong-alert-icon-2.png" alt=""></span><b>7</b></span>
+              <span class="menu-alert is-blue"><span class="mascot-swap mascot-swap-ding menu-alert-mascot" aria-hidden="true"><img class="mascot-frame mascot-frame-one" src="./assets/dingdong-alert-icon.png" alt=""><img class="mascot-frame mascot-frame-two" src="./assets/dingdong-alert-icon-2.png" alt=""></span><b>27</b></span>
+              <span class="menu-alert is-green"><span class="mascot-swap mascot-swap-ding menu-alert-mascot" aria-hidden="true"><img class="mascot-frame mascot-frame-one" src="./assets/dingdong-alert-icon.png" alt=""><img class="mascot-frame mascot-frame-two" src="./assets/dingdong-alert-icon-2.png" alt=""></span><b>2</b></span>
+              <span class="menu-alert is-purple"><span class="mascot-swap mascot-swap-ding menu-alert-mascot" aria-hidden="true"><img class="mascot-frame mascot-frame-one" src="./assets/dingdong-alert-icon.png" alt=""><img class="mascot-frame mascot-frame-two" src="./assets/dingdong-alert-icon-2.png" alt=""></span><b>99+</b></span>
+            </div>
+          </div>
         <div class="section-heading sound-heading">
           <h2 data-i18n="sounds.title">Choose the sound that brings you back.</h2>
           <p data-i18n="sounds.body">Connected Agents can send a reminder when they finish, get stuck, or need a decision. Pick a built-in sound or import an audio file.</p>
@@ -820,7 +817,16 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
         </div>
       </section>
 
-      <section class="download-section" id="download" aria-label="Download">
+      <section class="download-section" id="download" aria-label="Download" data-i18n-aria-label="nav.download">
+        <div class="trial" id="beta">
+          <div>
+            <h2><span class="release-light" aria-hidden="true"></span>DingDong 2.0 Beta 1</h2>
+            <p data-i18n="trial.what">Manage AI resources in a local folder. The Rust app groups reminders by conversation and clears questions when a supported agent confirms your reply.</p>
+            <p data-i18n="trial.note">Windows x64 · Unsigned portable ZIP. Extract the folder and run DingDong.exe. Back up existing preview data first.</p>
+          </div>
+          <a class="primary" href="https://github.com/JevonsCode/DingDongBuddy/releases/tag/v2.0.0-beta.1" data-i18n="trial.get">Get Beta 1 on GitHub ↗</a>
+        </div>
+        <h2 class="stable-title" id="stable" data-i18n="download.stable">Stable 1.12.0</h2>
         <div class="download-actions">
           <a class="download-card" id="macos-arm64-download" href="https://github.com/JevonsCode/DingDongBuddy/releases/download/v1.12.0/DingDong-1.12.0-macos-arm64.dmg">
             <span class="download-card-heading">
@@ -858,7 +864,6 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
         </div>
         <div class="download-notes">
           <p class="download-help" data-i18n="download.macHelp">Requires macOS 13 or newer. Not sure which Mac you have? Open Apple menu  → About This Mac. “Chip” means Apple silicon; “Processor” means Intel.</p>
-          <p class="download-help" data-i18n="download.earlyAccess">Want new features early? In DingDong, turn on “Allow beta updates” under Settings → Version.</p>
         </div>
         <div class="download-stats" id="download-stats" aria-live="polite" hidden>
           <strong data-i18n="download.statsTitle">Downloads by version</strong>
@@ -904,15 +909,30 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
           "nav.voices": "Voices",
           "sounds.catalog": "Open the voice library →",
           "footer.pet": "DingDong Codex pet",
+          "nav.menu": "Menu",
           "nav.product": "Features",
           "nav.devices": "Devices",
           "nav.resources": "Resources",
           "nav.mcp": "Connect",
           "nav.download": "Download",
-          "meta.title": "DingDong — a desktop companion for your clipboard and AI Agents",
+          "meta.title": "DingDong — Clipboard history, AI resources and reminders",
+          "meta.description": "Search clipboard history, share prompts and skills across AI agents, and keep track of questions that need your reply. Try DingDong 2.0 Beta 1 for Windows or download the stable app for Mac and Windows.",
+          "hero.head": "Your clipboard,",
+          "hero.tail": "one search away.",
+          "hero.lede": "Find that link you copied yesterday. Keep prompts and skills together, and see when an AI agent needs your reply.",
+          "hero.try": "Try 2.0 Beta for Windows",
+          "hero.download": "Stable 1.12.0",
+          "hero.connect": "Connect your AI agent →",
+          "hero.platforms": "Free and open source · Stable for macOS and Windows",
+          "demo.caption": "Interactive preview",
+          "demo.empty": "No matching sample clips",
+          "demo.failed": "Can’t copy automatically. Select the link to copy it.",
+          "download.stable": "Stable 1.12.0",
+          "trial.what": "Manage AI resources in a local folder. The Rust app groups reminders by conversation and clears questions when a supported agent confirms your reply.",
+          "trial.note": "Windows x64 · Unsigned portable ZIP. Extract the folder and run DingDong.exe. Back up existing preview data first.",
+          "trial.get": "Get Beta 1 on GitHub ↗",
           "features.setup.title": "Connects to the Agents you already use",
           "features.setup.body": "On first launch, DingDong finds the Agents on this computer and offers to connect them; you can skip and come back later. Updates and removals show the exact configuration changes before anything is written.",
-          "download.earlyAccess": "Want new features early? In DingDong, turn on “Allow beta updates” under Settings → Version.",
           "story.resourcesBrief": "Keep one copy of each Prompt, Skill, and MCP server, then choose which projects or Agents get it.",
           "story.usageBrief": "See each Agent’s daily Token use on a heatmap. Only the numbers are stored, never the chats.",
           "story.pluginsBrief": "Install Jev, Screenshot, and the selection tools when you want them. Select text to translate, explain, or polish it.",
@@ -978,17 +998,8 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
           "features.local.title": "Stays on your computer",
           "features.local.body": "Clipboard history and resources are stored locally. Agents can’t read clipboard content until you turn that on in Settings.",
           "defaults.summary": "Show the full shortcut table and default settings",
-          "hero.eyebrow": "Free and open source, for macOS and Windows",
-          "hero.title.clipboard": "Everything you copied, one search away.",
-          "hero.title.resources": "Agent setup, written once.",
-          "hero.title.alerts": "When an Agent is done, DingDong rings.",
-          "hero.lede": "DingDong lives in your menu bar or system tray. Search and reuse the text, images, and files you copy. Keep one set of Prompts, Skills, and MCP servers for Codex, Claude Code, and other Agents. When an Agent finishes, gets stuck, or needs a decision, you hear it on your computer and can see it on your phone.",
-          "hero.download": "Download stable 1.12.0",
-          "hero.connect": "Connect your Agent",
-          "hero.star": "Star DingDongBuddy",
-          "hero.starAria": "Star DingDongBuddy on GitHub",
           "demo.shakeMascot": "Shake DingDong",
-          "demo.today": "Dynamic",
+          "demo.today": "Activity",
           "demo.library": "Library",
           "demo.clipboard": "Clipboard",
           "demo.copy": "Copy",
@@ -996,7 +1007,6 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
           "demo.copySampleLabel": "Copy this sample",
           "demo.feedback": "The copied value will appear at the top of Clipboard.",
           "demo.copySuccess": "Copied. Clipboard now has a new first item.",
-          "demo.footer": "API listening on 127.0.0.1:2333 · ⌘⇧V ready",
           "usage.eyebrow": "Local usage records",
           "usage.title": "See your Token usage, day by day.",
           "usage.body": "Open Token usage for a daily heatmap, date and source filters, day details and CSV export. Optionally include DingDong’s own model usage or view it separately; changing filters makes no model request.",
@@ -1240,15 +1250,30 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
           "nav.voices": "声音库",
           "sounds.catalog": "打开声音库 →",
           "footer.pet": "DingDong Codex 宠物",
+          "nav.menu": "菜单",
           "nav.product": "功能",
           "nav.devices": "多设备",
           "nav.resources": "资源库",
           "nav.mcp": "接入 Agent",
           "nav.download": "下载",
-          "meta.title": "DingDong — 剪贴板和 Agent 的桌面小伙伴",
+          "meta.title": "叮咚 DingDong · 剪贴板、AI 资源库与会话提醒",
+          "meta.description": "找回复制过的内容，集中管理提示词、Skills 和 MCP，及时处理 AI 的提问。可试用 Windows 2.0 Beta 1 或下载 macOS 和 Windows 稳定版。",
+          "hero.head": "复制过的，",
+          "hero.tail": "一搜就有。",
+          "hero.lede": "找回昨天复制的链接，整理常用的提示词、Skills 和 MCP。AI 等你回复时，叮咚提醒你。",
+          "hero.try": "试用 Windows 2.0 Beta",
+          "hero.download": "下载稳定版 1.12.0",
+          "hero.connect": "接入你的 AI 助手 →",
+          "hero.platforms": "免费开源 · 稳定版支持 macOS 和 Windows",
+          "demo.caption": "交互演示",
+          "demo.empty": "没有匹配的示例，试试其他关键词",
+          "demo.failed": "无法自动复制，请选中上方链接手动复制。",
+          "download.stable": "稳定版 1.12.0",
+          "trial.what": "Rust 桌面版支持用本地文件夹管理 AI 资源。同一会话的提醒会合并，支持进度回调的 AI 助手收到回复后会撤下旧提问。",
+          "trial.note": "仅 Windows x64 · 免安装 ZIP，未签名。请先备份预览版资料，完整解压后运行 DingDong.exe。",
+          "trial.get": "在 GitHub 获取 Beta 1 ↗",
           "features.setup.title": "你在用的 Agent，帮你接好",
           "features.setup.body": "第一次打开时，DingDong 会找出这台电脑上的 Agent，引导你接入，也可以先跳过。之后更新或移除，都会先列出要改的配置，你确认了才动手。",
-          "download.earlyAccess": "想提前用新功能？在 DingDong 的“设置 → 版本”里打开“允许安装测试版（Beta）”。",
           "story.resourcesBrief": "提示词、Skill、MCP 只维护一份，再选给哪个项目或 Agent 用。",
           "story.usageBrief": "每个 Agent 每天用了多少 Token，热力图一眼看清；只存数字，不存聊天。",
           "story.pluginsBrief": "Jev、截图和划词工具按需安装，选中文字就能翻译、解释、润色。",
@@ -1314,15 +1339,6 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
           "features.local.title": "数据留在本机",
           "features.local.body": "剪贴板记录和资源默认只存在本机。Agent 读取剪贴板内容默认关闭，要在设置里打开才行。",
           "defaults.summary": "展开完整快捷键表和默认设置",
-          "hero.eyebrow": "免费开源，支持 macOS 和 Windows",
-          "hero.title.clipboard": "复制过的，一搜就有。",
-          "hero.title.resources": "Agent 配置，只写一遍。",
-          "hero.title.alerts": "Agent 干完活，DingDong 叫你。",
-          "hero.lede": "DingDong 住在菜单栏（Windows 在系统托盘）。复制过的文字、图片和文件，按快捷键就能搜索和复用；Prompt、Skill、MCP 维护一份，Codex、Claude Code 等 Agent 共用；Agent 做完、卡住或等你拍板时，电脑会响，手机也能收到。",
-          "hero.download": "下载稳定版 1.12.0",
-          "hero.connect": "接入你的 Agent",
-          "hero.star": "Star DingDongBuddy",
-          "hero.starAria": "在 GitHub 上 Star DingDongBuddy",
           "demo.shakeMascot": "摇一摇 DingDong",
           "demo.today": "动态",
           "demo.library": "资源库",
@@ -1332,7 +1348,6 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
           "demo.copySampleLabel": "试着复制一条",
           "demo.feedback": "点一下复制，列表顶部会多一条记录",
           "demo.copySuccess": "已复制，记录已经放到最上面",
-          "demo.footer": "API 正在监听 127.0.0.1:2333 · ⌘⇧V 就绪",
           "usage.eyebrow": "本地用量记录",
           "usage.title": "每天用了多少 Token，一眼看到",
           "usage.body": "打开 Token 用量，查看每日热力图，按日期和来源筛选、点开明细或导出 CSV。也可按需加入 DingDong 自身模型用量，或单独查看；切换筛选不会调用模型。",
@@ -1586,7 +1601,7 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
             ]
           },
           clipboard: {
-            search: "Search clipboard",
+            search: "Search sample clips",
             categories: [
               { id: "all", label: "All" },
               { id: "images", label: "Images" },
@@ -1595,12 +1610,12 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
               { id: "files", label: "Files" }
             ],
             items: [
-              { id: "image", kind: "IMG", icon: "image", category: "images", title: "DingDong 1.10.2 interface.png", body: "PNG · image · 271 KB", time: "17:04" },
-              { id: "path", kind: "PATH", icon: "path", category: "text", title: "Path: /clipboard/history", body: "/clipboard/history?filter=command&limit=10", time: "16:56" },
-              { id: "command", kind: "CMD", icon: "command", category: "text", title: "Command: run desktop tests", body: "make test && make package-macos", time: "16:55" },
-              { id: "release", kind: "URL", icon: "link", category: "links", title: "Latest DingDong release", body: "github.com/JevonsCode/DingDongBuddy/releases/latest", time: "16:48" },
-              { id: "notes", kind: "TEXT", icon: "text", category: "text", title: "Release notes", body: "Clipboard history and website preview stay in sync.", time: "16:41" },
-              { id: "config", kind: "JSON", icon: "code", category: "text", title: "MCP config", body: "command: /Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp", time: "16:32" }
+              { id: "image", kind: "IMG", icon: "image", category: "images", title: "DingDong.png", body: "PNG · 271 KB", time: "17:04" },
+              { id: "release", kind: "URL", icon: "link", category: "links", title: "DingDong on GitHub", body: "github.com/JevonsCode/DingDongBuddy", time: "16:56" },
+              { id: "notes", kind: "TEXT", icon: "text", category: "text", title: "Meeting notes", body: "Put the action items first.", time: "16:55" },
+              { id: "command", kind: "CMD", icon: "command", category: "text", title: "Run the tests", body: "cargo test --workspace", time: "16:48" },
+              { id: "file", kind: "FILE", icon: "text", category: "files", title: "Release notes.md", body: "Markdown · 12 KB", time: "16:41" },
+              { id: "config", kind: "JSON", icon: "code", category: "text", title: "Editor settings", body: "{ \"tabSize\": 2 }", time: "16:32" }
             ]
           },
           labels: { recentAgents: "Recent agents", enabled: "Enabled", enable: "Enable", disable: "Disable", library: "Library", manage: "Manage", now: "Now" }
@@ -1631,7 +1646,7 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
             ]
           },
           clipboard: {
-            search: "搜索剪贴板",
+            search: "搜索示例记录",
             categories: [
               { id: "all", label: "全部" },
               { id: "images", label: "图片" },
@@ -1640,12 +1655,12 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
               { id: "files", label: "文件" }
             ],
             items: [
-              { id: "image", kind: "图片", icon: "image", category: "images", title: "DingDong 1.10.2 界面.png", body: "PNG · 图片 · 271 KB", time: "17:04" },
-              { id: "path", kind: "路径", icon: "path", category: "text", title: "Path: /clipboard/history", body: "/clipboard/history?filter=command&limit=10", time: "16:56" },
-              { id: "command", kind: "命令", icon: "command", category: "text", title: "Command: run desktop tests", body: "make test && make package-macos", time: "16:55" },
-              { id: "release", kind: "URL", icon: "link", category: "links", title: "DingDong 最新版本", body: "github.com/JevonsCode/DingDongBuddy/releases/latest", time: "16:48" },
-              { id: "notes", kind: "文本", icon: "text", category: "text", title: "版本说明", body: "剪贴板历史和官网预览保持一致", time: "16:41" },
-              { id: "config", kind: "JSON", icon: "code", category: "text", title: "MCP 配置", body: "command: /Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp", time: "16:32" }
+              { id: "image", kind: "IMG", icon: "image", category: "images", title: "DingDong.png", body: "PNG · 271 KB", time: "17:04" },
+              { id: "release", kind: "URL", icon: "link", category: "links", title: "叮咚 · 项目主页", body: "github.com/JevonsCode/DingDongBuddy", time: "16:56" },
+              { id: "notes", kind: "TEXT", icon: "text", category: "text", title: "周会笔记", body: "把待办事项放在最前面。", time: "16:55" },
+              { id: "command", kind: "CMD", icon: "command", category: "text", title: "运行测试", body: "cargo test --workspace", time: "16:48" },
+              { id: "file", kind: "FILE", icon: "text", category: "files", title: "版本说明.md", body: "Markdown · 12 KB", time: "16:41" },
+              { id: "config", kind: "JSON", icon: "code", category: "text", title: "编辑器设置", body: "{ \"tabSize\": 2 }", time: "16:32" }
             ]
           },
           labels: { recentAgents: "最近 Agent", enabled: "已启用", enable: "启用", disable: "停用", library: "资源库", manage: "资源管理", now: "现在" }
@@ -1701,7 +1716,8 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
       let releaseDownloadsFailed = false;
       const demoState = {
         language: "en",
-        activeTab: "library",
+        activeTab: "clipboard",
+        search: "",
         libraryFilter: "all",
         libraryGroup: "all",
         clipboardFilter: false,
@@ -2029,10 +2045,14 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
 
         const toolbar = createDemoElement("div", "demo-clipboard-toolbar");
         const search = createDemoElement("div", "demo-search-surface");
-        search.append(
-          createDemoSymbol("search", "demo-search-symbol"),
-          createDemoElement("span", "", content.clipboard.search)
-        );
+        const query = createDemoElement("input", "demo-query");
+        query.type = "search";
+        query.placeholder = content.clipboard.search;
+        query.setAttribute("aria-label", query.placeholder);
+        query.maxLength = 120;
+        query.autocomplete = "off";
+        query.value = demoState.search;
+        search.append(createDemoSymbol("search", "demo-search-symbol"), query);
         const hasClipboardCategory = demoState.clipboardCategory !== "all";
         const filter = createDemoElement(
           "button",
@@ -2049,10 +2069,11 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
         if (hasClipboardCategory) {
           filter.append(createDemoElement("span", "demo-filter-indicator"));
         }
-        filter.setAttribute("aria-pressed", String(demoState.clipboardFilter));
+        filter.setAttribute("aria-expanded", String(demoState.clipboardFilter));
         filter.addEventListener("click", () => {
           demoState.clipboardFilter = !demoState.clipboardFilter;
           renderDemo();
+          demoPanel.querySelector(".demo-filter-button").focus({ preventScroll: true });
         });
         toolbar.append(search, filter);
 
@@ -2065,9 +2086,14 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
               category.label
             );
             button.type = "button";
+            button.setAttribute("aria-pressed", String(demoState.clipboardCategory === category.id));
             button.addEventListener("click", () => {
+              const offset = categoryFilters.scrollLeft;
               demoState.clipboardCategory = category.id;
               renderDemo();
+              const filters = demoPanel.querySelector(".demo-clipboard-filters");
+              filters.scrollLeft = offset;
+              filters.querySelector(".active").focus({ preventScroll: true });
             });
             categoryFilters.append(button);
           });
@@ -2092,20 +2118,43 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
         }
 
         const list = createDemoElement("div", "demo-clipboard-list");
-        items.slice(0, demoState.copies.length ? 7 : 6).forEach((item) => {
+        items.forEach((item) => {
           const row = createDemoElement("article", `demo-clipboard-row${item.isNew ? " is-new" : ""}`);
           row.dataset.clipboardItem = item.id;
           const mark = createDemoElement("span", "demo-clipboard-kind");
-          mark.append(createDemoSymbol(item.icon || "text", ""));
+          if (item.kind === "IMG") {
+            const thumb = createDemoElement("img", "demo-panda");
+            thumb.src = "./assets/dingdong-rest-icon.png";
+            thumb.alt = "";
+            mark.append(thumb);
+          } else {
+            mark.append(createDemoSymbol(item.icon || "text", ""));
+          }
           const text = createDemoElement("div", "demo-clipboard-copy");
           text.append(createDemoElement("b", "", item.title), createDemoElement("p", "", item.body));
           row.append(mark, text, createDemoElement("time", "", item.time));
           list.append(row);
         });
 
+        const empty = createDemoElement("p", "demo-empty", copy[demoState.language]["demo.empty"]);
+        empty.setAttribute("role", "status");
+        const applySearch = () => {
+          demoState.search = query.value;
+          const term = query.value.trim().toLowerCase();
+          let matches = 0;
+          for (const row of list.children) {
+            row.hidden = !row.textContent.toLowerCase().includes(term);
+            if (!row.hidden) matches++;
+          }
+          empty.hidden = matches !== 0;
+          list.hidden = !matches;
+          list.scrollTop = 0;
+        };
+        query.addEventListener("input", applySearch);
+        applySearch();
         section.append(toolbar);
         if (demoState.clipboardFilter) section.append(categoryFilters);
-        section.append(list);
+        section.append(list, empty);
         return section;
       };
 
@@ -2230,8 +2279,11 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
         input.style.opacity = "0";
         document.body.append(input);
         input.select();
-        document.execCommand("copy");
-        input.remove();
+        try {
+          if (!document.execCommand("copy")) throw new Error("Copy unavailable");
+        } finally {
+          input.remove();
+        }
       };
 
       const resetAgentPromptCopy = () => {
@@ -2371,7 +2423,25 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
         }
       };
 
-      const copyDemoSample = () => {
+      let copyFeedbackTimer;
+      const copyDemoSample = async () => {
+        if (demoCopyAction.disabled) return;
+        demoCopyAction.disabled = true;
+        window.clearTimeout(copyFeedbackTimer);
+        try {
+          await writeDemoClipboard(demoCopyValue.textContent);
+        } catch {
+          demoFeedback.classList.remove("is-success");
+          demoFeedback.textContent = copy[demoState.language]["demo.failed"];
+          demoState.copied = false;
+          demoState.highlightedSerial = null;
+          renderDemo();
+          return;
+        } finally {
+          demoCopyAction.disabled = false;
+        }
+        demoState.clipboardCategory = "all";
+        demoState.search = "";
         demoState.copySerial += 1;
         demoState.copies.unshift({ serial: demoState.copySerial, value: demoCopyValue.textContent });
         demoState.copies = demoState.copies.slice(0, 3);
@@ -2382,13 +2452,14 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
         demoFeedback.classList.add("is-success");
         renderDemo();
 
-        writeDemoClipboard(demoCopyValue.textContent).catch(() => {});
-
-        window.setTimeout(() => {
+        copyFeedbackTimer = window.setTimeout(() => {
           demoState.copied = false;
           demoState.highlightedSerial = null;
           demoFeedback.classList.remove("is-success");
-          renderDemo();
+          demoFeedback.textContent = copy[demoState.language]["demo.feedback"];
+          demoCopyAction.textContent = copy[demoState.language]["demo.copy"];
+          demoCopyAction.classList.remove("is-copied");
+          demoPanel.querySelector(".is-new")?.classList.remove("is-new");
         }, 1600);
       };
 
@@ -2396,6 +2467,8 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
         demoState.language = lang;
         document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
         document.title = copy[lang]["meta.title"];
+        document.querySelector('meta[name="description"]').content = copy[lang]["meta.description"];
+        buttons.forEach(button => button.setAttribute("aria-pressed", String(button.dataset.lang === lang)));
         document.querySelectorAll("[data-i18n]").forEach((node) => {
           const value = copy[lang][node.dataset.i18n];
           if (value) node.textContent = value;
@@ -2952,7 +3025,7 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
         // asked for the detailed sections.
         approach: () => showStoryTab("library"),
         detail: () => showStoryTab("library"),
-        product: () => showStoryTab("library"),
+        product: () => showStoryTab("clipboard"),
         features: () => {
           showStoryTab("clipboard");
           storyLater(250, () => showStoryKeys(storyKeys.open));
@@ -3144,8 +3217,32 @@ command = "/Applications/DingDong.app/Contents/MCP/bundle/bin/dingdong_mcp"</cod
         storyRail.remove();
         storyMain.classList.remove("is-story");
         demoPanel.setAttribute("aria-live", "polite");
-        showStoryTab("library");
+        showStoryTab("clipboard");
       };
+
+      const menuButton = document.getElementById("menu-toggle");
+      const header = menuButton.closest("header");
+      const mobileNav = document.getElementById("site-nav");
+      const setMenu = (open) => {
+        header.classList.toggle("has-menu", open);
+        menuButton.setAttribute("aria-expanded", String(open));
+        if (open) mobileNav.querySelector("a").focus({ preventScroll: true });
+      };
+      menuButton.addEventListener("click", () => setMenu(!header.classList.contains("has-menu")));
+      mobileNav.addEventListener("click", () => setMenu(false));
+      document.addEventListener("click", (event) => {
+        if (!header.contains(event.target)) setMenu(false);
+      });
+      header.addEventListener("focusout", (event) => {
+        if (event.relatedTarget && !header.contains(event.relatedTarget)) setMenu(false);
+      });
+      header.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && header.classList.contains("has-menu")) {
+          setMenu(false);
+          menuButton.focus();
+        }
+      });
+      window.matchMedia("(max-width: 860px)").addEventListener("change", () => setMenu(false));
 
       const preferredLanguage = localStorage.getItem("dingdong-site-language") ||
         (navigator.language && navigator.language.toLowerCase().startsWith("zh") ? "zh" : "en");
