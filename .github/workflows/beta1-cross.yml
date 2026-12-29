@@ -1,0 +1,55 @@
+name: Cross-build Apple silicon Beta 1 on Intel
+on:
+  push:
+    branches: [release/beta1-installers]
+    paths: ['.github/workflows/beta1-cross.yml']
+permissions:
+  contents: read
+jobs:
+  dmg:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pin app and assets to the published Beta
+        run: |
+          cp scripts/beta1-cross.sh "$RUNNER_TEMP/"
+          git fetch --depth=1 origin refs/tags/v2.0.0-beta.1
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = 45481ac4da5c4f5872905c590aba8c071a64ea36
+          if [ -d /Applications/Xcode_16.4.app ]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer" >> "$GITHUB_ENV"
+          fi
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            desktop-rust/target
+          key: beta1-cross-${{ matrix.arch }}-45481ac4-v1
+      - name: Compile Rust desktop
+        working-directory: desktop-rust
+        run: |
+          xcrun -sdk macosx --find metal || xcodebuild -downloadComponent MetalToolchain
+          cargo build --target aarch64-apple-darwin --locked --release --features preview --bin dingdong
+      - name: Bundle and verify disk image
+        run: bash "$RUNNER_TEMP/beta1-cross.sh" ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macOS-${{ matrix.arch }}
+          path: dist/*.dmg
+          if-no-files-found: error
