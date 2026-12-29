@@ -1,0 +1,34 @@
+name: Windows Beta 1 installer
+on:
+  push:
+    branches: [release/beta1-installers]
+    paths: ['.github/workflows/beta1-windows.yml','scripts/beta1.iss','scripts/test-beta1-installer.py']
+permissions:
+  contents: read
+jobs:
+  setup:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify published Windows payload
+        shell: pwsh
+        run: |
+          $url='https://github.com/JevonsCode/DingDongBuddy/releases/download/v2.0.0-beta.1/DingDong-2.0.0-beta.1-windows-x64.zip'
+          Invoke-WebRequest -Uri $url -OutFile beta.zip
+          if ((Get-FileHash beta.zip).Hash -ne '15357e1b3eda131507aeff4c0794958b7599ef4c6cff288137ecdc72bec0a62b') { throw 'Wrong payload' }
+          Expand-Archive beta.zip payload
+      - name: Build per-user installer
+        run: |
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $compiler)) { throw 'Missing Inno Setup 6' }
+          & $compiler scripts\beta1.iss
+      - name: Test install, compare all files, smoke test and uninstall
+        run: python scripts/test-beta1-installer.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-Setup
+          path: dist/*Setup.exe
+          if-no-files-found: error
