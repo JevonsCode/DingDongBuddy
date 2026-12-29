@@ -2,7 +2,9 @@
 set -euo pipefail
 case "$1:$(uname -m)" in arm64:arm64|x64:x86_64) ;; *) exit 1;; esac
 bin=desktop-rust/target/release/dingdong
-lipo -verify_arch "$(uname -m)" "$bin"
+lipo "$bin" -verify_arch "$(uname -m)"
+file "$bin"
+otool -L "$bin"
 app="$RUNNER_TEMP/DingDong.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
 install -m755 "$bin" "$app/Contents/MacOS/DingDong"

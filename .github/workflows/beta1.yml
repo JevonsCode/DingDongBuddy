@@ -47,6 +47,12 @@ jobs:
         run: |
           xcrun -sdk macosx --find metal
           cargo build --locked --release --features preview --bin dingdong
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-source-build-${{ matrix.arch }}
+          path: desktop-rust/target/release/dingdong
+          if-no-files-found: error
+          retention-days: 2
       - name: Bundle and verify disk image
         run: bash "$RUNNER_TEMP/beta1-mac.sh" ${{ matrix.arch }}
       - uses: actions/upload-artifact@v4
