@@ -1,0 +1,57 @@
+name: Apple silicon Beta 1 alternative runner
+on:
+  push:
+    branches: [release/beta1-installers]
+    paths: ['.github/workflows/beta1-arm.yml']
+permissions:
+  contents: read
+jobs:
+  dmg:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pin app and assets to the published Beta
+        run: |
+          cp scripts/beta1-mac.sh "$RUNNER_TEMP/"
+          git fetch --depth=1 origin refs/tags/v2.0.0-beta.1
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = 45481ac4da5c4f5872905c590aba8c071a64ea36
+          if [ -d /Applications/Xcode_16.4.app ]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer" >> "$GITHUB_ENV"
+          fi
+          rustup update stable --no-self-update
+          rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            desktop-rust/target
+          key: beta1-${{ matrix.arch }}-45481ac4-v1
+      - name: Compile Rust desktop
+        working-directory: desktop-rust
+        run: |
+          xcrun -sdk macosx --find metal || xcodebuild -downloadComponent MetalToolchain
+          cargo build --locked --release --features preview --bin dingdong
+      - name: Bundle and verify disk image
+        run: bash "$RUNNER_TEMP/beta1-mac.sh" ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macOS-${{ matrix.arch }}
+          path: dist/*.dmg
+          if-no-files-found: error
+      - name: Run Rust library tests
+        working-directory: desktop-rust
+        run: cargo test --locked --release --workspace --features preview --lib
