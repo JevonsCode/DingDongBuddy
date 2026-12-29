@@ -466,6 +466,8 @@ void main() {
     expect(website, contains('Stable $publishedVersion'));
     expect(website, contains('稳定版 $publishedVersion'));
     expect(website, contains('id="beta"'));
+    expect(website, contains('EXE installer and portable ZIP'));
+    expect(website, contains('Apple silicon or Intel DMG'));
     expect(website, contains('releases/tag/v2.0.0-beta.1'));
     expect(website, contains('href="#stable" data-i18n="hero.download"'));
     // Pages overlays the homepage only when every direct download is stable.
@@ -490,8 +492,8 @@ void main() {
     expect(website, contains('class="conversation-grid"'));
     expect(website, contains('"hero.head": "复制过的，"'));
     expect(website, contains('"hero.tail": "一搜就有。"'));
-    expect(website, contains('"hero.try": "试用 Windows 2.0 Beta"'));
-    expect(website, contains('"hero.try": "Try 2.0 Beta for Windows"'));
+    expect(website, contains('"hero.try": "下载 2.0 Beta 1"'));
+    expect(website, contains('"hero.try": "Get 2.0 Beta 1"'));
     expect(website, contains('query.addEventListener("input", applySearch)'));
     // The overlapping principle/feature grids were merged into one list,
     // and the private pet repository no longer has a landing-page section.
