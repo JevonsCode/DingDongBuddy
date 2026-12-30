@@ -239,10 +239,10 @@ pub struct Panel {
     error: String,
     dev_running: bool,
     dev_result: String,
-    import_status: String,
     settings_nav: Option<settings::Navigation>,
     shortcut_recording: Option<crate::shortcuts::Target>,
     importing: bool,
+    manual_upgrade: Option<(crate::legacy::upgrade::Source, String)>,
     connecting: bool,
     pending_connection: Option<(crate::mcp::config::Client, std::path::PathBuf)>,
     connect_note: String,
@@ -310,10 +310,10 @@ impl Panel {
             error: String::new(),
             dev_running: false,
             dev_result: String::new(),
-            import_status: String::new(),
             settings_nav: None,
             shortcut_recording: None,
             importing: false,
+            manual_upgrade: None,
             connecting: false,
             pending_connection: None,
             connect_note: String::new(),
@@ -1012,104 +1012,58 @@ impl Panel {
         }
     }
     fn import_legacy(&mut self, cx: &mut Context<Self>) {
-        if self.importing {
+        if self.importing || self.status.upgrade.running.get() {
             return;
         }
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("选择旧版 DingDong 数据目录".into()),
+            prompt: Some(crate::locale::ui("备份并导入").into()),
         });
-        let destination = self.store.dir.clone();
         self.importing = true;
+        let remember =
+            crate::store::activity_policy::Policy::read(&self.store.db).is_ok_and(|p| p.remember);
         self.error.clear();
-        self.import_status.clear();
         cx.notify();
         cx.spawn(async move |this, c| {
-            let outcome = async {
-                let Some(mut folders) = picker.await?? else {
-                    return Ok::<_, anyhow::Error>(None);
-                };
-                let Some(folder) = folders.pop() else {
-                    return Ok(None);
-                };
-                let _ = this.update(c, |s, c| {
-                    s.import_status = "正在读取剪贴板和资源库…".into();
-                    c.notify();
-                });
-                let result = c
-                    .background_executor()
-                    .spawn(async move {
-                        let mut store = Store::open(&destination, false)?;
-                        crate::legacy::import(&mut store, &folder)
-                    })
-                    .await?;
-                Ok(Some(result))
-            }
-            .await;
+            let result = match picker.await {
+                Ok(Ok(Some(mut folders))) => {
+                    if let Some(folder) = folders.pop() {
+                        Ok(Some(
+                            c.background_executor()
+                                .spawn(async move {
+                                    let source = crate::legacy::upgrade::Source::selected(folder);
+                                    let preview = source.preview(remember);
+                                    (source, preview)
+                                })
+                                .await,
+                        ))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Ok(Ok(None)) => Ok(None),
+                _ => Err(()),
+            };
             let _ = this.update(c, |s, c| {
                 s.importing = false;
-                match outcome {
-                    Ok(Some(report)) => {
-                        s.import_status = report.to_string();
-                        if report.device_identity || report.device_links > 0 {
-                            s.status.devices.update(c, |model, c| model.imported(c));
-                        }
-                        if report.presentation_count > 0 {
-                            crate::locale::load(&s.store);
-                            s.status.release.update(c, |v, c| v.reload_preferences(c));
-                            let only = crate::clipboard_mode::enabled(&s.store);
-                            if only != s.status.clipboard_mode.get() {
-                                s.status.clipboard_mode.set(only);
-                                if let Some(nav) = &s.settings_nav {
-                                    nav.usage_mode_changed(only, c);
-                                }
-                                let _ = s
-                                    .status
-                                    .events
-                                    .try_send(crate::platform::Event::ClipboardModeChanged);
-                            }
-                            if let Some(form) = &s.retention_form
-                                && let Ok(policy) = store::retention::Retention::read(&s.store.db)
-                            {
-                                form.update(c, |s, c| s.imported(policy, c));
-                            }
-                            if let Some(theme) = s.store.setting("theme") {
-                                s.appearance.set(&theme);
-                                apply_appearance(&theme, None, c);
-                            }
-                            if let Some(tab) = s
-                                .store
-                                .setting("default_tab")
-                                .and_then(|value| value.parse().ok())
-                            {
-                                s.status.default_tab.set(tab);
-                            }
-                            c.refresh_windows();
-                        }
-                        if report.shortcut_global_written || report.shortcut_workspaces_written {
-                            let result = s.status.shortcuts.borrow_mut().apply_imported(
-                                &s.store,
-                                report.shortcut_global_written,
-                                report.shortcut_workspaces_written,
-                            );
-                            if let Err(err) = result {
-                                s.error = format!("{err:#}");
-                            }
-                        }
-                        s.changed(c);
-                    }
-                    Ok(None) => s.import_status.clear(),
-                    Err(e) => {
-                        s.import_status.clear();
-                        s.error = format!("{e:#}");
-                    }
+                match result {
+                    Ok(selected) => s.manual_upgrade = selected,
+                    _ => s.error = crate::locale::ui("无法打开所选目录，请重试。").to_owned(),
                 }
                 c.notify();
             });
         })
         .detach();
+    }
+    pub(crate) fn refresh_imported_settings(&self, cx: &mut Context<Self>) {
+        if let Some(form) = &self.retention_form
+            && let Ok(policy) = store::retention::Retention::read(&self.store.db)
+        {
+            form.update(cx, |s, c| s.imported(policy, c));
+        }
+        self.refresh_reminders(cx);
     }
     pub fn refresh_reminders(&self, cx: &mut Context<Self>) {
         if let Some(panel) = &self.reminder_panel {

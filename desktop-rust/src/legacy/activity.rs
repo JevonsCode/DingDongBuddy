@@ -129,6 +129,17 @@ fn write(tx: &Transaction<'_>, mut record: Value, report: &mut Imported) -> Resu
         report.skipped += 1;
         return Ok(());
     }
+    if report
+        .activity_capacity
+        .is_some_and(|cap| report.activities >= cap)
+    {
+        tx.execute(
+            "DELETE FROM imported WHERE section='activity' AND id=?",
+            [old_id],
+        )?;
+        report.deferred_activity += 1;
+        return Ok(());
+    }
     let source = field("source");
     let message = field("message");
     ensure!(

@@ -2,6 +2,13 @@ use super::*;
 
 impl Workspace {
     pub(super) fn keyboard(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.status.upgrade.visible.get() {
+            if e.keystroke.key == "escape" {
+                self.dismiss_upgrade(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.actions.is_some() {
             return;
         }
@@ -234,6 +241,7 @@ impl Workspace {
     pub(super) fn search_move(&mut self, up: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.tab == 0
             || self.current_prompt().is_some()
+            || self.status.upgrade.visible.get()
             || self.welcome.shown(self.status.clipboard_mode.get())
             || !self.search.read(cx).focus_handle(cx).is_focused(w)
             || self.composing_text(w, cx)
@@ -248,6 +256,7 @@ impl Workspace {
         if self.tab == 0
             || self.actions.is_some()
             || self.current_prompt().is_some()
+            || self.status.upgrade.visible.get()
             || self.welcome.shown(self.status.clipboard_mode.get())
             || !self.search.read(cx).focus_handle(cx).is_focused(w)
             || self.composing_text(w, cx)

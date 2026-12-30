@@ -54,8 +54,8 @@ fn key(url: &Url) -> Result<String> {
 fn conflict(code: &str, message: &str) -> (u16, Value) {
     (409, json!({"status":"error","code":code,"message":message}))
 }
-fn cache_dir(store: &Store) -> Result<(Vec<fs::File>, PathBuf)> {
-    let (pins, cache) = skill_packages::writable_owned_child(&store.dir, "api-skill-sources")?;
+fn cache_dir(profile: &Path) -> Result<(Vec<fs::File>, PathBuf)> {
+    let (pins, cache) = skill_packages::writable_owned_child(profile, "api-skill-sources")?;
     match fs::create_dir(&cache) {
         Ok(()) => (),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
@@ -66,8 +66,8 @@ fn cache_dir(store: &Store) -> Result<(Vec<fs::File>, PathBuf)> {
     guards.extend(skill_packages::writable_owned_child(&cache, "materialized")?.0);
     Ok((guards, cache))
 }
-pub(super) fn cache_snapshot(store: &Store, snapshot: &Snapshot) -> Result<PathBuf> {
-    let (_pins, cache) = cache_dir(store)?;
+pub(crate) fn cache_snapshot(profile: &Path, snapshot: &Snapshot) -> Result<PathBuf> {
+    let (_pins, cache) = cache_dir(profile)?;
     let dest = cache.join(snapshot.digest());
     if dest.try_exists()? {
         ensure!(
@@ -167,7 +167,7 @@ pub(super) fn install_inner(
         let _pins = skill_packages::pin_selected_directory(&path)?;
         path
     } else {
-        let (_pins, cache) = cache_dir(store)?;
+        let (_pins, cache) = cache_dir(&store.dir)?;
         let tmp = tempfile::tempdir_in(cache)?;
         github::download(&source, tmp.path())?;
         let path = tmp.path().to_owned();
@@ -179,8 +179,8 @@ pub(super) fn install_inner(
         .context("import validated Skill into object store")?;
     let body = next.current().body()?;
     let name = online_name(&body)?;
-    let package =
-        cache_snapshot(store, next.current()).context("materialize accepted Skill snapshot")?;
+    let package = cache_snapshot(&store.dir, next.current())
+        .context("materialize accepted Skill snapshot")?;
     let tx = Transaction::new_unchecked(&store.db, TransactionBehavior::Immediate)?;
     let matches = sources(&tx, &identity_key)?;
     if matches.len() > 1 {

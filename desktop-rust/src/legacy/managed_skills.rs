@@ -1,4 +1,5 @@
-//! Reads only the content-addressed artifact referenced by the selected legacy library.
+//! Reads verified Skill artifacts under the selected legacy library.
+use crate::bridge::library_api::cache_snapshot;
 use crate::skill_packages::{
     DeliveryLedger, DeliveryMode, Objects, PackageHistory, Snapshot, distinct_source, valid_slug,
 };
@@ -7,6 +8,8 @@ use anyhow::{Context, Result, anyhow, ensure};
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub(super) enum PackageImport {
@@ -16,11 +19,82 @@ pub(super) enum PackageImport {
     Unavailable(String),
 }
 
+// The first Flutter versions kept Skill Packages/<name>/SKILL.md without
+// recording a digest or linking the directory name to the resource ID.
+type BodyIndex = BTreeMap<[u8; 32], Option<PathBuf>>;
+#[derive(Default)]
+pub(super) struct FlatPackages {
+    by_body: Option<Result<BodyIndex>>,
+}
+
+impl FlatPackages {
+    fn index(selected: &Path) -> Result<BodyIndex> {
+        let root = selected.join("Skill Packages");
+        let _pins = crate::skill_packages::pin_selected_directory(&root)?;
+        let mut by_body = BTreeMap::new();
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            if !name.to_str().is_some_and(|n| valid_slug(n).is_ok()) {
+                continue;
+            }
+            let dir = entry.path();
+            let file = match crate::skill_packages::open_selected_child(&dir, "SKILL.md") {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let mut buf = Vec::new();
+            file.take(32 * 1024 * 1024 + 1).read_to_end(&mut buf)?;
+            ensure!(buf.len() <= 32 * 1024 * 1024, "旧版 Skill 正文过大");
+            let key: [u8; 32] = Sha256::digest(&buf).into();
+            by_body
+                .entry(key)
+                .and_modify(|p| *p = None)
+                .or_insert(Some(dir));
+        }
+        Ok(by_body)
+    }
+    fn find(&mut self, selected: &Path, body: &str, hint: Option<&str>) -> Result<PathBuf> {
+        ensure!(!body.trim().is_empty(), "缺少旧版 Skill 正文");
+        let index = self
+            .by_body
+            .get_or_insert_with(|| Self::index(selected))
+            .as_ref()
+            .map_err(|_| anyhow!("无法核实旧版 Skill 目录"))?;
+        let key: [u8; 32] = Sha256::digest(body.as_bytes()).into();
+        let dir = index
+            .get(&key)
+            .context("未找到与旧版正文一致的 Skill 包")?
+            .as_ref()
+            .context("多个旧版 Skill 包的正文相同")?;
+        if let Some(path) = hint.filter(|h| !h.is_empty()) {
+            let parts = path.split(['/', '\\']).collect::<Vec<_>>();
+            let name = dir
+                .file_name()
+                .and_then(|v| v.to_str())
+                .context("Skill 目录名无效")?;
+            ensure!(
+                !parts.iter().any(|p| matches!(*p, "." | ".."))
+                    && matches!(parts.as_slice(),[..,"Skill Packages",leaf] | [..,"Skill Packages",leaf,"SKILL.md"] if *leaf==name),
+                "旧版 Skill 目录与正文不匹配"
+            );
+        }
+        Ok(dir.clone())
+    }
+}
+
 pub(super) fn attach(
     tx: &rusqlite::Transaction<'_>,
     profile: &Path,
     selected: &Path,
     row: &Value,
+    upgrading: bool,
+    inserted: bool,
+    flat: &mut FlatPackages,
 ) -> Result<PackageImport> {
     if row["type"].as_str() != Some("skill") {
         return Ok(PackageImport::Unmanaged);
@@ -28,25 +102,56 @@ pub(super) fn attach(
 
     let id = row["id"].as_str().ok_or_else(|| anyhow!("missing id"))?;
 
-    if row["skillPackageDigest"].is_null() && row["packagePath"].is_null() {
+    let allow_flat = upgrading
+        && row["skillPackageDigest"].is_null()
+        && (row["packagePath"].is_null() || row["packagePath"].is_string());
+    if !allow_flat && row["skillPackageDigest"].is_null() && row["packagePath"].is_null() {
         return Ok(PackageImport::Unmanaged);
     }
     crate::skill_store::ensure_package_schema(tx)?;
-    if !eligible(tx, id, row)? {
+    if !matches_resource(tx, id, row)? {
+        return Ok(PackageImport::Already);
+    }
+    if upgrading && !inserted && !unchanged_import(tx, id, row)? {
+        return Ok(PackageImport::Already);
+    }
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM legacy_managed_skill_import WHERE id=?1) OR EXISTS(SELECT 1 FROM dingdong_skill_packages_v2 WHERE section='library' AND id=?1) OR EXISTS(SELECT 1 FROM managed_skill_heads WHERE id=?1)",
+        [id], |r| r.get::<_, bool>(0),
+    )? {
+        if upgrading && !inserted {
+            return relocate_import(tx, profile, selected, row, id);
+        }
         return Ok(PackageImport::Already);
     }
 
     let prepared: Result<Option<(PathBuf, PackageHistory, String)>> = (|| {
-        let Some((path, expected)) = selected_artifact(selected, row)? else {
-            return Ok(None);
+        let body = row["content"].as_str().context("缺少旧版库正文")?;
+        let (path, expected) = match selected_artifact(selected, row)? {
+            Some((path, expected)) => (path, Some(expected)),
+            None if allow_flat => (
+                flat.find(selected, body, row["packagePath"].as_str())?,
+                None,
+            ),
+            None => return Ok(None),
         };
         let _selected = crate::skill_packages::pin_selected_directory(&path)?;
         let preview = Snapshot::inspect_selected(&path)?;
-        ensure!(
-            dart_digest(&preview, true) == expected || dart_digest(&preview, false) == expected,
-            "旧版包摘要与文件内容不符"
-        );
-        let body = row["content"].as_str().context("缺少旧版库正文")?;
+        let modes = executable_files(&path, &preview)?;
+        if let Some(expected) = expected {
+            ensure!(
+                matches_digest(&preview, &modes, &expected),
+                "旧版包摘要与文件内容不符"
+            );
+        } else {
+            ensure!(
+                preview
+                    .files()
+                    .keys()
+                    .any(|f| !matches!(f.as_str(), "SKILL.md" | ".dingdong-skill-deployment.json")),
+                "旧版 Skill 附件缺失"
+            );
+        }
         ensure!(
             preview.files()["SKILL.md"].hash == format!("{:x}", Sha256::digest(body.as_bytes())),
             "旧版库正文与 SKILL.md 不同"
@@ -55,7 +160,9 @@ pub(super) fn attach(
         let objects = Objects::profile(profile)?;
         let history = PackageHistory::import_into(&objects, &path)?;
         ensure!(
-            history.current_digest() == preview.digest(),
+            history.current_digest() == preview.digest()
+                && history.current().body()? == body
+                && executable_files(&path, history.current())? == modes,
             "导入时旧版包已改变"
         );
         let name =
@@ -74,7 +181,16 @@ pub(super) fn attach(
         Err(e) => return Ok(PackageImport::Unavailable(e.to_string())),
     };
 
-    let bindings = bindings(row);
+    let (path, bindings) = if upgrading {
+        let cached = match cache_snapshot(profile, history.current()) {
+            Ok(path) => path,
+            Err(error) => return Ok(PackageImport::Unavailable(error.to_string())),
+        };
+        point_to_cache(tx, id, &path, &cached, history.current_digest())?;
+        (cached, Vec::new())
+    } else {
+        (path, bindings(row))
+    };
     let binding_ids = binding_ids(&bindings)?;
 
     tx.execute(
@@ -103,7 +219,24 @@ pub(super) fn attach(
 
     Ok(PackageImport::Imported)
 }
-fn eligible(tx: &rusqlite::Transaction<'_>, id: &str, input: &Value) -> anyhow::Result<bool> {
+fn unchanged_import(tx: &rusqlite::Transaction<'_>, id: &str, row: &Value) -> Result<bool> {
+    let saved:Option<String>=tx.query_row(
+        "SELECT m.document FROM imported JOIN item_meta m USING(section,id) JOIN items i USING(section,id)
+         WHERE i.section='library' AND i.id=?1 AND i.title=coalesce(json_extract(m.document,'$.title'),'')
+           AND i.source=coalesce(json_extract(m.document,'$.source'),'本地')
+           AND i.pinned=coalesce(json_extract(m.document,'$.pinned'),0)
+           AND i.enabled=coalesce(json_extract(m.document,'$.enabled'),1)
+           AND json(m.tags)=json(coalesce(json_extract(m.document,'$.tags'),'[]'))",
+        [id],|r|r.get(0)).optional()?;
+    let Some(saved) = saved else { return Ok(false) };
+    let mut doc: Value = serde_json::from_str(&saved)?;
+    Ok(super::upgrade::prepare_resource(&mut doc) && doc == *row)
+}
+fn matches_resource(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    input: &Value,
+) -> anyhow::Result<bool> {
     let saved: Option<(Option<String>, Option<String>, String)> = tx
         .query_row(
             "SELECT json_extract(m.document,'$.skillPackageDigest'),json_extract(m.document,'$.packagePath'),i.body FROM items i JOIN item_meta m USING(section,id) WHERE i.section='library' AND i.id=?1 AND i.kind='skill' AND json_extract(m.document,'$.id')=?1",
@@ -116,20 +249,85 @@ fn eligible(tx: &rusqlite::Transaction<'_>, id: &str, input: &Value) -> anyhow::
         return Ok(false);
     };
 
-    if digest.as_deref() != input["skillPackageDigest"].as_str()
-        || path.as_deref() != input["packagePath"].as_str()
-        || Some(body.as_str()) != input["content"].as_str()
-    {
-        return Ok(false);
-    }
+    Ok(digest.as_deref() == input["skillPackageDigest"].as_str()
+        && path.as_deref() == input["packagePath"].as_str()
+        && Some(body.as_str()) == input["content"].as_str())
+}
 
-    let occupied:bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM legacy_managed_skill_import WHERE id=?1) OR EXISTS(SELECT 1 FROM dingdong_skill_packages_v2 WHERE section='library' AND id=?1)",
-        [id],
-        |r| r.get::<_, bool>(0),
+// Keep a user-facing source label unless it is literally the old package path.
+fn point_to_cache(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    old: &Path,
+    new: &Path,
+    digest: &str,
+) -> Result<()> {
+    let old = old.to_str().context("旧版数据路径不是 UTF-8")?;
+    let new = new.to_str().context("本地资料路径不是 UTF-8")?;
+    tx.execute(
+        "UPDATE items SET source=?2 WHERE section='library' AND id=?1 AND source IN
+         (?3,(SELECT json_extract(document,'$.packagePath') FROM item_meta WHERE section='library' AND id=?1))",
+        params![id,new,old],
     )?;
+    tx.execute(
+        "UPDATE item_meta SET document=json_set(
+            CASE WHEN json_extract(document,'$.source') IN (?3,json_extract(document,'$.packagePath'))
+                THEN json_set(document,'$.source',?2) ELSE document END,
+            '$.packagePath',?2,'$.skillPackageDigest',?4)
+         WHERE section='library' AND id=?1",
+        params![id,new,old,digest],
+    )?;
+    Ok(())
+}
 
-    Ok(!occupied)
+// Beta 1 kept the selected backup as the source even after persisting all blobs.
+// Rebuild only an untouched import from its own verified objects. The previous
+// source may no longer exist, so never open that path or an external project.
+fn relocate_import(
+    tx: &rusqlite::Transaction<'_>,
+    profile: &Path,
+    selected: &Path,
+    row: &Value,
+    id: &str,
+) -> Result<PackageImport> {
+    let saved: Option<(String, String)> = tx
+        .query_row(
+            "SELECT p.source,p.active_digest FROM dingdong_skill_packages_v2 p
+         JOIN legacy_managed_skill_import l USING(id)
+         JOIN imported i USING(section,id)
+         WHERE p.section='library' AND p.id=? AND p.version=1 AND l.preserve_scope=1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((source, digest)) = saved else {
+        return Ok(PackageImport::Already);
+    };
+    let Ok(Some((path, expected))) = selected_artifact(selected, row) else {
+        return Ok(PackageImport::Already);
+    };
+    let old = Path::new(&source);
+    if !old.ends_with(path.strip_prefix(selected)?) {
+        return Ok(PackageImport::Already);
+    }
+    let materialize = || -> Result<PathBuf> {
+        let objects = Objects::open_profile(profile)?;
+        let snapshot = Snapshot::load_manifest(&objects, &digest)?;
+        // Beta 1 only accepted manifests with zero executable bits.
+        ensure!(
+            matches_digest(&snapshot, &BTreeSet::new(), &expected),
+            "已导入的旧版包摘要不一致"
+        );
+        cache_snapshot(profile, &snapshot)
+    };
+    let cached = match materialize() {
+        Ok(path) => path,
+        Err(error) => return Ok(PackageImport::Unavailable(error.to_string())),
+    };
+    point_to_cache(tx, id, old, &cached, &digest)?;
+    tx.execute("UPDATE dingdong_skill_packages_v2 SET source=?1,version=version+1 WHERE section='library' AND id=?2",
+        params![cached.to_str().context("本地资料路径不是 UTF-8")?,id])?;
+    Ok(PackageImport::Imported)
 }
 fn selected_artifact(selected: &Path, row: &Value) -> Result<Option<(PathBuf, String)>> {
     if row["type"] != "skill" {
@@ -206,8 +404,35 @@ fn selected_artifact(selected: &Path, row: &Value) -> Result<Option<(PathBuf, St
     )))
 }
 
+#[cfg(unix)]
+fn executable_files(root: &Path, snapshot: &Snapshot) -> Result<BTreeSet<String>> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut modes = BTreeSet::new();
+    for name in snapshot.files().keys() {
+        let path = root.join(name);
+        let file = crate::skill_packages::open_selected_file(
+            path.parent().context("缺少附件目录")?,
+            name.rsplit('/').next().context("缺少附件名称")?,
+        )?;
+        if file.metadata()?.permissions().mode() & 0o111 != 0 {
+            modes.insert(name.to_owned());
+        }
+    }
+    Ok(modes)
+}
+
+#[cfg(not(unix))]
+fn executable_files(_: &Path, _: &Snapshot) -> Result<BTreeSet<String>> {
+    Ok(BTreeSet::new())
+}
+
+fn matches_digest(snapshot: &Snapshot, modes: &BTreeSet<String>, expected: &str) -> bool {
+    dart_digest(snapshot, modes, false) == expected
+        || (modes.is_empty() && dart_digest(snapshot, modes, true) == expected)
+}
+
 // Dart orders paths by native separator and UTF-16 units, then writes slash-separated records.
-fn dart_digest(snapshot: &Snapshot, windows_order: bool) -> String {
+fn dart_digest(snapshot: &Snapshot, modes: &BTreeSet<String>, windows_order: bool) -> String {
     let dirs = crate::skill_packages::package_directories(snapshot);
     let mut entries: Vec<(&str, Option<&str>)> = dirs.iter().map(|p| (p.as_str(), None)).collect();
     entries.extend(
@@ -229,7 +454,13 @@ fn dart_digest(snapshot: &Snapshot, windows_order: bool) -> String {
     hash.update(b"dingdong-skill-package-v1\n");
     for (path, digest) in entries {
         match digest {
-            Some(d) => hash.update(format!("F\0{path}\0{d}\0{}\n", 0).as_bytes()),
+            Some(d) => hash.update(
+                format!(
+                    "F\0{path}\0{d}\0{}\n",
+                    u8::from(!windows_order && modes.contains(path))
+                )
+                .as_bytes(),
+            ),
             None => hash.update(format!("D\0{path}\n").as_bytes()),
         }
     }

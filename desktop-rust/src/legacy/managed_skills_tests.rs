@@ -4,10 +4,18 @@ use std::fs;
 const RAW_SKILL: &[u8] = b"body";
 const RAW_PAYLOAD: &[u8] = b"payload";
 fn make(old: &Path, id: &str, staged: bool) -> (serde_json::Value, String) {
+    make_with_payload(old, id, staged, RAW_PAYLOAD)
+}
+fn make_with_payload(
+    old: &Path,
+    id: &str,
+    staged: bool,
+    payload: &[u8],
+) -> (serde_json::Value, String) {
     let entries: Vec<String> = vec![
         format!("F\0SKILL.md\0{}\00\n", sha256_hex(RAW_SKILL)),
         "D\0assets\n".to_owned(),
-        format!("F\0assets/p.bin\0{}\00\n", sha256_hex(RAW_PAYLOAD)),
+        format!("F\0assets/p.bin\0{}\00\n", sha256_hex(payload)),
         "D\0references\n".to_owned(),
         "D\0references/empty\n".to_owned(),
     ];
@@ -26,7 +34,7 @@ fn make(old: &Path, id: &str, staged: bool) -> (serde_json::Value, String) {
     fs::create_dir_all(root.join("assets")).unwrap();
     fs::create_dir_all(root.join("references/empty")).unwrap();
     fs::write(root.join("SKILL.md"), RAW_SKILL).unwrap();
-    fs::write(root.join("assets/p.bin"), RAW_PAYLOAD).unwrap();
+    fs::write(root.join("assets/p.bin"), payload).unwrap();
     let scoped_project = old.parent().unwrap().join("existing-project");
     fs::create_dir_all(scoped_project.join("native/previous")).unwrap();
     fs::write(
@@ -332,5 +340,289 @@ fn original_flutter_packages_and_scope() -> anyhow::Result<()> {
     let report2 = crate::legacy::import(&mut store, &old)?;
     assert_eq!(report2.skill_packages, 0);
 
+    Ok(())
+}
+#[test]
+fn confirmed_upgrade_retries_a_missing_package_without_binding_agents() -> anyhow::Result<()> {
+    use crate::legacy::upgrade::Source;
+    let base = tempfile::tempdir()?;
+    let old = base.path().join("old");
+    let profile = base.path().join("profile");
+    let (record, hash) = make(&old, "r", true);
+    write_library(&old, &[record]);
+    let source = Source::selected(old.clone());
+    let package = old.join("Skill Packages/.staged").join(hash);
+    fs::rename(&package, old.join("pending"))?;
+    let first = source.run(&profile)?;
+    assert_eq!((first.resources, first.unavailable_skills), (1, 1));
+    fs::rename(old.join("pending"), &package)?;
+    let retry = source.run(&profile)?;
+    assert_eq!((retry.resources, retry.skill_packages), (0, 1));
+    let store = crate::store::Store::open(&profile, false)?;
+    let doc = crate::skill_store::load(&store, "r")?.unwrap();
+    assert!(doc.ledger.rows().is_empty() && doc.bindings.is_empty());
+    assert_eq!(
+        crate::skill_store::read_active_file(&store, "r", "assets/p.bin", 32)?.unwrap(),
+        b"payload"
+    );
+    assert_eq!(source.run(&profile)?.skill_packages, 0);
+    store
+        .db
+        .execute("DELETE FROM items WHERE section='library' AND id='r'", [])?;
+    let final_pass = source.run(&profile)?;
+    assert_eq!((final_pass.resources, final_pass.skill_packages), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn upgraded_skill_uses_a_durable_copy_and_retains_its_scope_after_restart() -> Result<()> {
+    let base = tempfile::tempdir()?;
+    let old = base.path().join("old");
+    let profile = base.path().join("profile");
+    let project = base.path().join("existing-project");
+    let bytes = [0, 128, 255, 0, 8];
+    let (mut record, _) = make_with_payload(&old, "r", false, &bytes);
+    record["source"] = record["packagePath"].clone();
+    write_library(&old, &[record]);
+    fs::write(
+        old.join("trigger-groups.json"),
+        serde_json::to_vec(&json!([{
+            "id":"qa-scope","name":"QA","rules":[{"field":"source","operator":"equals","value":"Codex"}]
+        }]))?,
+    )?;
+    let source = crate::legacy::upgrade::Source::selected(old.clone());
+    assert_eq!(source.run(&profile)?.skill_packages, 1);
+    assert_eq!(source.run(&profile)?.skill_packages, 0);
+    fs::rename(&old, base.path().join("offline"))?;
+    let store = crate::store::Store::open(&profile, false)?;
+    let doc = crate::skill_store::load(&store, "r")?.unwrap();
+    assert!(doc.bindings.is_empty() && doc.ledger.rows().is_empty());
+    assert!(
+        doc.source
+            .canonicalize()?
+            .starts_with(profile.canonicalize()?.join("api-skill-sources"))
+    );
+    assert!(doc.source.join("references/empty").is_dir());
+    assert_eq!(fs::read(doc.source.join("assets/p.bin"))?, bytes);
+    assert_eq!(
+        crate::skill_store::read_active_file(&store, "r", "assets/p.bin", 32)?.unwrap(),
+        bytes
+    );
+    let (enabled, src, meta, policy): (bool, String, String, String) = store.db.query_row(
+        "SELECT i.enabled,i.source,m.document,p.policy FROM items i
+         JOIN item_meta m USING(section,id) JOIN resource_policy p USING(id)
+         WHERE i.section='library' AND i.id='r'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    assert!(!enabled);
+    let meta: Value = serde_json::from_str(&meta)?;
+    assert_eq!(Path::new(&src), doc.source);
+    assert_eq!(meta["source"], json!(doc.source));
+    assert_eq!(meta["packagePath"], json!(doc.source));
+    assert_eq!(meta["skillPackageDigest"], doc.history.current_digest());
+    let policy: crate::store::resources::Policy = serde_json::from_str(&policy)?;
+    assert!(policy.strict && policy.modes.is_empty());
+    assert_eq!(policy.groups, ["qa-scope"]);
+    assert_eq!(policy.roots, [project.to_str().unwrap()]);
+    assert_eq!(
+        store.db.query_row(
+            "SELECT count(*) FROM trigger_groups WHERE id='qa-scope'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    assert_eq!(
+        fs::read(project.join("native/previous/keep"))?,
+        b"preexisting target"
+    );
+    assert_eq!(fs::read_dir(project.join("native"))?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn upgrade_rehomes_an_untouched_beta_import_from_objects_without_touching_edits() -> Result<()> {
+    let base = tempfile::tempdir()?;
+    let old = base.path().join("old");
+    let profile = base.path().join("profile");
+    let mut store = crate::store::Store::open(&profile, false)?;
+    let (original, _) = make(&old, "r", true);
+    let (edited, _) = make(&old, "edited", false);
+    let (relocated, _) = make(&old, "relocated", false);
+    write_library(&old, &[original, edited, relocated]);
+    assert_eq!(crate::legacy::import(&mut store, &old)?.skill_packages, 3);
+    let before = crate::skill_store::load(&store, "r")?.unwrap();
+    assert!(before.source.starts_with(&old));
+    store.db.execute(
+        "UPDATE dingdong_skill_packages_v2 SET version=2 WHERE id='edited'",
+        [],
+    )?;
+    let chosen = base.path().join("my-chosen-source");
+    store.db.execute(
+        "UPDATE dingdong_skill_packages_v2 SET source=? WHERE id='relocated'",
+        [chosen.to_str().unwrap()],
+    )?;
+    fs::rename(old.join("Skill Packages"), base.path().join("offline"))?;
+    let source = crate::legacy::upgrade::Source::selected(old);
+    let report = source.run(&profile)?;
+    assert_eq!((report.resources, report.skill_packages), (0, 1));
+    assert_eq!(source.run(&profile)?.skill_packages, 0);
+    let after = crate::skill_store::load(&store, "r")?.unwrap();
+    assert_eq!(
+        binding_ids(&after.bindings)?,
+        binding_ids(&before.bindings)?
+    );
+    assert_eq!(
+        after.history.current_digest(),
+        before.history.current_digest()
+    );
+    assert!(
+        after
+            .source
+            .canonicalize()?
+            .starts_with(profile.canonicalize()?)
+    );
+    assert_eq!(fs::read(after.source.join("assets/p.bin"))?, RAW_PAYLOAD);
+    assert_eq!(
+        crate::skill_store::load(&store, "edited")?.unwrap().version,
+        2
+    );
+    assert_eq!(
+        crate::skill_store::load(&store, "relocated")?
+            .unwrap()
+            .source,
+        chosen
+    );
+    Ok(())
+}
+
+#[test]
+fn flutter_executable_and_empty_directories_are_part_of_the_verified_digest() -> Result<()> {
+    const COMMENT: &[u8] = b"# synthetic fixture only\n";
+    let base = tempfile::tempdir()?;
+    let old = base.path().join("old");
+    let profile = base.path().join("profile");
+    let (mut row, previous) = make(&old, "r", false);
+    let root = old.join("Skill Packages/r");
+    let initial = root.join(previous);
+    fs::write(initial.join("qa.sh"), COMMENT)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(initial.join("qa.sh"), fs::Permissions::from_mode(0o700))?;
+    }
+    // Independent Flutter 1.12.0 manifest, including both parent and empty directory.
+    let expected = |flag: u8| {
+        sha256_hex(format!("dingdong-skill-package-v1\nF\0SKILL.md\0{}\0{}\nD\0assets\nF\0assets/p.bin\0{}\0{}\nF\0qa.sh\0{}\0{flag}\nD\0references\nD\0references/empty\n",sha256_hex(RAW_SKILL),0,sha256_hex(RAW_PAYLOAD),0,sha256_hex(COMMENT)).as_bytes())
+    };
+    let preview = Snapshot::inspect_selected(&initial)?;
+    let exec = BTreeSet::from([String::from("qa.sh")]);
+    assert_eq!(
+        dart_digest(&preview, &exec, false),
+        format!("sha256:{}", expected(1))
+    );
+    assert_eq!(
+        dart_digest(&preview, &exec, true),
+        format!("sha256:{}", expected(0))
+    );
+    assert!(!matches_digest(
+        &preview,
+        &exec,
+        &format!("sha256:{}", expected(0))
+    ));
+    let hash = expected(u8::from(cfg!(unix)));
+    let package = root.join(&hash);
+    fs::rename(initial, &package)?;
+    row["packagePath"] = json!(package);
+    row["skillPackageDigest"] = json!(format!("sha256:{hash}"));
+    write_library(&old, &[row]);
+    let source = crate::legacy::upgrade::Source::selected(old);
+    fs::remove_dir(package.join("references/empty"))?;
+    assert_eq!(source.run(&profile)?.unavailable_skills, 1);
+    fs::create_dir(package.join("references/empty"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(package.join("qa.sh"), fs::Permissions::from_mode(0o600))?;
+        assert_eq!(source.run(&profile)?.unavailable_skills, 1);
+        fs::set_permissions(package.join("qa.sh"), fs::Permissions::from_mode(0o700))?;
+    }
+    fs::write(package.join("qa.sh"), b"# altered")?;
+    assert_eq!(source.run(&profile)?.unavailable_skills, 1);
+    fs::write(package.join("qa.sh"), COMMENT)?;
+    assert_eq!(source.run(&profile)?.skill_packages, 1);
+    let store = crate::store::Store::open(&profile, false)?;
+    let doc = crate::skill_store::load(&store, "r")?.unwrap();
+    assert!(doc.source.join("references/empty").is_dir());
+    assert_eq!(fs::read(doc.source.join("qa.sh"))?, COMMENT);
+    Ok(())
+}
+
+#[test]
+fn flat_packages_require_unique_exact_bodies_and_can_complete_a_beta_import() -> Result<()> {
+    let base = tempfile::tempdir()?;
+    let old = base.path().join("old");
+    let profile = base.path().join("profile");
+    let root = old.join("Skill Packages");
+    let first = root.join("legacy-name");
+    let duplicate = root.join("duplicate");
+    fs::create_dir_all(&first)?;
+    let row = json!({"id":"other-id","type":"skill","title":"Local","content":"sample","tags":["QA"],
+        "triggerGroupIds":["group"],"strictProjectSkill":true,"skillProjectPaths":["synthetic-project"]});
+    write_library(&old, &[row]);
+    let mut store = crate::store::Store::open(&profile, false)?;
+    assert_eq!(crate::legacy::import(&mut store, &old)?.skill_packages, 0);
+    let source = crate::legacy::upgrade::Source::selected(old.clone());
+    fs::write(first.join("SKILL.md"), b"sample\n")?;
+    assert_eq!(source.run(&profile)?.unavailable_skills, 1);
+    fs::write(first.join("SKILL.md"), b"sample")?;
+    assert_eq!(source.run(&profile)?.unavailable_skills, 1);
+    fs::write(first.join("input.bin"), [0, 128, 255])?;
+    fs::create_dir(&duplicate)?;
+    fs::write(duplicate.join("SKILL.md"), b"sample")?;
+    fs::write(duplicate.join("input.bin"), b"wrong")?;
+    assert_eq!(source.run(&profile)?.unavailable_skills, 1);
+    fs::rename(duplicate, base.path().join("outside"))?;
+    fs::hard_link(first.join("input.bin"), base.path().join("link"))?;
+    assert_eq!(source.run(&profile)?.unavailable_skills, 1);
+    fs::remove_file(base.path().join("link"))?;
+    store
+        .db
+        .execute("UPDATE items SET body='edited' WHERE id='other-id'", [])?;
+    assert_eq!(source.run(&profile)?.skill_packages, 0);
+    store
+        .db
+        .execute("UPDATE items SET body='sample' WHERE id='other-id'", [])?;
+    store.db.execute("UPDATE item_meta SET document=json_set(document,'$.strictProjectSkill',json('false')) WHERE id='other-id'",[])?;
+    assert_eq!(source.run(&profile)?.skill_packages, 0);
+    store.db.execute("UPDATE item_meta SET document=json_set(document,'$.strictProjectSkill',json('true')) WHERE id='other-id'",[])?;
+    assert_eq!(source.run(&profile)?.skill_packages, 1);
+    assert_eq!(source.run(&profile)?.skill_packages, 0);
+    let doc = crate::skill_store::load(&store, "other-id")?.unwrap();
+    assert!(doc.bindings.is_empty() && doc.ledger.rows().is_empty());
+    assert_eq!(fs::read(doc.source.join("input.bin"))?, [0, 128, 255]);
+    Ok(())
+}
+
+#[test]
+fn flat_fallback_never_accepts_an_external_hint_or_bypasses_a_digest() -> Result<()> {
+    let base = tempfile::tempdir()?;
+    let old = base.path().join("old");
+    let profile = base.path().join("profile");
+    let dir = old.join("Skill Packages/name");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("SKILL.md"), RAW_SKILL)?;
+    fs::write(dir.join("input.bin"), RAW_PAYLOAD)?;
+    write_library(
+        &old,
+        &[
+            json!({"id":"bad","type":"skill","content":"body","skillPackageDigest":format!("sha256:{}","0".repeat(64))}),
+            json!({"id":"escape","type":"skill","content":"body","packagePath":"../Skill Packages/name"}),
+            json!({"id":"external","type":"skill","content":"body","packagePath":"outside/name"}),
+        ],
+    );
+    let report = crate::legacy::upgrade::Source::selected(old).run(&profile)?;
+    assert_eq!((report.unavailable_skills, report.skill_packages), (3, 0));
     Ok(())
 }

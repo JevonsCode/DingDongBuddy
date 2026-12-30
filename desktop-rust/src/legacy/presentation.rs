@@ -14,6 +14,18 @@ const NOTIFICATIONS: &str = "dingdong.agentActivity.notificationRules";
 const SYMBOLS: &str = "dingdong.agentApi.conversationFooterSymbols";
 const TOKENS: &str = "dingdong.agentApi.showConversationTokenUsage";
 const MIGRATED_TOKENS: &str = "dingdong.migrations.conversationTokenUsageDefaultOn.v1";
+// Automatic upgrades must not grant access, start services, or shorten retention.
+pub(super) const UPGRADE_KEYS: &[&str] = &[
+    crate::locale::KEY,
+    THEME,
+    WORKSPACE,
+    crate::design::OPACITY_KEY,
+    NOTIFICATIONS,
+    activity::REMEMBER,
+    activity::GROUP,
+    activity::HOURS,
+];
+
 pub(super) const KEYS: &[&str] = &[
     crate::agent_setup::ACCESS_SEEN,
     crate::agent_setup::ACKNOWLEDGED_REVISION,

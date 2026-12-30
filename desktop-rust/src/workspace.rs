@@ -10,6 +10,7 @@ mod navigation;
 mod onboarding;
 mod resources;
 mod today;
+mod upgrade;
 use crate::{
     design::*,
     paged_list::PagedList,
@@ -27,6 +28,7 @@ use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc, time::Instant};
 
 // GPUI can render a new window inline while the workspace entity is still updating.
 pub(crate) struct WorkspaceStatus {
+    pub(crate) upgrade: upgrade::Upgrade,
     pub clipboard_mode: crate::clipboard_mode::Mode,
     pub events: async_channel::Sender<platform::Event>,
     pub selection: Entity<crate::selection_plugin::SelectionPlugin>,
@@ -97,6 +99,7 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(
         store: Rc<Store>,
+        source: Option<crate::legacy::upgrade::Source>,
         shortcut_events: async_channel::Sender<crate::platform::Event>,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -221,6 +224,7 @@ impl Workspace {
             crate::selection_plugin::SelectionPlugin::new(store.clone(), appearance.clone(), c)
         });
         let welcome = onboarding::Welcome::load(&store);
+        let upgrade = upgrade::Upgrade::new(source, &store);
         cx.observe_window_activation(w, |s, window, c| {
             if window.is_window_active() {
                 s.refresh_first_use(c);
@@ -272,6 +276,7 @@ impl Workspace {
             header_issues,
             mascot,
             status: Rc::new(WorkspaceStatus {
+                upgrade,
                 selection,
                 screenshot,
                 shortcuts,
@@ -1371,8 +1376,14 @@ fn search_prompt(tab: usize) -> &'static str {
 
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.welcome
-            .focus_when_shown(self.status.clipboard_mode.get(), &self.focus, w);
+        if self.status.upgrade.visible.get() {
+            if !self.focus.contains_focused(w, cx) {
+                w.focus(&self.focus);
+            }
+        } else {
+            self.welcome
+                .focus_when_shown(self.status.clipboard_mode.get(), &self.focus, w);
+        }
         let language = crate::locale::language_code();
         if language != self.language {
             self.language = language;
@@ -1450,9 +1461,14 @@ impl Render for Workspace {
                 v.child(self.notice_banner(p, cx))
             })
             .when_some(self.actions.clone(), |v, menu| v.child(menu))
-            .when(self.welcome.shown(self.status.clipboard_mode.get()), |v| {
-                v.child(self.welcome_dialog(p, cx))
+            .when(self.status.upgrade.visible.get(), |v| {
+                v.child(self.upgrade_dialog(p, cx))
             })
+            .when(
+                !self.status.upgrade.visible.get()
+                    && self.welcome.shown(self.status.clipboard_mode.get()),
+                |v| v.child(self.welcome_dialog(p, cx)),
+            )
     }
 }
 

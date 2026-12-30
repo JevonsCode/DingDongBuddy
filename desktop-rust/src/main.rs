@@ -145,6 +145,8 @@ fn main() -> anyhow::Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("--import-legacy requires a directory"))
         })
         .transpose()?;
+    let discover_upgrade =
+        !explicit_profile && !args.iter().any(|s| s == "--demo" || s == "--empty");
     let examples =
         preview && args.iter().any(|s| s == "--demo") && !args.iter().any(|s| s == "--empty");
     if let Some(folder) = import_path {
@@ -251,16 +253,17 @@ fn main() -> anyhow::Result<()> {
                         .unwrap_or(if preview { 0 } else { api_port::DEFAULT }),
                     service_sender,
                 );
-                Ok::<_, anyhow::Error>((store, service))
+                let source = legacy::upgrade::Source::discover(discover_upgrade);
+                Ok::<_, anyhow::Error>((store, service, source))
             });
             cx.spawn(async move |c| {
                 let result = job.await;
                 let mut service_guard = None;
                 let attached = window.update(c, |_, w, c| {
-                    let store = match result {
-                        Ok((store, service)) => {
+                    let (store, source) = match result {
+                        Ok((store, service, source)) => {
                             service_guard = Some(service);
-                            Rc::new(store)
+                            (Rc::new(store), source)
                         }
                         Err(error) => {
                             let _ = loading.update(c, |s, c| {
@@ -280,7 +283,7 @@ fn main() -> anyhow::Result<()> {
                         c,
                     );
 
-                    let view = c.new(|cc| Workspace::new(store, send.clone(), w, cc));
+                    let view = c.new(|cc| Workspace::new(store, source, send.clone(), w, cc));
                     if let Some(state) = &service_guard {
                         view.update(c, |s, c| {
                             s.set_agent_endpoint(

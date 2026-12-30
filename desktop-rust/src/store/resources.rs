@@ -375,6 +375,13 @@ pub(crate) fn import_groups(db: &Connection, path: &Path) -> Result<()> {
             "触发组规则无效"
         );
         if db.execute(
+            "INSERT OR IGNORE INTO imported(section,id) VALUES('legacy-trigger-group',?)",
+            [&g.id],
+        )? == 0
+        {
+            continue;
+        }
+        if db.execute(
             "INSERT OR IGNORE INTO trigger_groups VALUES(?1,?2,?3)",
             params![g.id, g.name, serde_json::to_string(&g.rules)?],
         )? != 0

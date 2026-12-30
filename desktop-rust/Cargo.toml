@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "dingdong"
-version = "2.0.0-beta.1"
+version = "2.0.0-beta.2"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -16,7 +16,7 @@ preview = []
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
 gpui-component = { version = "=0.5.1", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png","bmp","jpeg","gif","webp"] }
-rusqlite = { version = "0.43", features = ["bundled","functions","blob"] }
+rusqlite = { version = "0.43", features = ["bundled","functions","blob","backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 jsonc-parser = { version = "0.34", features = ["cst", "serde"] }
@@ -40,6 +40,7 @@ base64 = "0.22"
 qrcode = { version = "0.14", default-features = false }
 raw-window-handle = "0.6"
 unicode-segmentation = "1"
+plist = "1.11.1"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 rustix = { version = "1.1", features = ["fs", "system"] }

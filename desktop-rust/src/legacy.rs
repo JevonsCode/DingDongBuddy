@@ -1,9 +1,11 @@
 mod activity;
 mod clip_organization;
 pub(crate) mod managed_skills;
+mod pictures;
 mod presentation;
 mod reminder_profiles;
 mod shortcuts;
+pub(crate) mod upgrade;
 use crate::{
     classify,
     store::{Section, Store},
@@ -46,6 +48,14 @@ pub struct Imported {
     pub token_days: usize,
     pub token_warning: Option<String>,
     pub skipped: usize,
+    pub missing_images: usize,
+    pub repaired_images: usize,
+    pub expired_history: usize,
+    pub overflow_archived: usize,
+    pub old_activity_disabled: bool,
+    pub excluded_resources: usize,
+    pub deferred_activity: usize,
+    activity_capacity: Option<usize>,
 }
 impl fmt::Display for Imported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -123,10 +133,18 @@ impl fmt::Display for Imported {
     }
 }
 pub fn import(store: &mut Store, folder: &Path) -> Result<Imported> {
+    import_with_options(store, folder, None)
+}
+fn import_with_options(
+    store: &mut Store,
+    folder: &Path,
+    upgrade: Option<&upgrade::Source>,
+) -> Result<Imported> {
     let absolute = std::path::absolute(folder)?;
     let folder = absolute.as_path();
     let _selected = crate::skill_packages::pin_selected_directory(folder)?;
 
+    let before = upgrade.map(upgrade::Source::generation).transpose()?;
     let clips = folder.join("clipboard-history.sqlite");
     let library = folder.join("resource-library.json");
     let feed = folder.join("agent-activity.json");
@@ -134,26 +152,51 @@ pub fn import(store: &mut Store, folder: &Path) -> Result<Imported> {
         clips.is_file()
             || library.is_file()
             || feed.is_file()
-            || folder.join("token-usage.sqlite").is_file()
+            || folder.join("trigger-groups.json").is_file()
+            || upgrade
+                .and_then(upgrade::Source::preferences)
+                .is_some_and(Path::is_file)
+            || (upgrade.is_none() && folder.join("token-usage.sqlite").is_file())
             || clip_organization::present(folder)
             || shortcuts::present(folder)
-            || folder.join(crate::devices::legacy::FILE).is_file()
-            || crate::agent_adapters::legacy_present(folder),
+            || (upgrade.is_none()
+                && (folder.join(crate::devices::legacy::FILE).is_file()
+                    || crate::agent_adapters::legacy_present(folder))),
         "所选目录中未找到旧版剪贴板、资源库、动态、快捷键或适配器设置"
     );
     let tx = store
         .db
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if upgrade.is_some() {
+        upgrade::backup(&store.dir)?;
+    }
     let mut report = Imported::default();
     crate::store::resources::import_groups(&tx, &folder.join("trigger-groups.json"))?;
-    if feed.is_file() {
-        activity::import(&tx, &feed, &mut report)?;
+    if let Some(source) = upgrade {
+        shortcuts::read_upgrade(&tx, folder, &store.dir, source.preferences(), &mut report)?;
     }
+    if feed.is_file() && !report.old_activity_disabled {
+        if upgrade.is_some() {
+            let policy = crate::store::activity_policy::Policy::read(&tx)?;
+            if policy.remember {
+                let used: i64 = tx.query_row("SELECT COUNT(*) FROM activity", [], |r| r.get(0))?;
+                report.activity_capacity = Some((policy.items - used).max(0) as usize);
+                activity::import(&tx, &feed, &mut report)?;
+            } else {
+                report.deferred_activity = 1;
+            }
+        } else {
+            activity::import(&tx, &feed, &mut report)?;
+        }
+    }
+    let mut observer = None;
     if clips.is_file() {
         let mut db = Connection::open_with_flags(
             &clips,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        db.pragma_update(None, "trusted_schema", false)?;
+        let version = upgrade.map(|_| upgrade::version(&db)).transpose()?;
         let snapshot = db.transaction()?;
         let has = |name: &str| -> rusqlite::Result<bool> {
             snapshot.query_row(
@@ -164,10 +207,33 @@ pub fn import(store: &mut Store, folder: &Path) -> Result<Imported> {
         };
         ensure!(has("ZCLIPBOARDRECORD")?, "无法识别剪贴板数据库");
         if has("ZCLIPBOARDARCHIVE")? {
-            read_clips(&snapshot, &tx, Section::Archive, folder, &mut report)?;
+            read_clips(
+                &snapshot,
+                &tx,
+                Section::Archive,
+                folder,
+                &mut report,
+                upgrade,
+            )?;
         }
-        read_clips(&snapshot, &tx, Section::Clipboard, folder, &mut report)?;
+        if upgrade.is_some() {
+            tx.execute_batch(
+                "CREATE TEMP TABLE incoming_clips(id TEXT PRIMARY KEY, groups_json TEXT NOT NULL, archived INTEGER DEFAULT 0)",
+            )?;
+        }
+        read_clips(
+            &snapshot,
+            &tx,
+            Section::Clipboard,
+            folder,
+            &mut report,
+            upgrade,
+        )?;
         snapshot.commit()?;
+        if let Some(version) = version {
+            observer = Some((db, version));
+            upgrade::protect_history(&tx, &mut report)?;
+        }
     }
     if library.is_file() {
         let reader = BufReader::new(crate::skill_packages::open_selected_child(
@@ -180,6 +246,7 @@ pub fn import(store: &mut Store, folder: &Path) -> Result<Imported> {
                 tx: &tx,
                 profile: &store.dir,
                 selected: folder,
+                upgrading: upgrade.is_some(),
                 report: &mut report,
             })
             .context("资源库格式无效")?;
@@ -190,6 +257,27 @@ pub fn import(store: &mut Store, folder: &Path) -> Result<Imported> {
         [],
     )?;
     clip_organization::read(&tx, folder, &mut report)?;
+    if let Some(source) = upgrade {
+        if source.preferences().is_some() {
+            tx.execute(
+                "INSERT OR REPLACE INTO settings VALUES(?1,'imported')",
+                [upgrade::CHOICE],
+            )?;
+        }
+        crate::store::refresh_search(&tx)?;
+        if let Some((db, version)) = observer {
+            ensure!(
+                upgrade::version(&db)? == version,
+                "旧版剪贴板已更新，请重试"
+            );
+        }
+        ensure!(
+            Some(source.generation()?) == before,
+            "旧版正在写入，请退出旧版后重试"
+        );
+        tx.commit()?;
+        return Ok(report);
+    }
     shortcuts::read(&tx, folder, &store.dir, &mut report)?;
     crate::devices::legacy::read(&tx, folder, &mut report)?;
     crate::store::activity_policy::trim(
@@ -327,7 +415,16 @@ fn read_clips(
     section: Section,
     folder: &Path,
     report: &mut Imported,
+    upgrade: Option<&upgrade::Source>,
 ) -> Result<()> {
+    let upgrading = upgrade.is_some();
+    let moved = upgrade.is_none_or(|src| src.preferences().is_none());
+    let cutoff = if upgrading && section == Section::Clipboard {
+        let policy = crate::store::retention::Retention::read(tx)?;
+        Some(chrono::Utc::now().timestamp_millis() - policy.days * 86_400_000)
+    } else {
+        None
+    };
     let sql = if section == Section::Archive {
         "SELECT * FROM ZCLIPBOARDARCHIVE"
     } else {
@@ -340,10 +437,6 @@ fn read_clips(
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let id = text(row, "ZID")?;
-        if !claim(tx, section, id)? {
-            report.skipped += 1;
-            continue;
-        }
         let body = text(row, "ZCONTENT")?;
         let title = text(row, "ZTITLE")?;
         let sources = names(text(row, "ZSOURCE")?);
@@ -354,7 +447,39 @@ fn read_clips(
             }
             _ => Vec::new(),
         };
-        let kind = clip_kind(&tags, body);
+        let base = clip_kind(&tags, body);
+        let picture = if base != "sensitive" {
+            pictures::Picture::identify(folder, row, id, body, &tags, moved)?
+        } else {
+            None
+        };
+        let kind = if picture.is_some() {
+            "image"
+        } else if base == "image" {
+            "file"
+        } else {
+            base
+        };
+        let claimed: bool = tx
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM imported WHERE section=? AND id=?)")?
+            .query_row((section.key(), id), |r| r.get(0))?;
+        if claimed {
+            let before = report.repaired_images;
+            if let Some(pic) = picture {
+                pic.repair(tx, folder, section, report)?;
+            }
+            if report.repaired_images == before {
+                report.skipped += 1;
+            }
+            continue;
+        }
+        let occupied: bool = tx
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM items WHERE section=? AND id=?)")?
+            .query_row((section.key(), id), |r| r.get(0))?;
+        if occupied {
+            report.skipped += 1;
+            continue;
+        }
         let display = if kind == "sensitive" {
             classify::private_title(body)
                 .unwrap_or("敏感内容")
@@ -364,7 +489,19 @@ fn read_clips(
         } else {
             title.to_owned()
         };
-        let stamp = apple_ms(row, "ZUPDATEDAT")?;
+        let stamp = if upgrading && matches!(field(row, "ZUPDATEDAT")?, ValueRef::Null) {
+            chrono::Utc::now().timestamp_millis()
+        } else {
+            apple_ms(row, "ZUPDATEDAT")?
+        };
+        if cutoff.is_some_and(|t| stamp < t) && integer(row, "ZPINNED", 0)? == 0 {
+            report.expired_history += 1;
+            continue;
+        }
+        if !claim(tx, section, id)? {
+            report.skipped += 1;
+            continue;
+        }
         let primary_groups = if section == Section::Archive {
             groups.clone()
         } else {
@@ -418,12 +555,29 @@ fn read_clips(
                     params![section.key(), id, crate::clipboard::FILES, bytes],
                 )?;
             }
-        } else if kind == "image" {
-            import_picture(tx, folder, section, id, body)?;
+        } else if let Some(pic) = picture
+            && !import_picture(tx, folder, section, id, pic.name)?
+        {
+            // Leave the ID unclaimed so restoring the missing attachment and
+            // retrying can import it. No placeholder should mask a lost image.
+            tx.execute(
+                "DELETE FROM items WHERE section=? AND id=?",
+                (section.key(), id),
+            )?;
+            tx.execute(
+                "DELETE FROM imported WHERE section=? AND id=?",
+                (section.key(), id),
+            )?;
+            report.missing_images += 1;
+            continue;
         }
         if section == Section::Archive {
             report.archives += 1;
             continue;
+        }
+        if upgrading {
+            tx.prepare_cached("INSERT INTO incoming_clips(id,groups_json) VALUES(?,?)")?
+                .execute((id, serde_json::to_string(&groups)?))?;
         }
         report.history += 1;
         let custom = groups
@@ -444,6 +598,9 @@ fn read_clips(
         let archive_id = format!("ARCHIVE-{id}");
         if !existing && claim(tx, Section::Archive, &archive_id)? {
             crate::store::save_archive_snapshot(tx, id, &archive_id, &json!(custom).to_string())?;
+            if upgrading {
+                tx.execute("UPDATE incoming_clips SET archived=1 WHERE id=?", [id])?;
+            }
             report.archives += 1;
         }
     }
@@ -454,47 +611,40 @@ fn import_picture(
     folder: &Path,
     section: Section,
     id: &str,
-    body: &str,
-) -> Result<()> {
-    // A record from another machine can point anywhere. Import only the attachment bundled in the selected backup.
-    let Some(name) = body
-        .lines()
-        .next()
-        .and_then(|s| s.trim().rsplit(['/', '\u{5c}']).next())
-        .filter(|s| !s.is_empty())
+    name: &str,
+) -> Result<bool> {
+    let Ok(file) =
+        crate::skill_packages::open_selected_file(&folder.join("Clipboard Images"), name)
     else {
-        return Ok(());
+        return Ok(false);
     };
-    let Ok(root) = folder.join("Clipboard Images").canonicalize() else {
-        return Ok(());
-    };
-    let Ok(path) = root.join(name).canonicalize() else {
-        return Ok(());
-    };
-    if !path.starts_with(&root) || !path.is_file() || path.metadata()?.len() > 128 * 1024 * 1024 {
-        return Ok(());
+    use std::io::Read;
+    let mut data = Vec::new();
+    file.take(128 * 1024 * 1024 + 1).read_to_end(&mut data)?;
+    if data.len() > 128 * 1024 * 1024 || !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok(false);
     }
-    let data = std::fs::read(path)?;
-    if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Ok(());
-    }
+    let Ok(png) = crate::clipboard::image_preview(crate::clipboard::PNG, &data, 112) else {
+        return Ok(false);
+    };
     tx.execute(
         "INSERT INTO clipboard_formats VALUES(?1,?2,?3,?4)",
         params![section.key(), id, crate::clipboard::PNG, data],
     )?;
-    if let Ok(png) = crate::clipboard::image_preview(crate::clipboard::PNG, &data, 112) {
+    {
         tx.execute(
-            "INSERT INTO thumbnails VALUES(?1,?2,?3)",
+            "INSERT OR REPLACE INTO thumbnails VALUES(?1,?2,?3)",
             params![section.key(), id, png],
         )?;
     }
-    Ok(())
+    Ok(true)
 }
 struct Resources<'a, 'db> {
     tx: &'a Transaction<'db>,
     report: &'a mut Imported,
     profile: &'a Path,
     selected: &'a Path,
+    upgrading: bool,
 }
 impl<'de> Visitor<'de> for Resources<'_, '_> {
     type Value = ();
@@ -502,16 +652,50 @@ impl<'de> Visitor<'de> for Resources<'_, '_> {
         f.write_str("a resource array")
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
-        while let Some(resource) = seq.next_element::<Value>()? {
-            if save_resource(self.tx, &resource).map_err(A::Error::custom)? {
+        let mut flat_packages = managed_skills::FlatPackages::default();
+        while let Some(mut resource) = seq.next_element::<Value>()? {
+            if self.upgrading && !upgrade::prepare_resource(&mut resource) {
+                self.report.excluded_resources += 1;
+                continue;
+            }
+            let id = resource["id"].as_str().unwrap_or_default();
+            // Never claim an existing native row as a legacy import on collision.
+            if self.upgrading
+                && self
+                    .tx
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM items WHERE section='library' AND id=?1)
+                  AND NOT EXISTS(SELECT 1 FROM imported WHERE section='library' AND id=?1)",
+                    )
+                    .and_then(|mut q| q.query_row([id], |r| r.get::<_, bool>(0)))
+                    .map_err(A::Error::custom)?
+            {
+                self.report.skipped += 1;
+                continue;
+            }
+            let inserted = save_resource(self.tx, &resource).map_err(A::Error::custom)?;
+            if inserted {
                 self.report.resources += 1;
             } else {
                 self.report.skipped += 1;
+                if self.upgrading && resource["type"] != "skill" {
+                    continue;
+                }
             }
-            match managed_skills::attach(self.tx, self.profile, self.selected, &resource)
-                .map_err(A::Error::custom)?
+            match managed_skills::attach(
+                self.tx,
+                self.profile,
+                self.selected,
+                &resource,
+                self.upgrading,
+                inserted,
+                &mut flat_packages,
+            )
+            .map_err(A::Error::custom)?
             {
-                managed_skills::PackageImport::Imported => self.report.skill_packages += 1,
+                managed_skills::PackageImport::Imported => {
+                    self.report.skill_packages += 1;
+                }
                 managed_skills::PackageImport::Unavailable(reason) => {
                     self.report.unavailable_skills += 1;
                     if self.report.skill_warnings.len() < 20 {

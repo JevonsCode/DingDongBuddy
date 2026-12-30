@@ -6,61 +6,59 @@ use crate::skill_packages::open_selected_child;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, Transaction};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
+use std::collections::BTreeMap;
 use std::io::{BufReader, Read};
 use std::path::Path;
+
+#[path = "native_preferences.rs"]
+mod native_preferences;
 
 const MAX_FILE_SIZE: u64 = 8 * 1024 * 1024;
 const SHORTCUT_SECTION: &str = "shortcut-settings";
 
-struct Prefs {
-    presentation: std::collections::BTreeMap<String, serde_json::Value>,
-    open_clipboard: Option<serde_json::Value>,
-    workspaces: Option<serde_json::Value>,
-}
+type Values = BTreeMap<String, serde_json::Value>;
+struct Prefs<const UPGRADE: bool>(Values);
 
-struct PrefsVisitor;
+struct PrefsVisitor<const UPGRADE: bool>;
 
-impl<'de> Visitor<'de> for PrefsVisitor {
-    type Value = Prefs;
+impl<'de, const UPGRADE: bool> Visitor<'de> for PrefsVisitor<UPGRADE> {
+    type Value = Prefs<UPGRADE>;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        formatter.write_str("a JSON object")
+        formatter.write_str("a preferences dictionary")
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut prefs = Prefs {
-            presentation: Default::default(),
-            open_clipboard: None,
-            workspaces: None,
-        };
-        while let Some(key) = map.next_key::<String>()? {
-            match key.as_str() {
-                GLOBAL_KEY => {
-                    prefs.open_clipboard = Some(map.next_value()?);
-                }
-                WORKSPACE_KEY => {
-                    prefs.workspaces = Some(map.next_value()?);
-                }
-                key if super::presentation::KEYS.contains(&key)
-                    || crate::selection_plugin::config::KEYS.contains(&key)
-                    || crate::manager_companion::LEGACY_KEYS.contains(&key)
-                    || super::reminder_profiles::EXTRA_KEYS.contains(&key) =>
-                {
-                    prefs.presentation.insert(key.to_owned(), map.next_value()?);
-                }
-                _ => {
-                    // Skip other fields without materializing their values.
-                    map.next_value::<de::IgnoredAny>()?;
-                }
+        let mut values = Values::new();
+        while let Some(raw) = map.next_key::<String>()? {
+            let key = if UPGRADE {
+                raw.strip_prefix("flutter.").unwrap_or(&raw)
+            } else {
+                &raw
+            };
+            let allowed = matches!(key, GLOBAL_KEY | WORKSPACE_KEY)
+                || super::reminder_profiles::EXTRA_KEYS.contains(&key)
+                || if UPGRADE {
+                    super::presentation::UPGRADE_KEYS.contains(&key)
+                } else {
+                    super::presentation::KEYS.contains(&key)
+                        || crate::selection_plugin::config::KEYS.contains(&key)
+                        || crate::manager_companion::LEGACY_KEYS.contains(&key)
+                };
+            // SharedPreferencesAsync's bare keys win over older aliases in either order.
+            if allowed && (raw == key || !values.contains_key(key)) {
+                values.insert(key.to_owned(), map.next_value()?);
+            } else {
+                map.next_value::<de::IgnoredAny>()?;
             }
         }
-        Ok(prefs)
+        Ok(Prefs(values))
     }
 }
 
-impl<'de> Deserialize<'de> for Prefs {
+impl<'de, const UPGRADE: bool> Deserialize<'de> for Prefs<UPGRADE> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(PrefsVisitor)
+        deserializer.deserialize_map(PrefsVisitor::<UPGRADE>)
     }
 }
 
@@ -97,11 +95,11 @@ const FILENAME: &str = "shared_preferences.json";
 pub(super) fn present(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir.join(FILENAME)).is_ok()
 }
-fn load(dir: &Path) -> Result<Prefs> {
+fn load<const UPGRADE: bool>(dir: &Path) -> Result<Values> {
     let file = open_selected_child(dir, FILENAME)?;
     anyhow::ensure!(file.metadata()?.len() <= MAX_FILE_SIZE, "文件过大");
     let mut input = file.take(MAX_FILE_SIZE + 1);
-    let prefs = serde_json::from_reader(BufReader::new(&mut input))?;
+    let Prefs::<UPGRADE>(prefs) = serde_json::from_reader(BufReader::new(&mut input))?;
     anyhow::ensure!(input.limit() != 0, "文件过大");
     Ok(prefs)
 }
@@ -131,7 +129,7 @@ pub(super) fn read(
     if !present(dir) {
         return Ok(());
     }
-    let prefs = match load(dir) {
+    let prefs = match load::<false>(dir) {
         Ok(p) => p,
         Err(_) => {
             report
@@ -140,12 +138,10 @@ pub(super) fn read(
             return Ok(());
         }
     };
-    super::presentation::import(tx, &prefs.presentation, report)?;
+    super::presentation::import(tx, &prefs, report)?;
     match crate::manager_tokens::import_inclusion(
         tx,
-        prefs
-            .presentation
-            .get(crate::manager_companion::LEGACY_KEYS[0]),
+        prefs.get(crate::manager_companion::LEGACY_KEYS[0]),
     ) {
         Ok(count) => report.presentation_count += count,
         Err(_) => report
@@ -153,7 +149,7 @@ pub(super) fn read(
             .push("旧版 Token 用量显示偏好格式无效，可修复后重试。".into()),
     }
     tx.execute_batch("SAVEPOINT companion_import;")?;
-    match crate::manager_companion::import_legacy(tx, &prefs.presentation) {
+    match crate::manager_companion::import_legacy(tx, &prefs) {
         Ok(count) => report.presentation_count += count,
         Err(error) => {
             tx.execute_batch("ROLLBACK TO companion_import;")?;
@@ -163,14 +159,42 @@ pub(super) fn read(
         }
     }
     tx.execute_batch("RELEASE companion_import;")?;
-    super::reminder_profiles::import(tx, dir, native, &prefs.presentation, report)?;
+    super::reminder_profiles::import(tx, dir, native, &prefs, report)?;
+    import_shortcuts(tx, &prefs, report)
+}
+
+pub(super) fn old_activity_disabled(folder: &Path, native: Option<&Path>) -> bool {
+    let prefs = native_preferences::merged(folder, native, &mut Imported::default());
+    prefs
+        .get(crate::store::activity_policy::REMEMBER)
+        .is_some_and(|v| v == false || v == "false")
+}
+
+pub(super) fn read_upgrade(
+    tx: &Transaction,
+    folder: &Path,
+    profile: &Path,
+    native: Option<&Path>,
+    report: &mut Imported,
+) -> Result<()> {
+    let mut prefs = native_preferences::merged(folder, native, report);
+    // Respect the source opt-out without changing (or clearing) the current profile.
+    report.old_activity_disabled = prefs
+        .remove(crate::store::activity_policy::REMEMBER)
+        .is_some_and(|v| v == false || v == "false");
+    super::presentation::import(tx, &prefs, report)?;
+    super::reminder_profiles::import(tx, folder, profile, &prefs, report)?;
+    import_shortcuts(tx, &prefs, report)
+}
+
+fn import_shortcuts(tx: &Transaction, prefs: &Values, report: &mut Imported) -> Result<()> {
     let existing_global = current(tx, GLOBAL_KEY)?;
     let existing_ws = current(tx, WORKSPACE_KEY)?;
     let global_marked = marked(tx, GLOBAL_KEY)?;
     let ws_marked = marked(tx, WORKSPACE_KEY)?;
 
-    let g = prefs.open_clipboard.as_ref();
-    let w = prefs.workspaces.as_ref();
+    let g = prefs.get(GLOBAL_KEY);
+    let w = prefs.get(WORKSPACE_KEY);
     if g.is_some() && existing_global.is_some() {
         mark(tx, GLOBAL_KEY)?;
     }

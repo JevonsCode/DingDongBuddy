@@ -21,6 +21,7 @@ use crate::{
 };
 use anyhow::Result;
 pub(crate) use document::insert_resource;
+pub(crate) use install::cache_snapshot;
 pub(crate) use native_delivery::sync as sync_editor_delivery;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;

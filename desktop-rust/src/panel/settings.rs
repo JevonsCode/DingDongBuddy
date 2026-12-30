@@ -442,6 +442,7 @@ impl Panel {
             .when(!only, |card| {
                 card.child(form_row(p, "默认页面", true, workspaces))
             });
+        let preview = self.status.upgrade.preview(&self.store, cx);
         let general = form_card(p)
             .child(described_form_row(
                 p,
@@ -462,8 +463,7 @@ impl Panel {
                                 s.status.clipboard_mode.set(next);
                                 s.shortcut_recording = None;
                                 if let Some(nav) = &s.settings_nav {
-                                    nav.usage
-                                        .update(c, |v, c| v.clipboard_mode_changed(next, c));
+                                    nav.usage_mode_changed(next, c);
                                 }
                                 let _ = s
                                     .status
@@ -521,13 +521,34 @@ impl Panel {
                     cx.listener(|s, _, w, c| s.present(Page::Devices, w, c)),
                 ),
             ))
+            .when_some(self.status.upgrade.source.clone(), |card, source| {
+                card.child(form_row(
+                    p,
+                    "本机旧版资料",
+                    true,
+                    settings_link(
+                        "upgrade-local",
+                        if self.status.upgrade.running.get() {
+                            "读取中…"
+                        } else {
+                            "备份并补导"
+                        },
+                        p,
+                        cx.listener(move |s, _, _, c| {
+                            let _ = s
+                                .owner
+                                .update(c, |owner, c| owner.start_upgrade(source.clone(), c));
+                        }),
+                    ),
+                ))
+            })
             .child(form_row(
                 p,
                 "旧版数据",
                 true,
                 settings_link(
                     "import-legacy",
-                    if self.importing {
+                    if self.importing || self.status.upgrade.running.get() {
                         "读取中…"
                     } else {
                         "从目录导入"
@@ -616,11 +637,19 @@ impl Panel {
         let sections = vec![
             (
                 "通用",
-                "仅剪贴板模式 开机启动 开机自启 登录此电脑后自动启动 DingDong 设备 配对 导入 旧版数据",
+                "仅剪贴板模式 开机启动 开机自启 登录此电脑后自动启动 DingDong 设备 配对 导入 旧版数据 迁移 备份并补导 本机旧版资料",
                 column()
                     .child(general)
-                    .when(!self.import_status.is_empty(), |v| {
-                        v.child(label(self.import_status.clone(), 12., p.sub))
+                    .gap(px(8.))
+                    .when_some(preview,|v,text|v.child(label(text,12.,p.sub)))
+                    .when_some(self.manual_upgrade.as_ref(),|v,(_,preview)|v.child(column().gap(px(6.)).child(label(preview.clone(),13.,p.ink)).child(row().gap(px(8.)).child(button("folder-cancel","取消",false,p,cx.listener(|s,_,_,c|{s.manual_upgrade=None;c.notify();}))).child(button("folder-confirm","备份并导入",true,p,cx.listener(|s,_,_,c|{
+                        if !s.status.upgrade.running.get() && let Some((source,_))=s.manual_upgrade.take(){
+                            let _=s.owner.update(c, |o,c|o.start_upgrade(source,c));
+                        }
+                    }))))))
+                    .child(label("请退出旧版。先备份再补导，超量转归档，超龄暂缓。资源默认停用，不导入配对、授权、凭据、适配器和用量。",12.,p.sub).line_height(px(18.)))
+                    .when(!self.status.upgrade.message.borrow().is_empty(), |v| {
+                        v.child(label(self.status.upgrade.message.borrow().clone(), 13., p.ink).line_height(px(19.)))
                     })
                     .into_any_element(),
             ),
