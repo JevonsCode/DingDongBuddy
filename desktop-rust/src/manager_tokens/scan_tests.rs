@@ -199,6 +199,26 @@ fn changed_windows_paths_and_duplicate_file_names_do_not_import_foreign_content(
     Ok(())
 }
 #[test]
+fn refresh_waits_for_a_slow_concurrent_writer() -> Result<()> {
+    let profile = tempdir()?;
+    let mut owner = data::writer(profile.path())?;
+    let lock = owner.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    std::thread::scope(|scope| -> Result<()> {
+        let other = scope.spawn(|| scan::refresh(profile.path(), &[], &AtomicBool::new(false)));
+        // Hold the write reservation beyond the normal two-second writer timeout.
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        lock.commit()?;
+        other.join().unwrap()
+    })?;
+    assert_eq!(
+        owner.query_row("SELECT count(*) FROM scan_state", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn two_process_connections_and_incremental_refresh_do_not_replay_completed_rows() -> Result<()> {
     let root = tempdir()?;
     let profile = tempdir()?;

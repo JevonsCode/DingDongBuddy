@@ -93,6 +93,11 @@ jobs:
         if: runner.os == 'macOS'
         working-directory: desktop-rust
         run: |
+          # macOS TMPDIR may start at the /var symlink. Keep the same
+          # no-link checks as a user-selected migration source.
+          TMPDIR="$(cd "${RUNNER_TEMP:?}" && pwd -P)"
+          export TMPDIR
+          test -w "$TMPDIR"
           cargo test --workspace --locked --release --features preview --lib
           cargo test --locked --release --features preview --bin dingdong legacy::
       - name: Compile Rust desktop

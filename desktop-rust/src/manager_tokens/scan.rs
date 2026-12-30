@@ -307,6 +307,9 @@ pub(super) fn refresh(
         return Err(anyhow!("已取消刷新"));
     }
     let mut db = data::writer(profile)?;
+    // Two background scanners can overlap on slow disks. Wait for the other
+    // writer without extending the timeout for interactive or migration work.
+    db.busy_timeout(std::time::Duration::from_secs(15))?;
     {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(data::SCHEMA)?;
