@@ -72,15 +72,24 @@ impl Source {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn run(&self, destination: &Path) -> Result<Imported> {
+        self.run_for_profile(destination, false)
+    }
+
+    pub(crate) fn run_for_profile(
+        &self,
+        destination: &Path,
+        first_launch: bool,
+    ) -> Result<Imported> {
         let mut store = Store::open(destination, false)?;
         // An installation may only have system preferences. Never create a
         // legacy directory or use the parent as an implicit source.
         if !self.folder.try_exists()? && self.preferences().is_some_and(Path::is_file) {
             let empty = tempfile::tempdir()?;
-            return super::import_with_options(&mut store, empty.path(), Some(self));
+            return super::import_with_options(&mut store, empty.path(), Some(self), first_launch);
         }
-        super::import_with_options(&mut store, &self.folder, Some(self))
+        super::import_with_options(&mut store, &self.folder, Some(self), first_launch)
     }
 
     pub(super) fn preferences(&self) -> Option<&Path> {
@@ -232,16 +241,32 @@ pub(super) fn prepare_resource(row: &mut Value) -> bool {
     let Some(body) = row["content"].as_str() else {
         return false;
     };
-    let Ok(server) = crate::mcp::Server::parse(body, "imported") else {
+    // A wrapper supplies its own name. For a bare entry use the resource's
+    // stable namespace and disambiguate IDs with the same six-character prefix.
+    use sha2::{Digest, Sha256};
+    let id = row["id"].as_str().unwrap_or_default();
+    let title = row["title"]
+        .as_str()
+        .filter(|title| title.chars().any(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or("mcp");
+    let name = crate::store::resources::server_name(title, id);
+    let suffix = format!("{:x}", Sha256::digest(id.as_bytes()));
+    let fallback = format!("{name}-{}", &suffix[..10]);
+    let Ok(server) = crate::mcp::Server::parse(body, &fallback) else {
         return false;
     };
+    if !server.headers.is_empty()
+        || !server.env_headers.is_empty()
+        || server.bearer.is_some()
+        || !server.env.is_empty()
+        || !server.vars().is_empty()
+    {
+        return false;
+    }
     // Do not persist raw headers, environment values, opaque argument lists
     // or arbitrary extension fields from a serialized server definition.
     let config = match server.transport {
         crate::mcp::Transport::Stdio => {
-            if !server.env.is_empty() {
-                return false;
-            }
             // Only recognize package launchers. Do not copy arbitrary CLI values.
             let args = server.args.as_slice();
             if !args.is_empty() {
@@ -271,7 +296,8 @@ pub(super) fn prepare_resource(row: &mut Value) -> bool {
                 || url.fragment().is_some()
                 || url.password().is_some()
                 || !url.username().is_empty()
-                || !server.headers.is_empty()
+                || !server.args.is_empty()
+                || !matches!(url.scheme(), "http" | "https")
             {
                 return false;
             }

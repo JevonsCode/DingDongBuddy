@@ -14,7 +14,7 @@ const NOTIFICATIONS: &str = "dingdong.agentActivity.notificationRules";
 const SYMBOLS: &str = "dingdong.agentApi.conversationFooterSymbols";
 const TOKENS: &str = "dingdong.agentApi.showConversationTokenUsage";
 const MIGRATED_TOKENS: &str = "dingdong.migrations.conversationTokenUsageDefaultOn.v1";
-// Automatic upgrades must not grant access, start services, or shorten retention.
+// Reading these keys grants no access. Retention is applied only to a new, empty profile.
 pub(super) const UPGRADE_KEYS: &[&str] = &[
     crate::locale::KEY,
     THEME,
@@ -22,6 +22,9 @@ pub(super) const UPGRADE_KEYS: &[&str] = &[
     crate::design::OPACITY_KEY,
     NOTIFICATIONS,
     activity::REMEMBER,
+    activity::ITEMS,
+    ITEMS,
+    DAYS,
     activity::GROUP,
     activity::HOURS,
 ];

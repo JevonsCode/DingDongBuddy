@@ -48,7 +48,7 @@ fn safe_leaf(key: &str, value: &Value) -> bool {
         "env-ref" | "bearerTokenEnvVar" | "bearer_token_env_var" => valid_var(s),
         "type" | "transport" => matches!(
             s,
-            "stdio" | "http" | "sse" | "streamableHttp" | "local" | "remote"
+            "stdio" | "http" | "sse" | "streamableHttp" | "streamable-http" | "local" | "remote"
         ),
         "command" => matches!(
             s,

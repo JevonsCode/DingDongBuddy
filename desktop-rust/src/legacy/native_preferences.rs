@@ -127,7 +127,7 @@ mod tests {
     fn run(store: &Store, folder: &Path, native: Option<&Path>) -> Result<Imported> {
         let tx = store.db.unchecked_transaction()?;
         let mut report = Imported::default();
-        read_upgrade(&tx, folder, &store.dir, native, &mut report)?;
+        read_upgrade(&tx, folder, &store.dir, native, false, &mut report)?;
         tx.commit()?;
         Ok(report)
     }
@@ -173,7 +173,7 @@ mod tests {
                 plist::to_writer_xml(&mut bytes, &doc)?;
             }
             fs::write(&file, &bytes)?;
-            assert_eq!(read_file(&file)?.len(), 10);
+            assert_eq!(read_file(&file)?.len(), 11);
             let first = run(&store, old.path(), Some(&file))?;
             assert!(first.old_activity_disabled);
             assert!(store.setting(activity_policy::REMEMBER).is_none());

@@ -560,6 +560,94 @@ fn flutter_executable_and_empty_directories_are_part_of_the_verified_digest() ->
 }
 
 #[test]
+fn text_only_skill_is_not_a_missing_package_and_can_gain_attachments_later() -> Result<()> {
+    let base = tempfile::tempdir()?;
+    let old = base.path().join("old");
+    let profile = base.path().join("profile");
+    fs::create_dir(&old)?;
+    write_library(
+        &old,
+        &[json!({"id":"plain","type":"skill","content":"plain text"})],
+    );
+    let source = crate::legacy::upgrade::Source::selected(old.clone());
+    let first = source.run(&profile)?;
+    assert_eq!(
+        (
+            first.resources,
+            first.skill_packages,
+            first.unavailable_skills
+        ),
+        (1, 0, 0)
+    );
+    assert!(first.skill_warnings.is_empty());
+    let root = old.join("Skill Packages");
+    fs::write(&root, b"not a directory")?;
+    assert_eq!(source.run(&profile)?.unavailable_skills, 1);
+    fs::remove_file(&root)?;
+    let dir = root.join("unrelated");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("SKILL.md"), b"different text")?;
+    fs::write(dir.join("example.bin"), RAW_PAYLOAD)?;
+    let retry = source.run(&profile)?;
+    assert_eq!(
+        (
+            retry.resources,
+            retry.skill_packages,
+            retry.unavailable_skills
+        ),
+        (0, 0, 0)
+    );
+    assert!(retry.skill_warnings.is_empty());
+    let matching = root.join("later");
+    fs::create_dir(&matching)?;
+    fs::write(matching.join("SKILL.md"), b"plain text")?;
+    fs::write(matching.join("example.bin"), [0, 128, 255])?;
+    let completed = source.run(&profile)?;
+    assert_eq!(
+        (
+            completed.resources,
+            completed.skill_packages,
+            completed.unavailable_skills
+        ),
+        (0, 1, 0)
+    );
+    assert_eq!(source.run(&profile)?.skill_packages, 0);
+    let store = crate::store::Store::open(&profile, false)?;
+    assert_eq!(
+        crate::skill_store::read_active_file(&store, "plain", "example.bin", 32)?.unwrap(),
+        [0, 128, 255]
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_package_clues_still_warn_when_the_package_store_is_absent() -> Result<()> {
+    let base = tempfile::tempdir()?;
+    let old = base.path().join("old");
+    fs::create_dir(&old)?;
+    write_library(
+        &old,
+        &[
+            json!({"id":"plain","type":"skill","content":"body"}),
+            json!({"id":"missing","type":"skill","content":"body","packagePath":"Skill Packages/missing"}),
+            json!({"id":"digest","type":"skill","content":"body","skillPackageDigest":format!("sha256:{}","0".repeat(64))}),
+            json!({"id":"malformed","type":"skill","content":"body","packagePath":42}),
+        ],
+    );
+    let report = crate::legacy::upgrade::Source::selected(old).run(&base.path().join("profile"))?;
+    assert_eq!(
+        (
+            report.resources,
+            report.skill_packages,
+            report.unavailable_skills
+        ),
+        (4, 0, 3)
+    );
+    assert_eq!(report.skill_warnings.len(), 3);
+    Ok(())
+}
+
+#[test]
 fn flat_packages_require_unique_exact_bodies_and_can_complete_a_beta_import() -> Result<()> {
     let base = tempfile::tempdir()?;
     let old = base.path().join("old");
@@ -575,7 +663,11 @@ fn flat_packages_require_unique_exact_bodies_and_can_complete_a_beta_import() ->
     assert_eq!(crate::legacy::import(&mut store, &old)?.skill_packages, 0);
     let source = crate::legacy::upgrade::Source::selected(old.clone());
     fs::write(first.join("SKILL.md"), b"sample\n")?;
-    assert_eq!(source.run(&profile)?.unavailable_skills, 1);
+    let unmatched = source.run(&profile)?;
+    assert_eq!(
+        (unmatched.skill_packages, unmatched.unavailable_skills),
+        (0, 0)
+    );
     fs::write(first.join("SKILL.md"), b"sample")?;
     assert_eq!(source.run(&profile)?.unavailable_skills, 1);
     fs::write(first.join("input.bin"), [0, 128, 255])?;

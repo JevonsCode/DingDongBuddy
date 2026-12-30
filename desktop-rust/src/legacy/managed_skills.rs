@@ -30,11 +30,20 @@ pub(super) struct FlatPackages {
 impl FlatPackages {
     fn index(selected: &Path) -> Result<BodyIndex> {
         let root = selected.join("Skill Packages");
+        // A text-only library can legitimately have no package store at all.
+        // Inspect the entry itself so a dangling link is never treated as absent.
+        match std::fs::symlink_metadata(&root) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BodyIndex::new()),
+            Err(e) => return Err(e.into()),
+            Ok(meta) => ensure!(meta.is_dir(), "旧版 Skill 目录无效"),
+        }
         let _pins = crate::skill_packages::pin_selected_directory(&root)?;
         let mut by_body = BTreeMap::new();
         for entry in std::fs::read_dir(root)? {
             let entry = entry?;
-            if !entry.file_type()?.is_dir() {
+            let kind = entry.file_type()?;
+            ensure!(!kind.is_symlink(), "旧版 Skill 目录不允许链接");
+            if !kind.is_dir() {
                 continue;
             }
             let name = entry.file_name();
@@ -58,20 +67,21 @@ impl FlatPackages {
         }
         Ok(by_body)
     }
-    fn find(&mut self, selected: &Path, body: &str, hint: Option<&str>) -> Result<PathBuf> {
-        ensure!(!body.trim().is_empty(), "缺少旧版 Skill 正文");
+    fn find(&mut self, selected: &Path, body: &str, hint: Option<&str>) -> Result<Option<PathBuf>> {
+        let hint = hint.filter(|h| !h.is_empty());
         let index = self
             .by_body
             .get_or_insert_with(|| Self::index(selected))
             .as_ref()
             .map_err(|_| anyhow!("无法核实旧版 Skill 目录"))?;
         let key: [u8; 32] = Sha256::digest(body.as_bytes()).into();
-        let dir = index
-            .get(&key)
-            .context("未找到与旧版正文一致的 Skill 包")?
-            .as_ref()
-            .context("多个旧版 Skill 包的正文相同")?;
-        if let Some(path) = hint.filter(|h| !h.is_empty()) {
+        let Some(candidate) = index.get(&key) else {
+            ensure!(hint.is_none(), "未找到与旧版正文一致的 Skill 包");
+            return Ok(None);
+        };
+        ensure!(!body.trim().is_empty(), "缺少旧版 Skill 正文");
+        let dir = candidate.as_ref().context("多个旧版 Skill 包的正文相同")?;
+        if let Some(path) = hint {
             let parts = path.split(['/', '\\']).collect::<Vec<_>>();
             let name = dir
                 .file_name()
@@ -83,7 +93,7 @@ impl FlatPackages {
                 "旧版 Skill 目录与正文不匹配"
             );
         }
-        Ok(dir.clone())
+        Ok(Some(dir.clone()))
     }
 }
 
@@ -102,9 +112,16 @@ pub(super) fn attach(
 
     let id = row["id"].as_str().ok_or_else(|| anyhow!("missing id"))?;
 
-    let allow_flat = upgrading
-        && row["skillPackageDigest"].is_null()
-        && (row["packagePath"].is_null() || row["packagePath"].is_string());
+    if upgrading
+        && ["skillPackageDigest", "packagePath"]
+            .iter()
+            .any(|&key| !row[key].is_null() && !row[key].is_string())
+    {
+        return Ok(PackageImport::Unavailable(
+            "旧版 Skill 包信息无效".to_owned(),
+        ));
+    }
+    let allow_flat = upgrading && row["skillPackageDigest"].is_null();
     if !allow_flat && row["skillPackageDigest"].is_null() && row["packagePath"].is_null() {
         return Ok(PackageImport::Unmanaged);
     }
@@ -129,10 +146,12 @@ pub(super) fn attach(
         let body = row["content"].as_str().context("缺少旧版库正文")?;
         let (path, expected) = match selected_artifact(selected, row)? {
             Some((path, expected)) => (path, Some(expected)),
-            None if allow_flat => (
-                flat.find(selected, body, row["packagePath"].as_str())?,
-                None,
-            ),
+            None if allow_flat => {
+                let Some(path) = flat.find(selected, body, row["packagePath"].as_str())? else {
+                    return Ok(None);
+                };
+                (path, None)
+            }
             None => return Ok(None),
         };
         let _selected = crate::skill_packages::pin_selected_directory(&path)?;

@@ -45,6 +45,191 @@ fn insert(db: &Connection, id: &str, body: &str, tags: &str) -> Result<()> {
     Ok(())
 }
 #[test]
+fn new_profile_inherits_explicit_policy_before_import_and_preserves_it_on_restart() -> Result<()> {
+    let old = tempdir()?;
+    let folder = old.path().join("Library/Application Support/DingDong");
+    fs::create_dir_all(&folder)?;
+    let prefs = old.path().join("Library/Preferences");
+    fs::create_dir_all(&prefs)?;
+    plist::to_file_binary(
+        prefs.join("com.dingdongbuddy.app.plist"),
+        &json!({
+            "flutter.dingdong.agentActivity.remember":false,
+            "dingdong.agentActivity.maxItems":37,
+            "flutter.dingdong.clipboard.maxItems":40,
+            "dingdong.clipboard.maxAgeDays":190
+        }),
+    )?;
+    fs::write(folder.join("agent-activity.json"), "must not be opened")?;
+    let db = old_db(&folder)?;
+    let now = chrono::Utc::now().timestamp() - 978307200;
+    for i in 0..41 {
+        db.execute(
+            "INSERT INTO ZCLIPBOARDRECORD VALUES(?,?,NULL,?,'',0,NULL,NULL)",
+            (i.to_string(), "old clip", now - 150 * 86400 - i),
+        )?;
+    }
+    let target = tempdir()?;
+    let store = Store::open_desktop(target.path(), false, &IndexProgress::default())?;
+    assert!(store.created_here);
+    let src = Source::locate("macos", Some(old.path()), None).unwrap();
+    let r = src.run_for_profile(target.path(), store.created_here)?;
+    assert!(r.old_activity_disabled);
+    assert_eq!((r.history, r.archives, r.expired_history), (40, 1, 0));
+    drop(store);
+    for _ in 0..2 {
+        let profile = Store::open_desktop(target.path(), false, &IndexProgress::default())?;
+        assert!(!profile.created_here);
+        let policy = activity_policy::Policy::read(&profile.db)?;
+        assert!(!policy.remember);
+        assert_eq!(policy.items, 37);
+        let retention = retention::Retention::read(&profile.db)?;
+        assert_eq!((retention.items, retention.days), (40, 190));
+        assert_eq!(
+            profile
+                .db
+                .query_row("SELECT count(*) FROM items", [], |r| r.get::<_, i64>(0))?,
+            41
+        );
+        assert_eq!(src.run(target.path())?.history, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn existing_profiles_and_activity_received_during_confirmation_never_inherit_destructive_policy()
+-> Result<()> {
+    let source = tempdir()?;
+    fs::write(
+        source.path().join("shared_preferences.json"),
+        json!({
+            "dingdong.agentActivity.remember":false,
+            "dingdong.agentActivity.maxItems":1,
+            "dingdong.clipboard.maxItems":20,
+            "dingdong.clipboard.maxAgeDays":1
+        })
+        .to_string(),
+    )?;
+    let src = Source::selected(source.path().into());
+    for (fresh, content, configured) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let dest = tempdir()?;
+        let store = Store::open(dest.path(), false)?;
+        if configured {
+            for (k, v) in [
+                (activity_policy::REMEMBER, "true"),
+                (activity_policy::ITEMS, "80"),
+                (retention::ITEMS, "300"),
+                (retention::DAYS, "300"),
+            ] {
+                store.set_setting(k, v)?;
+            }
+        }
+        if content {
+            store.db.execute(
+                "INSERT INTO activity(id,source,message,stamp,seen) VALUES(1,'test','current',?,0)",
+                [chrono::Utc::now().timestamp_millis()],
+            )?;
+            store.db.execute("INSERT INTO items(section,id,kind,title,body,groups,source,updated) VALUES('clip','safe','text','','keep','[]','',?)",[chrono::Utc::now().timestamp_millis()-86400000*2])?;
+        }
+        drop(store);
+        let report = src.run_for_profile(dest.path(), fresh)?;
+        assert!(report.old_activity_disabled);
+        let after = Store::open_desktop(dest.path(), false, &IndexProgress::default())?;
+        assert!(activity_policy::Policy::read(&after.db)?.remember);
+        if configured {
+            assert_eq!(after.setting(retention::DAYS).as_deref(), Some("300"));
+            assert_eq!(after.setting(retention::ITEMS).as_deref(), Some("300"));
+            assert_eq!(after.setting(activity_policy::ITEMS).as_deref(), Some("80"));
+        } else {
+            for key in [
+                retention::ITEMS,
+                retention::DAYS,
+                activity_policy::ITEMS,
+                activity_policy::REMEMBER,
+            ] {
+                assert!(after.setting(key).is_none());
+            }
+        }
+        if content {
+            assert_eq!(after.body(Section::Clipboard, "safe")?, "keep");
+            assert_eq!(
+                after
+                    .db
+                    .query_row("SELECT count(*) FROM activity WHERE seen=0", [], |r| r
+                        .get::<_, i64>(0))?,
+                1
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unwrapped_mcp_names_are_distinct_and_safe_transports_survive_without_credentials() -> Result<()>
+{
+    let old = tempdir()?;
+    let target = tempdir()?;
+    let mut rows = Vec::new();
+    let url = "https://example.invalid/mcp";
+    for (index, transport) in ["streamable-http", "streamableHttp", "http", "sse"]
+        .iter()
+        .enumerate()
+    {
+        rows.push(json!({"id":format!("sameid-{index}"),"title":"Same","type":"mcp","content":json!({"type":transport,"url":url}).to_string()}));
+    }
+    rows.push(json!({"id":"wrapped","type":"mcp","content":json!({"mcpServers":{"kept":{"type":"streamable-http","url":url}}}).to_string()}));
+    for (index, body) in [
+        json!({"url":url,"headers":{"X-Test":"fixture"}}),
+        json!({"url":url,"env_http_headers":{"X-Test":"FIXTURE"}}),
+        json!({"url":url,"bearer_token_env_var":"FIXTURE"}),
+        json!({"url":url,"args":["--config","fixture"]}),
+        json!({"url":"https://example.invalid/mcp?access=fixture"}),
+        json!({"url":"https://example.invalid/mcp#fixture"}),
+        json!({"url":url,"env":{"X":"fixture"}}),
+        json!({"command":"npx","args":["-y","pkg","--config","fixture"]}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rows.push(
+            json!({"id":format!("excluded-{index}"),"type":"mcp","content":body.to_string()}),
+        );
+    }
+    fs::write(
+        old.path().join("resource-library.json"),
+        serde_json::to_vec(&rows)?,
+    )?;
+    let source = Source::selected(old.path().into());
+    let result = source.run(target.path())?;
+    assert_eq!((result.resources, result.excluded_resources), (5, 8));
+    let db = Store::open(target.path(), false)?;
+    let mut names = std::collections::BTreeSet::new();
+    for i in 0..4 {
+        let body = db.body(Section::Library, &format!("sameid-{i}"))?;
+        let server = crate::mcp::Server::parse(&body, "fallback").unwrap();
+        assert_eq!(server.url, url);
+        assert!(names.insert(server.name.clone()));
+        assert_ne!(server.name, "imported");
+    }
+    assert_eq!(
+        crate::mcp::Server::parse(&db.body(Section::Library, "wrapped")?, "fallback")
+            .unwrap()
+            .name,
+        "kept"
+    );
+    assert_eq!(
+        db.db
+            .query_row("SELECT sum(enabled) FROM items", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(source.run(target.path())?.resources, 0);
+    Ok(())
+}
+#[test]
 fn mixed_flutter_tags_require_proven_ownership_for_history_and_archives() -> Result<()> {
     let old = tempdir()?;
     let target = tempdir()?;

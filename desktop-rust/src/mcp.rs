@@ -213,7 +213,7 @@ fn infer_transport(obj: &serde_json::Map<String, Value>) -> Res<Transport> {
         }
         let t_str = t.as_str().unwrap();
         match t_str {
-            "http" | "streamableHttp" => return Ok(Transport::Http),
+            "http" | "streamableHttp" | "streamable-http" => return Ok(Transport::Http),
             "sse" => return Ok(Transport::LegacySse),
             "stdio" => return Ok(Transport::Stdio),
             _ => return Err("未知的传输类型".to_string()),

@@ -133,12 +133,13 @@ impl fmt::Display for Imported {
     }
 }
 pub fn import(store: &mut Store, folder: &Path) -> Result<Imported> {
-    import_with_options(store, folder, None)
+    import_with_options(store, folder, None, false)
 }
 fn import_with_options(
     store: &mut Store,
     folder: &Path,
     upgrade: Option<&upgrade::Source>,
+    first_launch: bool,
 ) -> Result<Imported> {
     let absolute = std::path::absolute(folder)?;
     let folder = absolute.as_path();
@@ -171,10 +172,32 @@ fn import_with_options(
         upgrade::backup(&store.dir)?;
     }
     let mut report = Imported::default();
-    crate::store::resources::import_groups(&tx, &folder.join("trigger-groups.json"))?;
     if let Some(source) = upgrade {
-        shortcuts::read_upgrade(&tx, folder, &store.dir, source.preferences(), &mut report)?;
+        // Only a target created on this launch can inherit retention. Recheck
+        // under the writer lock, since the app can receive data while the
+        // consent dialog is visible. Missing settings alone do not imply newness.
+        let fresh = (first_launch || store.created_here)
+            && tx.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM items)
+             AND NOT EXISTS(SELECT 1 FROM activity)
+             AND NOT EXISTS(SELECT 1 FROM activity_completion_times)
+             AND NOT EXISTS(SELECT 1 FROM activity_legacy_counts)
+             AND NOT EXISTS(SELECT 1 FROM agent_task_runs)
+             AND NOT EXISTS(SELECT 1 FROM imported)
+             AND NOT EXISTS(SELECT 1 FROM settings WHERE key=? OR key='preview1-seeded')",
+                [upgrade::CHOICE],
+                |r| r.get::<_, bool>(0),
+            )?;
+        shortcuts::read_upgrade(
+            &tx,
+            folder,
+            &store.dir,
+            source.preferences(),
+            fresh,
+            &mut report,
+        )?;
     }
+    crate::store::resources::import_groups(&tx, &folder.join("trigger-groups.json"))?;
     if feed.is_file() && !report.old_activity_disabled {
         if upgrade.is_some() {
             let policy = crate::store::activity_policy::Policy::read(&tx)?;

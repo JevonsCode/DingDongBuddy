@@ -150,6 +150,7 @@ pub struct Activity {
     pub request_preview: Option<(String, i64)>,
 }
 pub struct Store {
+    pub(crate) created_here: bool,
     _text_index: Option<search::IndexWorker>,
     pub(crate) db: Connection,
     pub dir: PathBuf,
@@ -325,6 +326,7 @@ impl Store {
         clipboard_api::index_order(&db)?;
         resources::backfill(&mut db)?;
         Ok(Self {
+            created_here: !had_profile,
             _text_index: None,
             db,
             dir: dir.to_path_buf(),
@@ -345,6 +347,7 @@ impl Store {
         )?;
         Self::register_clip_privacy(&db)?;
         Ok(Self {
+            created_here: false,
             _text_index: None,
             db,
             dir: dir.to_path_buf(),

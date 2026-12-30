@@ -129,11 +129,12 @@ impl Workspace {
             .message
             .replace(crate::locale::ui("正在备份并导入，请稍候…").to_owned());
         let dir = self.store.dir.clone();
+        let first_launch = self.store.created_here;
         cx.refresh_windows();
         cx.spawn(async move |view, c| {
             let result = c
                 .background_executor()
-                .spawn(async move { source.run(&dir) })
+                .spawn(async move { source.run_for_profile(&dir, first_launch) })
                 .await;
             let _ = view.update(c, |s, c| {
                 let state = &s.status.upgrade;

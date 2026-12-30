@@ -175,13 +175,29 @@ pub(super) fn read_upgrade(
     folder: &Path,
     profile: &Path,
     native: Option<&Path>,
+    fresh: bool,
     report: &mut Imported,
 ) -> Result<()> {
     let mut prefs = native_preferences::merged(folder, native, report);
-    // Respect the source opt-out without changing (or clearing) the current profile.
+    use crate::store::{activity_policy, retention};
     report.old_activity_disabled = prefs
-        .remove(crate::store::activity_policy::REMEMBER)
+        .get(activity_policy::REMEMBER)
         .is_some_and(|v| v == false || v == "false");
+    if !fresh {
+        for key in [
+            activity_policy::REMEMBER,
+            activity_policy::ITEMS,
+            retention::ITEMS,
+            retention::DAYS,
+        ] {
+            prefs.remove(key);
+        }
+    } else if report.old_activity_disabled {
+        prefs.insert(
+            activity_policy::REMEMBER.into(),
+            serde_json::Value::Bool(false),
+        );
+    }
     super::presentation::import(tx, &prefs, report)?;
     super::reminder_profiles::import(tx, folder, profile, &prefs, report)?;
     import_shortcuts(tx, &prefs, report)
