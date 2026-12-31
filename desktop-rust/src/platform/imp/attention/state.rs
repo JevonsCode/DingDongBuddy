@@ -34,18 +34,12 @@ pub(super) struct Card {
 pub(super) struct State {
     pub card: Option<Card>,
     pub revision: u64,
-    pub count: usize,
+    pub tray: crate::store::tray::TrayState,
     pub dark: bool,
     awaiting: Option<i64>,
 }
 
-pub(super) static STATE: Mutex<State> = Mutex::new(State {
-    card: None,
-    revision: 0,
-    count: 0,
-    dark: false,
-    awaiting: None,
-});
+pub(super) static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
 
 impl State {
     fn replace(&mut self, card: Option<Card>) {

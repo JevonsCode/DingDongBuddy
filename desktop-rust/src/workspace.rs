@@ -10,6 +10,7 @@ mod navigation;
 mod onboarding;
 mod resources;
 mod today;
+mod tray_exposure;
 mod upgrade;
 use crate::{
     design::*,
@@ -86,6 +87,7 @@ pub struct Workspace {
     notice_expiry: Option<Task<()>>,
     inline_prompt: Option<Entity<crate::template_form::TemplateForm>>,
     activity_view: Entity<crate::activity_feed::ActivityFeed>,
+    tray_ack: Option<Task<()>>,
     pending_cards: std::cell::RefCell<std::collections::BTreeSet<i64>>,
     header_drag: HeaderDrag,
     header_issues: Entity<header::HeaderIssues>,
@@ -230,7 +232,10 @@ impl Workspace {
                 s.refresh_first_use(c);
             } else {
                 #[cfg(target_os = "macos")]
-                crate::platform::forget_window();
+                {
+                    crate::platform::forget_window();
+                    crate::platform::shortcut_resigned(window);
+                }
             }
         })
         .detach();
@@ -271,6 +276,7 @@ impl Workspace {
             notice_expiry: None,
             inline_prompt: None,
             activity_view,
+            tray_ack: None,
             pending_cards: Default::default(),
             header_drag: Default::default(),
             header_issues,
@@ -346,10 +352,53 @@ impl Workspace {
     pub(crate) fn captured_mascot(&self, cx: &mut Context<Self>) {
         self.mascot.update(cx, |m, c| m.captured(c));
     }
+    pub fn open_tray(&mut self, toggle: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.tray_ack.take();
+        let ids = if self.status.clipboard_mode.get() {
+            Vec::new()
+        } else {
+            self.store.tray_snapshot().unwrap_or_default()
+        };
+        // Activation can finish asynchronously. Observe interruptions from
+        // before the show request, but start exposure at actual visibility.
+        let epoch = if ids.is_empty() {
+            None
+        } else {
+            platform::watch_panel(w)
+        };
+        let opening = if toggle {
+            platform::toggle(w)
+        } else {
+            platform::show(w);
+            w.focus(&self.focus);
+            true
+        };
+        let Some(epoch) = epoch.filter(|_| opening) else {
+            return;
+        };
+        let start = Instant::now();
+        let mut exposure = tray_exposure::Exposure::new(epoch);
+        self.tray_ack = Some(cx.spawn_in(w, async move |owner, window| {
+            use tray_exposure::Step;
+            while let Ok(Step::Wait(delay)) = owner.update_in(window, |s, w, _| {
+                if s.status.clipboard_mode.get() {
+                    return Step::Cancel;
+                }
+                let visible = platform::panel_visible(w);
+                let step = exposure.sample(start.elapsed(), visible, platform::panel_epoch());
+                if step == Step::Confirm && s.store.acknowledge_tray(&ids).is_ok() {
+                    s.sync_pending();
+                }
+                step
+            }) {
+                window.background_executor().timer(delay).await;
+            }
+        }));
+    }
     pub fn sync_pending(&self) {
-        let next = if self.status.clipboard_mode.get() {
+        let (next, tray) = if self.status.clipboard_mode.get() {
             Default::default()
-        } else if let Ok(active) = self.store.active_attention() {
+        } else if let Ok(active) = self.store.tray_state() {
             active
         } else {
             return;
@@ -363,7 +412,7 @@ impl Workspace {
         {
             platform::dismiss_activity(id);
         }
-        platform::set_pending_count(self.store.pending_count(&next).unwrap_or(next.len()));
+        platform::set_tray_state(tray);
         if *old != next {
             *old = next;
         }
@@ -509,12 +558,17 @@ impl Workspace {
             return;
         }
 
+        #[cfg(target_os = "macos")]
+        if !platform::toggle_shortcut(w) {
+            return;
+        }
         if self.tab != 2 {
             self.navigate(2, w, cx);
         } else {
             self.reload(cx);
         }
 
+        #[cfg(not(target_os = "macos"))]
         platform::toggle(w);
     }
     pub(crate) fn capture_registered_shortcut(&mut self, cx: &mut Context<Self>) -> bool {
@@ -547,6 +601,7 @@ impl Workspace {
     }
     pub(crate) fn apply_clipboard_mode(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let on = crate::clipboard_mode::enabled(&self.store);
+        self.tray_ack.take();
         self.status.clipboard_mode.set(on);
         if on {
             self.welcome.scan = None;

@@ -218,13 +218,20 @@ fn main() -> anyhow::Result<()> {
                 .open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(initial)),
-                        show: show_panel,
-                        focus: show_panel,
+                        // GPUI must allocate an NSPanel with the nonactivating
+                        // style from the start. Configure its Spaces policy
+                        // before the first order-front, even on a cold start.
+                        #[cfg(target_os = "macos")]
+                        kind: WindowKind::PopUp,
+                        show: show_panel && !cfg!(target_os = "macos"),
+                        focus: show_panel && !cfg!(target_os = "macos"),
                         window_min_size: Some(size(px(350.), px(440.))),
                         titlebar: Some(design::workspace_titlebar(preview)),
                         ..Default::default()
                     },
                     |w, c| {
+                        #[cfg(target_os = "macos")]
+                        platform::prepare_workspace_panel(w, show_panel);
                         #[cfg(windows)]
                         if !show_panel {
                             startup_preferences::position_hidden_window(w, initial);
@@ -348,10 +355,11 @@ fn main() -> anyhow::Result<()> {
                         platform::Event::GlobalShortcut => {
                             let _ = weak.update(c, |s, c| s.handle_global_shortcut(w, c));
                         }
-                        platform::Event::Toggle => platform::toggle(w),
+                        platform::Event::Toggle => {
+                            let _ = weak.update(c, |s, c| s.open_tray(true, w, c));
+                        }
                         platform::Event::ShowCurrent => {
-                            platform::show(w);
-                            let _ = weak.update(c, |s, _| w.focus(&s.focus));
+                            let _ = weak.update(c, |s, c| s.open_tray(false, w, c));
                         }
                         platform::Event::PendingRequests => {
                             if !mode.get() {

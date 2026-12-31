@@ -29,9 +29,6 @@ fn physical_file(path: &Path) -> bool {
         }
     })
 }
-fn check_wav(bytes: &[u8]) -> Result<()> {
-    validate_wav(bytes, false)
-}
 pub(crate) fn validate_wav(bytes: &[u8], catalog: bool) -> Result<()> {
     ensure!(
         bytes.len() >= 44 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
@@ -111,6 +108,7 @@ pub(crate) fn store_recording(
     file: fs::File,
     name: &str,
     expected: Option<&str>,
+    catalog: bool,
 ) -> Result<(Value, usize)> {
     let name = name.trim();
     ensure!(
@@ -126,7 +124,7 @@ pub(crate) fn store_recording(
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= MAX_BYTES, "铃声文件最大 5 MiB");
-    check_wav(&bytes)?;
+    validate_wav(&bytes, catalog)?;
 
     let digest = format!("{:x}", Sha256::digest(&bytes));
     if let Some(expected) = expected {
@@ -229,7 +227,7 @@ impl Store {
             "请选择本地磁盘中的音频文件"
         );
         let file = fs::File::open(source)?;
-        let (sound, _) = store_recording(&self.db, &self.dir, file, name, None)?;
+        let (sound, _) = store_recording(&self.db, &self.dir, file, name, None, false)?;
         Ok(json!({"status":"ok","sound":sound,"sounds":self.sound_catalog()?}))
     }
     pub(crate) fn managed_sound(&self, path: &str) -> Result<PathBuf> {

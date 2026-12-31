@@ -92,9 +92,9 @@ pub(super) fn mac_badge(count: usize, language: &str) -> (String, String) {
         return (String::new(), "DingDong".into());
     }
     let text = match language {
-        "zh" => format!("DingDong · {count} 项待我处理"),
-        "es" => format!("DingDong · Pendientes: {count}"),
-        _ => format!("DingDong · Needs my input: {count}"),
+        "zh" => format!("DingDong · {count} 条未读提醒"),
+        "es" => format!("DingDong · Sin leer: {count}"),
+        _ => format!("DingDong · Unread: {count}"),
     };
     let badge = if count > 99 {
         "99+".into()
@@ -109,17 +109,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mac_status_tracks_open_requests_and_clears_after_reply() {
+    fn mac_status_reports_unread_and_caps_only_the_visible_count() {
         let labels = [0, 1, 2, 1, 0].map(|n| mac_badge(n, "zh"));
         assert_eq!(labels[0], (String::new(), "DingDong".into()));
         assert_eq!(labels[1], labels[3]);
-        assert_eq!(labels[3].1, "DingDong · 1 项待我处理");
+        assert_eq!(labels[3].1, "DingDong · 1 条未读提醒");
         assert_eq!(labels[4], labels[0]);
         assert_eq!(
             mac_badge(128, "en"),
-            ("99+".into(), "DingDong · Needs my input: 128".into())
+            ("99+".into(), "DingDong · Unread: 128".into())
         );
-        assert!(mac_badge(1, "es").1.contains("Pendientes"));
+        assert!(mac_badge(1, "es").1.contains("Sin leer"));
     }
 
     #[test]

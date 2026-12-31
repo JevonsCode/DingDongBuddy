@@ -1,6 +1,6 @@
 {
   "kind": "dingdong-queue-call-fragments",
-  "sampleRate": 44100,
+  "sampleRate": 22050,
   "min": 150,
   "max": 999,
   "order": [

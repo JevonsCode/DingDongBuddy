@@ -315,7 +315,7 @@ fn invalid_builtin_sound_is_private_and_retried() -> Result<()> {
         store
             .reminder_profiles()?
             .iter()
-            .any(|p| p["id"] == "completion" && p["sound"] == "dingBright")
+            .any(|p| p["id"] == "completion" && p["sound"] == "default")
     );
     prefs["dingdong.selectedSound"] = json!("muted");
     fs::write(old.join("shared_preferences.json"), prefs.to_string())?;

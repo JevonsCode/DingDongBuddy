@@ -1,7 +1,7 @@
-"""Render the original DingDong notification set offline. No runtime dependencies.
+"""Render the additional DingDong notification tones offline.
 
-Requires numpy, scipy, pyloudnorm. Pass --speech-source with the original
-22.05 kHz queue-call directory to also remaster the spoken numbers.
+Requires numpy, scipy, pyloudnorm. For remaster experiments pass --output
+outside the packaged bank and --speech-source with the 22.05 kHz originals.
 """
 import argparse
 from pathlib import Path
@@ -171,13 +171,22 @@ def speech(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--speech-source", type=Path)
-    parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parents[1] / "assets/Sounds")
+    packaged = Path(__file__).resolve().parents[1] / "assets/Sounds"
+    parser.add_argument("--output", type=Path, default=packaged)
     args = parser.parse_args()
-    queue = args.output / "queue-call"
-    queue.mkdir(parents=True, exist_ok=True)
+    preserve_originals = args.output.resolve() == packaged.resolve()
+    if preserve_originals and args.speech_source:
+        parser.error("Use a separate --output to remaster spoken numbers.")
+    args.output.mkdir(parents=True, exist_ok=True)
     for name, mix in SCORES.items():
+        if preserve_originals and name.startswith("ding-"):
+            continue
         target = {"ding-soft": -24, "ding-deep": -21.5}.get(name, -22.5)
         write(args.output / f"{name}.wav", render(*mix), target)
+    if preserve_originals:
+        raise SystemExit(0)
+    queue = args.output / "queue-call"
+    queue.mkdir(parents=True, exist_ok=True)
     write(queue / "ding.wav", render("felt", 87, [(0, 74, .85), (94, 81, 1)]), -23)
     if args.speech_source:
         for name in (*range(10), "bai", "qing", "hao", "shi"):

@@ -16,21 +16,35 @@ pub(super) fn schema(db: &Connection) -> Result<()> {
     "#)?;
     for id in ["completion", "attention"] {
         let document = seed_profile(id).expect("known reminder seed");
+        let old = beta2_seed(id);
+        // An explicit choice, even when identical to the factory value, leaves
+        // a native-reminder marker. Imported profiles have their own provenance.
         db.execute(
-            "INSERT OR IGNORE INTO reminder_profiles VALUES(?1,?2)",
-            params![id, document.to_string()],
+            "INSERT INTO reminder_profiles VALUES(?1,?2)
+             ON CONFLICT(id) DO UPDATE SET document=excluded.document
+             WHERE reminder_profiles.document=?3 AND NOT EXISTS(
+                SELECT 1 FROM imported WHERE id=?1 AND section IN ('legacy-reminder','native-reminder'))",
+            params![id, document.to_string(), old.to_string()],
         )?;
     }
     Ok(())
 }
-pub(crate) fn seed_profile(id: &str) -> Option<Value> {
+fn beta2_seed(id: &str) -> Value {
     let (name, sound, color) = match id {
         "completion" => ("完成提醒", "dingBright", "blue"),
         "attention" => ("需要处理", "dingDeep", "amber"),
+        _ => unreachable!("only the built-in reminders have defaults"),
+    };
+    json!({"id":id,"name":name,"kind":id,"enabled":true,"sound":sound,"style":"softPulse","color":color,"toPhone":true})
+}
+pub(crate) fn seed_profile(id: &str) -> Option<Value> {
+    let (name, sound, style, color) = match id {
+        "completion" => ("完成提醒", "default", "staticMarker", "orange"),
+        "attention" => ("需要处理", "sameAsCompletion", "softPulse", "amber"),
         _ => return None,
     };
     Some(
-        json!({"id":id,"name":name,"kind":id,"enabled":true,"sound":sound,"style":"softPulse","color":color,"toPhone":true}),
+        json!({"id":id,"name":name,"kind":id,"enabled":true,"sound":sound,"style":style,"color":color,"toPhone":true}),
     )
 }
 fn mark_native(tx: &rusqlite::Transaction, id: &str) -> anyhow::Result<()> {
@@ -540,5 +554,48 @@ impl Store {
                 String::new()
             },
         }))
+    }
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::*;
+
+    #[test]
+    fn reopening_replaces_only_unclaimed_factory_profiles() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path(), false)?;
+        for id in ["completion", "attention"] {
+            store.db.execute(
+                "UPDATE reminder_profiles SET document=?2 WHERE id=?1",
+                params![id, beta2_seed(id).to_string()],
+            )?;
+        }
+        drop(store);
+        let store = Store::open(dir.path(), false)?;
+        let profiles = store.reminder_profiles()?;
+        assert_eq!(profiles[0]["sound"], "default");
+        assert_eq!(profiles[0]["style"], "staticMarker");
+        assert_eq!(profiles[0]["color"], "orange");
+        assert_eq!(profiles[1]["sound"], "sameAsCompletion");
+        assert_eq!(profiles[1]["style"], "softPulse");
+        assert_eq!(profiles[1]["color"], "amber");
+
+        store.change_reminder(&beta2_seed("completion"))?;
+        store.db.execute(
+            "UPDATE reminder_profiles SET document=? WHERE id='attention'",
+            [beta2_seed("attention").to_string()],
+        )?;
+        store.db.execute(
+            "INSERT INTO imported(section,id) VALUES('legacy-reminder','attention')",
+            [],
+        )?;
+        drop(store);
+        let store = Store::open(dir.path(), false)?;
+        assert_eq!(
+            store.reminder_profiles()?,
+            [beta2_seed("completion"), beta2_seed("attention")]
+        );
+        Ok(())
     }
 }

@@ -18,6 +18,7 @@ pub(crate) mod reminders;
 pub(crate) mod resource_cards;
 pub(crate) mod resources;
 pub(crate) mod retention;
+pub(crate) mod tray;
 mod search;
 pub(crate) use search::refresh as refresh_search;
 pub use search::{Filters, IndexProgress, ListCursor};

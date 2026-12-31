@@ -11,8 +11,10 @@ use windows_sys::Win32::Graphics::Gdi::*;
 
 mod paint;
 mod state;
+pub(super) use paint::tray::tray_pointer;
 
 pub(super) const WAKE: u32 = WM_APP + 22;
+pub(super) const REBUILD: u32 = WM_APP + 23;
 const LEAVE: u32 = 0x02a3; // WM_MOUSELEAVE
 const TIMER: usize = 1;
 const LIFETIME: Duration = Duration::from_secs(9);
@@ -38,8 +40,14 @@ fn update(edit: impl FnOnce(&mut State) -> bool) {
     }
 }
 
-pub fn set_pending_count(count: usize) {
-    update(|s| std::mem::replace(&mut s.count, count) != count);
+pub fn set_tray_state(value: crate::store::tray::TrayState) {
+    update(|s| {
+        if s.tray == value {
+            return false;
+        }
+        s.tray = value;
+        true
+    });
 }
 
 pub fn set_card_dark(dark: bool) {
@@ -70,17 +78,26 @@ thread_local! {
     static SURFACE: RefCell<Surface> = RefCell::new(Surface::default());
 }
 
-pub(super) fn refresh(host: HWND) {
+pub(super) fn refresh(host: HWND, rebuild: bool) -> bool {
     SURFACE.with(|ui| {
         if let Ok(mut ui) = ui.try_borrow_mut() {
+            if rebuild {
+                ui.tray.stop();
+            }
             ui.refresh(host);
+            return ui.tray.installed();
         }
-    });
+        false
+    })
 }
 
 pub(super) fn shutdown() {
     SURFACE.with(|ui| {
-        let hwnd = ui.borrow().hwnd;
+        let hwnd = {
+            let mut surface = ui.borrow_mut();
+            surface.tray.shutdown();
+            surface.hwnd
+        };
         if !hwnd.is_null() {
             unsafe { DestroyWindow(hwnd) };
         }
@@ -92,7 +109,7 @@ struct Surface {
     hwnd: HWND,
     layout: Option<paint::Layout>,
     revision: u64,
-    count: usize,
+    tray: paint::tray::Indicator,
     dark: bool,
     deadline: Option<Instant>,
     hover: Option<Action>,
@@ -101,13 +118,11 @@ struct Surface {
 
 impl Surface {
     fn refresh(&mut self, host: HWND) {
-        let (count, revision, card, dark) = {
+        let (tray, revision, card, dark) = {
             let s = state();
-            (s.count, s.revision, s.card.clone(), s.dark)
+            (s.tray.clone(), s.revision, s.card.clone(), s.dark)
         };
-        if self.count != count && paint::badge(host, count) {
-            self.count = count;
-        }
+        self.tray.refresh(host, tray);
         if self.revision == revision && self.dark == dark {
             return;
         }

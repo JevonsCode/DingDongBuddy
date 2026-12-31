@@ -1,24 +1,33 @@
 //! The status item lives on AppKit's main thread. Its callbacks only enqueue
 //! actions; window and database access stays in the GPUI event loop.
+mod badge;
+mod shortcut;
 use super::{Event, Monitoring, mac_paste, tray_menu};
+use crate::store::tray::TrayState;
 use gpui::Window;
 use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained, runtime::ProtocolObject, sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSCellImagePosition, NSImage, NSMenu, NSMenuDelegate,
-    NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSView, NSWindow,
-    NSWorkspace,
+    NSAccessibility, NSApplication, NSCellImagePosition, NSEventMask, NSEventModifierFlags,
+    NSEventType, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusBarButton,
+    NSStatusItem, NSVariableStatusItemLength, NSView, NSWindow, NSWorkspace,
 };
-use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSSize, NSString};
+use objc2_foundation::{
+    NSData, NSNotification, NSNotificationCenter, NSObject, NSObjectNSDelayedPerforming,
+    NSObjectProtocol, NSSize, NSString,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+pub use shortcut::{prepare_workspace_panel, shortcut_resigned, toggle_shortcut};
 use std::cell::{Cell, RefCell};
 
 thread_local! {
+    static WATCHED_PANEL: Cell<*const NSWindow> = const { Cell::new(std::ptr::null()) };
+    static INTERRUPTIONS: Cell<u64> = const { Cell::new(0) };
     static STATUS: RefCell<Option<Status>> = const { RefCell::new(None) };
     // Initial reconciliation happens before the status bar is installed.
-    static PENDING: Cell<usize> = const { Cell::new(0) };
+    static TRAY: RefCell<TrayState> = RefCell::default();
 }
 
 struct MenuState {
@@ -26,6 +35,8 @@ struct MenuState {
     monitoring: Monitoring,
     mode: crate::clipboard_mode::Mode,
     shown_monitoring: Cell<bool>,
+    menu: Retained<NSMenu>,
+    scheduled: Cell<bool>,
 }
 
 define_class!(
@@ -47,6 +58,42 @@ define_class!(
     }
 
     impl MenuTarget {
+        #[unsafe(method(dingDongPanelInterrupted:))]
+        fn interrupted(&self, _: &NSNotification) {
+            interrupt_panel();
+        }
+
+        #[unsafe(method(dingDongPanelClosed:))]
+        fn panel_closed(&self, _: &NSNotification) {
+            WATCHED_PANEL.set(std::ptr::null());
+            interrupt_panel();
+        }
+
+        #[unsafe(method(dingDongTray:))]
+        fn tray(&self, button: &NSStatusBarButton) {
+            if let Some(event) = NSApplication::sharedApplication(self.mtm()).currentEvent()
+                && (event.r#type() == NSEventType::RightMouseUp
+                    || event.r#type() == NSEventType::LeftMouseUp
+                        && event.modifierFlags().contains(NSEventModifierFlags::Control))
+            {
+                NSMenu::popUpContextMenu_withEvent_forView(&self.ivars().menu, &event, button);
+            } else {
+                let _ = self.ivars().events.try_send(Event::Toggle);
+            }
+        }
+
+        #[unsafe(method(dingDongPulse:))]
+        fn pulse(&self, _sender: Option<&NSObject>) {
+            self.ivars().scheduled.set(false);
+            STATUS.with_borrow(|slot| {
+                if let Some(status) = slot
+                    && std::ptr::eq(&*status.target, self)
+                {
+                    status.draw(!status.alternate.get());
+                }
+            });
+        }
+
         #[unsafe(method(dingDongChoose:))]
         fn choose(&self, item: &NSMenuItem) {
             let state = self.ivars();
@@ -73,7 +120,7 @@ impl MenuTarget {
         let state = self.ivars();
         let monitoring = state.monitoring.get();
         state.shown_monitoring.set(monitoring);
-        let count = PENDING.get();
+        let count = TRAY.with_borrow(|state| state.pending);
         menu.removeAllItems();
         for (id, text, _) in tray_menu::mode_entries(monitoring, state.mode.get()) {
             if matches!(id, 5 | 2 | 3) {
@@ -104,45 +151,84 @@ struct Status {
     target: Retained<MenuTarget>,
     normal: Retained<NSImage>,
     waiting: Retained<NSImage>,
-    shown: Cell<Option<(usize, &'static str)>>,
+    second: Retained<NSImage>,
+    frames: RefCell<Option<[Retained<NSImage>; 2]>>,
+    alternate: Cell<bool>,
+    shown: RefCell<Option<(TrayState, &'static str)>>,
 }
 
 fn image(bytes: &[u8]) -> Option<Retained<NSImage>> {
     let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(bytes))?;
-    image.setSize(NSSize::new(18., 18.));
+    image.setSize(NSSize::new(22., 22.));
     Some(image)
 }
 
 impl Status {
     fn refresh(&self) {
-        let count = if self.target.ivars().mode.get() {
-            0
+        let state = if self.target.ivars().mode.get() {
+            TrayState::default()
         } else {
-            PENDING.get()
+            TRAY.with_borrow(Clone::clone)
         };
         let language = crate::locale::language_code();
-        if self.shown.get() == Some((count, language)) {
+        if self
+            .shown
+            .borrow()
+            .as_ref()
+            .is_some_and(|(old, lang)| old == &state && *lang == language)
+        {
             return;
         }
         let Some(button) = self.item.button(self.target.mtm()) else {
             return;
         };
-        let (value, name) = tray_menu::mac_badge(count, language);
-        button.setImage(Some(if count == 0 {
-            &self.normal
+        let mut name = tray_menu::mac_badge(state.badges.iter().map(|v| v.count).sum(), language).1;
+        let frames = if state.badges.is_empty() {
+            None
         } else {
-            &self.waiting
-        }));
-        button.setTitle(&NSString::from_str(&value));
-        button.setImagePosition(if count == 0 {
-            NSCellImagePosition::ImageOnly
-        } else {
-            NSCellImagePosition::ImageLeading
-        });
+            for b in &state.badges {
+                name.push_str(&format!(" · {} {}", b.name, b.count));
+            }
+            let still = badge::frame(&self.waiting, &state.badges, false);
+            let second = if state.badges.iter().any(|b| b.pulse) {
+                Some(badge::frame(&self.second, &state.badges, true))
+            } else {
+                None
+            };
+            Some([still.clone(), second.unwrap_or(still)])
+        };
+        self.frames.replace(frames);
+        self.shown.replace(Some((state, language)));
+        button.setImagePosition(NSCellImagePosition::ImageOnly);
         let label = NSString::from_str(&name);
         button.setToolTip(Some(&label));
         button.setAccessibilityLabel(Some(&label));
-        self.shown.set(Some((count, language)));
+        self.draw(false);
+    }
+
+    fn draw(&self, alternate: bool) {
+        let frames = self.frames.borrow();
+        let pulse = frames
+            .as_ref()
+            .is_some_and(|pair| !std::ptr::eq(&*pair[0], &*pair[1]))
+            && motion_enabled();
+        self.alternate.set(alternate && pulse);
+        if let Some(button) = self.item.button(self.target.mtm()) {
+            button.setImage(Some(
+                frames
+                    .as_ref()
+                    .map_or(&*self.normal, |pair| &*pair[self.alternate.get() as usize]),
+            ));
+        }
+        if pulse && !self.target.ivars().scheduled.replace(true) {
+            // SAFETY: this main-thread NSObject implements dingDongPulse: with a nullable sender.
+            // A final delayed call after shutdown checks the target identity and stops.
+            unsafe {
+                self.target
+                    .as_super()
+                    .performSelector_withObject_afterDelay(sel!(dingDongPulse:), None, 0.7);
+            }
+        }
     }
 }
 
@@ -154,19 +240,26 @@ pub fn start(
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
     };
-    let (Some(normal), Some(waiting)) = (
-        image(include_bytes!("../../assets/panda-wink.png")),
-        image(include_bytes!("../../assets/symbols/notification.png")),
+    let (Some(normal), Some(waiting), Some(second)) = (
+        image(include_bytes!(
+            "../../../Assets/DingDongIP/AgentToolIcon-w.png"
+        )),
+        image(include_bytes!("../../../Assets/DingDongIP/ding-w.png")),
+        image(include_bytes!("../../../Assets/DingDongIP/ding-w2.png")),
     ) else {
         return false;
     };
+    // The idle icon is a monochrome mask. Let AppKit choose its contrast
+    // against the menu bar while keeping notification badges in full color.
+    normal.setTemplate(true);
     shutdown();
     let bar = NSStatusBar::systemStatusBar();
     let item = bar.statusItemWithLength(NSVariableStatusItemLength);
-    if item.button(mtm).is_none() {
+    let Some(button) = item.button(mtm) else {
         bar.removeStatusItem(&item);
         return false;
-    }
+    };
+    let menu = NSMenu::new(mtm);
     let target = MenuTarget::new(
         mtm,
         MenuState {
@@ -174,19 +267,28 @@ pub fn start(
             monitoring,
             mode,
             shown_monitoring: Cell::new(false),
+            menu: menu.clone(),
+            scheduled: Cell::new(false),
         },
     );
-    let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
     target.populate(&menu);
     menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
-    item.setMenu(Some(&menu));
+    // SAFETY: Status owns target while its button can send dingDongTray:.
+    unsafe {
+        button.setTarget(Some(&target));
+        button.setAction(Some(sel!(dingDongTray:)));
+    }
+    button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
     let status = Status {
         item,
         target,
         normal,
         waiting,
-        shown: Cell::new(None),
+        second,
+        frames: RefCell::new(None),
+        alternate: Cell::new(false),
+        shown: RefCell::new(None),
     };
     status.refresh();
     STATUS.replace(Some(status));
@@ -195,6 +297,9 @@ pub fn start(
 
 pub fn shutdown() {
     if let Some(status) = STATUS.take() {
+        WATCHED_PANEL.set(std::ptr::null());
+        interrupt_panel();
+        remove_panel_observers(&status.target);
         status.item.setMenu(None);
         NSStatusBar::systemStatusBar().removeStatusItem(&status.item);
     }
@@ -208,8 +313,8 @@ pub fn reopen() {
     });
 }
 
-pub fn set_pending_count(count: usize) {
-    PENDING.set(count);
+pub fn set_tray_state(state: TrayState) {
+    TRAY.replace(state);
     STATUS.with_borrow(|s| {
         if let Some(status) = s {
             status.refresh();
@@ -229,10 +334,78 @@ fn native(w: &Window) -> Option<Retained<NSWindow>> {
     view.window()
 }
 
+fn remove_panel_observers(target: &MenuTarget) {
+    let center = NSNotificationCenter::defaultCenter();
+    // SAFETY: the target is alive. Leave unrelated notifications untouched.
+    unsafe {
+        for name in [
+            objc2_app_kit::NSWindowWillMiniaturizeNotification,
+            objc2_app_kit::NSWindowWillCloseNotification,
+            objc2_app_kit::NSApplicationWillHideNotification,
+        ] {
+            center.removeObserver_name_object(target, Some(name), None);
+        }
+    }
+}
+
+fn interrupt_panel() {
+    INTERRUPTIONS.set(INTERRUPTIONS.get().wrapping_add(1));
+}
+
+// Observe only the workspace. Hiding a transient selection window must not
+// interrupt the countdown. AppKit may hide and restore between timer samples.
+pub fn watch_panel(w: &Window) -> Option<u64> {
+    let window = native(w)?;
+    let ptr = Retained::as_ptr(&window);
+    if WATCHED_PANEL.get() != ptr {
+        STATUS.with_borrow(|slot| {
+            let target = &slot.as_ref()?.target;
+            let center = NSNotificationCenter::defaultCenter();
+            let app = NSApplication::sharedApplication(window.mtm());
+            let selector = sel!(dingDongPanelInterrupted:);
+            remove_panel_observers(target);
+            // SAFETY: both main-thread selectors take one notification.
+            // Scope each AppKit event to its actual sender until shutdown.
+            unsafe {
+                center.addObserver_selector_name_object(
+                    target,
+                    sel!(dingDongPanelClosed:),
+                    Some(objc2_app_kit::NSWindowWillCloseNotification),
+                    Some(&window),
+                );
+                center.addObserver_selector_name_object(
+                    target,
+                    selector,
+                    Some(objc2_app_kit::NSWindowWillMiniaturizeNotification),
+                    Some(&window),
+                );
+                center.addObserver_selector_name_object(
+                    target,
+                    selector,
+                    Some(objc2_app_kit::NSApplicationWillHideNotification),
+                    Some(&app),
+                );
+            }
+            Some(())
+        })?;
+        WATCHED_PANEL.set(ptr);
+        interrupt_panel();
+    }
+    Some(panel_epoch())
+}
+
+pub fn panel_epoch() -> u64 {
+    INTERRUPTIONS.get()
+}
+
 pub fn hide(w: &Window) {
     mac_paste::forget_window();
     if let Some(window) = native(w) {
+        if WATCHED_PANEL.get() == Retained::as_ptr(&window) {
+            interrupt_panel();
+        }
         window.orderOut(None);
+        shortcut::restore(&window);
     } else {
         w.minimize_window();
     }
@@ -241,6 +414,7 @@ pub fn hide(w: &Window) {
 pub fn show(w: &Window) {
     mac_paste::remember_window();
     if let Some(window) = native(w) {
+        shortcut::restore(&window);
         let app = NSApplication::sharedApplication(window.mtm());
         if app.isHidden() {
             app.unhideWithoutActivation();
@@ -255,16 +429,27 @@ pub fn show(w: &Window) {
     w.activate_window();
 }
 
-pub fn toggle(w: &Window) {
+pub fn panel_visible(w: &Window) -> bool {
+    native(w).is_some_and(|v| {
+        v.isVisible()
+            && v.isOnActiveSpace()
+            && !v.isMiniaturized()
+            && !NSApplication::sharedApplication(v.mtm()).isHidden()
+    })
+}
+pub fn toggle(w: &Window) -> bool {
     if native(w).is_some_and(|v| {
         v.isVisible()
+            && v.isOnActiveSpace()
             && v.isKeyWindow()
             && !v.isMiniaturized()
-            && NSApplication::sharedApplication(v.mtm()).isActive()
+            && !NSApplication::sharedApplication(v.mtm()).isHidden()
     }) {
         hide(w);
+        false
     } else {
         show(w);
+        true
     }
 }
 

@@ -272,7 +272,7 @@ fn wrap_at_word(text: &str, end: usize) -> usize {
         .map_or(end, |(i, _)| if i == 0 { end } else { i })
 }
 
-fn mix(a: u32, b: u32, t: f32) -> u32 {
+pub(super) fn mix(a: u32, b: u32, t: f32) -> u32 {
     let c = |n: u32| {
         let x = ((a >> n) & 255u32) as f32;
         let y = ((b >> n) & 255u32) as f32;

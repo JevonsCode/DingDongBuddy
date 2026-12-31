@@ -1,6 +1,7 @@
-use std::{os::windows::ffi::OsStrExt, path::Path};
-use windows_sys::Win32::Media::Audio::{
-    PlaySoundW, SND_ALIAS, SND_FILENAME, SND_MEMORY, SND_NODEFAULT, SND_SYNC,
+use windows_sys::Win32::{
+    Media::Audio::{PlaySoundW, SND_ALIAS_ID, SND_MEMORY, SND_NODEFAULT, SND_SYNC, SND_SYSTEM},
+    System::Diagnostics::Debug::MessageBeep,
+    UI::WindowsAndMessaging::MB_OK,
 };
 
 pub(super) fn wav(bytes: &[u8]) {
@@ -13,23 +14,18 @@ pub(super) fn wav(bytes: &[u8]) {
     }
 }
 
-pub(super) fn custom(path: &Path) {
-    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-    unsafe {
-        PlaySoundW(
-            name.as_ptr(),
-            std::ptr::null_mut(),
-            SND_SYNC | SND_FILENAME | SND_NODEFAULT,
-        );
-    }
-}
-
 pub(super) fn system() {
+    // playsoundapi.h defines SND_ALIAS_SYSTEMDEFAULT as sndAlias('S','D').
+    // Play the default beep synchronously on the dedicated sound worker.
+    const DEFAULT_BEEP: usize = u16::from_le_bytes(*b"SD") as usize;
     unsafe {
-        PlaySoundW(
-            windows_sys::w!("SystemNotification"),
+        if PlaySoundW(
+            std::ptr::without_provenance(DEFAULT_BEEP),
             std::ptr::null_mut(),
-            SND_ALIAS | SND_SYNC | SND_NODEFAULT,
-        );
+            SND_ALIAS_ID | SND_SYNC | SND_NODEFAULT | SND_SYSTEM,
+        ) == 0
+        {
+            MessageBeep(MB_OK);
+        }
     }
 }

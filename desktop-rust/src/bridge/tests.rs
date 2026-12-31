@@ -623,7 +623,7 @@ fn attention_only_records_completions_and_keeps_preferences_when_toggled() -> Re
     let help = store
         .notify(&json!({"source":"Codex","message":"需要你批准才能继续"}))?
         .unwrap();
-    assert!(help.alert_desktop && help.sound == "dingDeep");
+    assert!(help.alert_desktop && help.sound == "default");
     let allowed: bool = store.db.query_row(
         "SELECT json_extract(document,'$.alertPhone') FROM activity_context WHERE id=?",
         [help.id],

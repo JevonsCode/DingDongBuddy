@@ -48,26 +48,26 @@ pub(super) fn managed_name<'a>(old: &'a str, selected: &Path) -> anyhow::Result<
     Ok((name, !direct))
 }
 
-pub(super) fn migrate(
-    tx: &rusqlite::Transaction<'_>,
-    selected: &Path,
-    native: &Path,
-    old: &str,
-    name: &str,
-    declared: Option<&str>,
-) -> anyhow::Result<(String, usize)> {
-    migrate_entry(tx, selected, native, old, name, declared, None)
+#[derive(Clone, Copy)]
+pub(super) struct Source<'a> {
+    pub selected: &'a Path,
+    pub native: &'a Path,
+    pub upgrade: bool,
 }
 
 pub(super) fn migrate_entry(
     tx: &rusqlite::Transaction<'_>,
-    selected: &Path,
-    native: &Path,
+    source: Source<'_>,
     old: &str,
     name: &str,
     declared: Option<&str>,
     meta: Option<&serde_json::Value>,
 ) -> anyhow::Result<(String, usize)> {
+    let Source {
+        selected,
+        native,
+        upgrade,
+    } = source;
     let (filename, verify_selected) = managed_name(old, selected)?;
     let key = filename.trim_end_matches(".wav");
     if let Some((issue, digest)) = crate::voice_catalog::sound_key(key) {
@@ -93,6 +93,11 @@ pub(super) fn migrate_entry(
             &selected.join("Reminder Sounds"),
             filename,
         )?;
+        if upgrade {
+            // Never restore a subscription from an upgrade or a selected backup.
+            // Keep the pinned WAV only, with the same stricter catalog validation.
+            return save_local(tx, native, file, name, digest, true);
+        }
         let mut bytes = Vec::new();
         ensure!(
             file.metadata()?.len() <= 5 * 1024 * 1024,
@@ -154,8 +159,25 @@ pub(super) fn migrate_entry(
     }
 
     let file = crate::skill_packages::open_selected_child(&managed, filename)?;
-    let (sound, added) =
-        crate::store::reminder_audio::store_recording(tx, native, file, name, Some(digest))?;
+    save_local(tx, native, file, name, digest, false)
+}
+
+fn save_local(
+    tx: &rusqlite::Transaction<'_>,
+    native: &Path,
+    file: std::fs::File,
+    name: &str,
+    digest: &str,
+    catalog: bool,
+) -> anyhow::Result<(String, usize)> {
+    let (sound, added) = crate::store::reminder_audio::store_recording(
+        tx,
+        native,
+        file,
+        name,
+        Some(digest),
+        catalog,
+    )?;
     tx.execute(
         "INSERT OR IGNORE INTO imported(section, id) VALUES('reminder-audio', ?)",
         [digest],

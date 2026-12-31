@@ -53,7 +53,7 @@ mod imp {
     mod paste;
     use super::*;
     pub use attention::{
-        dismiss_activity, pending_undo_id, set_card_dark, set_pending_count, snoozed_activity,
+        dismiss_activity, pending_undo_id, set_card_dark, set_tray_state, snoozed_activity,
     };
     pub use paste::PasteAttempt;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -164,16 +164,57 @@ mod imp {
             ShowWindow(hwnd(w), SW_HIDE);
         }
     }
-    pub fn toggle(w: &Window) {
+    pub fn panel_visible(w: &Window) -> bool {
+        unsafe { IsWindowVisible(hwnd(w)) != 0 && IsIconic(hwnd(w)) == 0 }
+    }
+    thread_local! {
+        static INTERRUPTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    unsafe extern "system" fn observe_panel(
+        h: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        id: usize,
+        _: usize,
+    ) -> LRESULT {
+        // SWP_HIDEWINDOW can bypass WM_SHOWWINDOW. Read the resulting
+        // visibility instead of dereferencing a message payload.
+        if msg == WM_CLOSE
+            || (msg == WM_SHOWWINDOW && wp == 0)
+            || (msg == WM_SIZE && wp == SIZE_MINIMIZED as usize)
+            || (msg == WM_WINDOWPOSCHANGED && unsafe { IsWindowVisible(h) == 0 })
+        {
+            INTERRUPTIONS.set(INTERRUPTIONS.get().wrapping_add(1));
+        }
+        // SAFETY: this subclass holds no pointers. Always chain to GPUI.
+        unsafe {
+            if msg == WM_NCDESTROY {
+                RemoveWindowSubclass(h, Some(observe_panel), id);
+            }
+            DefSubclassProc(h, msg, wp, lp)
+        }
+    }
+    pub fn watch_panel(w: &Window) -> Option<u64> {
+        // SAFETY: on the owning thread, repeated registrations with the
+        // same callback/id update one entry. Never acknowledge on failure.
+        let installed = unsafe { SetWindowSubclass(hwnd(w), Some(observe_panel), 1, 0) };
+        (installed != 0).then(panel_epoch)
+    }
+    pub fn panel_epoch() -> u64 {
+        INTERRUPTIONS.get()
+    }
+    pub fn toggle(w: &Window) -> bool {
         let owned = hwnd(w);
         unsafe {
             let fore = GetForegroundWindow();
-            if IsWindowVisible(owned) != 0 && fore == owned {
+            if IsWindowVisible(owned) != 0 && IsIconic(owned) == 0 && fore == owned {
                 ShowWindow(owned, SW_HIDE);
-                return;
+                return false;
             }
         }
         show(w);
+        true
     }
     pub fn show(w: &Window) {
         let owned = hwnd(w);
@@ -371,21 +412,10 @@ mod imp {
             icon.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
             icon.hWnd = host;
             icon.uID = 1;
-            icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-            icon.uCallbackMessage = TRAY;
-            let artwork = icons::TrayIcon::load();
-            icon.hIcon = artwork.small();
-            let tip = wide(if cfg!(feature = "preview") {
-                "DingDong DEV"
-            } else {
-                "DingDong"
-            });
-            icon.szTip[..tip.len()].copy_from_slice(&tip);
-            let tray_ok = Shell_NotifyIconW(NIM_ADD, &icon) != 0;
             // The message-only window still owns the clipboard listener and
             // notification surface when Explorer has no tray on this desktop.
             TRAY_HOST.store(host as isize, Ordering::Release);
-            attention::refresh(host);
+            let tray_ok = attention::refresh(host, true);
             AddClipboardFormatListener(host);
             let _ = ready.send(tray_ok);
             let mut msg: MSG = std::mem::zeroed();
@@ -472,8 +502,8 @@ mod imp {
     unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         unsafe {
             match m {
-                attention::WAKE => {
-                    attention::refresh(h);
+                attention::WAKE | attention::REBUILD => {
+                    attention::refresh(h, m == attention::REBUILD);
                     0
                 }
                 WM_CLIPBOARDUPDATE => {
@@ -487,6 +517,14 @@ mod imp {
                         NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT => retire(h, t, false),
                         _ => {}
                     };
+                    0
+                }
+                TRAY if l as u32 == WM_MOUSEMOVE => {
+                    attention::tray_pointer(true);
+                    0
+                }
+                TRAY if matches!(l as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) => {
+                    attention::tray_pointer(false);
                     0
                 }
                 TRAY if l as u32 == WM_LBUTTONUP => {
@@ -532,12 +570,14 @@ mod imp {
 }
 #[cfg(windows)]
 pub use imp::{
-    PasteAttempt, deliver, dismiss_activity, hide, hwnd, motion_enabled, pending_undo_id,
-    set_card_dark, set_opacity, set_pending_count, show, snoozed_activity, start,
-    start_window_move, toggle,
+    PasteAttempt, deliver, dismiss_activity, hide, hwnd, motion_enabled, panel_epoch,
+    panel_visible, pending_undo_id, set_card_dark, set_opacity, set_tray_state, show,
+    snoozed_activity, start, start_window_move, toggle, watch_panel,
 };
 #[cfg(any(target_os = "macos", test))]
 mod mac_paste;
+#[cfg(any(target_os = "macos", test))]
+mod mac_space;
 #[cfg(target_os = "macos")]
 pub use mac_paste::PasteAttempt;
 #[cfg(target_os = "macos")]
@@ -574,11 +614,21 @@ mod other {
     pub fn show(w: &Window) {
         w.activate_window();
     }
-    pub fn toggle(w: &Window) {
+    pub fn panel_visible(_: &Window) -> bool {
+        false
+    }
+    pub fn watch_panel(_: &Window) -> Option<u64> {
+        None
+    }
+    pub fn panel_epoch() -> u64 {
+        0
+    }
+    pub fn toggle(w: &Window) -> bool {
         w.activate_window();
+        true
     }
     pub fn deliver(_: &crate::store::reminders::Delivered) {}
-    pub fn set_pending_count(_: usize) {}
+    pub fn set_tray_state(_: crate::store::tray::TrayState) {}
     pub fn set_card_dark(_: bool) {}
     pub fn dismiss_activity(_: i64) {}
     pub fn snoozed_activity(_: i64) {}

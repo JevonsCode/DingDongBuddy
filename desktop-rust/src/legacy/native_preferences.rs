@@ -1,7 +1,6 @@
 use super::{FILENAME, Imported, MAX_FILE_SIZE, Prefs, Values, load};
 use crate::skill_packages::open_selected_child;
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
 use std::io::{Cursor, ErrorKind, Read};
 use std::path::Path;
 
@@ -53,65 +52,7 @@ pub(super) fn merged(folder: &Path, native: Option<&Path>, report: &mut Imported
                 .push("无法读取一份旧版偏好设置，其他数据仍可导入。修复后可重试。".into()),
         }
     }
-    omit_subscriptions(&mut values, report);
     values
-}
-
-fn public_sound(path: &Value) -> bool {
-    path.as_str()
-        .and_then(|s| s.trim().rsplit(['/', '\\']).next())
-        .is_some_and(|name| name.starts_with("voice-"))
-}
-
-// The existing audio importer can subscribe to public voices. Upgrades keep
-// these profiles with a local default tone, leaving subscription choices alone.
-fn omit_subscriptions(values: &mut Values, report: &mut Imported) {
-    let mut skipped = false;
-    if values
-        .get("dingdong.customSoundPath")
-        .is_some_and(public_sound)
-    {
-        values.remove("dingdong.customSoundPath");
-        if let Some(sound) = values.get_mut("dingdong.selectedSound")
-            && sound.as_str() == Some("custom")
-        {
-            *sound = Value::from("default");
-            skipped = true;
-        }
-    }
-    if let Some(Value::String(raw)) = values.get_mut("dingdong.agentActivity.notificationRules")
-        && let Ok(mut rules) = serde_json::from_str::<Value>(raw)
-    {
-        if let Some(library) = rules.get_mut("audioLibrary").and_then(Value::as_array_mut) {
-            let before = library.len();
-            library.retain(|item| !public_sound(&item["path"]));
-            skipped |= library.len() != before;
-        }
-        if public_sound(&rules["attentionCustomSoundPath"]) && rules["attentionSound"] == "custom" {
-            rules["attentionSound"] = Value::from("default");
-            skipped = true;
-        }
-        if let Some(profiles) = rules.get_mut("profiles").and_then(Value::as_array_mut) {
-            for profile in profiles {
-                if public_sound(&profile["customSoundPath"])
-                    && profile["sound"]
-                        .as_str()
-                        .is_some_and(|s| s.trim() == "custom")
-                {
-                    profile["sound"] = Value::from("default");
-                    skipped = true;
-                }
-            }
-        }
-        if skipped {
-            *raw = rules.to_string();
-        }
-    }
-    if skipped {
-        report
-            .reminder_warnings
-            .push("未迁移公共铃声订阅，引用这些铃声的提醒改用默认声音。".into());
-    }
 }
 
 #[cfg(test)]
@@ -319,15 +260,19 @@ mod tests {
         let result = run(&store, old.path(), None)?;
         assert_eq!(result.reminder_count, 3);
         assert_eq!(result.reminder_audio_count, 1);
-        assert_eq!(result.reminder_warnings.len(), 1);
+        assert!(result.reminder_warnings.is_empty());
         assert!(!format!("{result:?}").contains("synthetic-public"));
-        assert!(
-            store
-                .reminder_profiles()?
-                .iter()
-                .all(|p| p["sound"] == "default")
-        );
+        for profile in store.reminder_profiles()? {
+            assert_eq!(profile["sound"], "custom");
+            let path = store.managed_sound(profile["customSoundPath"].as_str().unwrap())?;
+            assert_eq!(
+                path,
+                target.path().join("sounds").join(format!("{digest}.wav"))
+            );
+            assert_eq!(fs::read(path)?, wave.as_slice());
+        }
         assert_eq!(store.sound_catalog()?[0]["name"], "synthetic-local");
+        assert_eq!(run(&store, old.path(), None)?, Imported::default());
         assert_eq!(
             store
                 .db
@@ -335,6 +280,162 @@ mod tests {
                     .get::<_, i64>(0))?,
             0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn native_upgrade_keeps_the_download_locally_and_retries_invalid_wavs() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let base = tempdir()?;
+        let old = base.path().join("legacy");
+        let target = base.path().join("profile");
+        let prefs = base.path().join(DOMAIN);
+        let wave = include_bytes!("../../assets/Sounds/ding-soft.wav");
+        let digest = format!("{:x}", Sha256::digest(wave));
+        let filename = format!("voice-11-{digest}.wav");
+        let file = old.join("Reminder Sounds").join(&filename);
+        let reference = format!("/old/mac/Reminder Sounds/{filename}");
+        fs::create_dir_all(file.parent().unwrap())?;
+        let mut rules = json!({
+            "audioLibrary":[{"name":"Fixture","path":format!("Reminder Sounds/{filename}"),"audioSha256":digest,
+               "sourceIssue":"https://github.com/JevonsCode/dingdong-voices/issues/11",
+               "sourceAuthor":"untrusted-source"}],
+            "attentionSound":"sameAsCompletion",
+            "profiles":[{"id":"silent","name":"静音","sound":"muted"},
+                {"id":"queue","name":"排队","sound":"queueCall"}]
+        });
+        let write = |rules: &serde_json::Value| {
+            plist::to_file_binary(
+                &prefs,
+                &json!({"flutter.dingdong.selectedSound":"custom","flutter.dingdong.customSoundPath":reference,
+                    "flutter.dingdong.agentActivity.notificationRules":rules.to_string()}),
+            )
+        };
+        let store = Store::open(&target, false)?;
+        write(&rules)?;
+        for bogus in [
+            &[][..],
+            &wave[..40],
+            include_bytes!("../../assets/Sounds/ding-bright.wav").as_slice(),
+        ] {
+            fs::write(&file, bogus)?;
+            let r = run(&store, &old, Some(&prefs))?;
+            assert_eq!(r.reminder_audio_count, 0);
+            assert!(!r.reminder_warnings.is_empty());
+            assert!(!format!("{r:?}").contains("untrusted-source"));
+            assert!(store.sound_catalog()?.is_empty());
+        }
+        fs::write(&file, wave)?;
+        rules["audioLibrary"][0]["audioSha256"] = json!("0".repeat(64));
+        write(&rules)?;
+        assert_eq!(run(&store, &old, Some(&prefs))?.reminder_audio_count, 0);
+        rules["audioLibrary"][0]["audioSha256"] = json!(digest);
+        write(&rules)?;
+        let r = run(&store, &old, Some(&prefs))?;
+        assert_eq!((r.reminder_audio_count, r.reminder_count), (1, 1));
+        assert!(r.reminder_warnings.is_empty());
+        drop(store);
+        let store = Store::open(&target, false)?;
+        let catalog = store.sound_catalog()?;
+        assert_eq!(catalog.len(), 1);
+        assert!(catalog[0].get("sourceIssue").is_none());
+        assert!(!catalog[0].to_string().contains("untrusted-source"));
+        assert_eq!(run(&store, &old, Some(&prefs))?, Imported::default());
+        fs::remove_file(file)?;
+        let (sound, path) = store.resolve_sound("sameAsCompletion", "", "")?;
+        assert_eq!(sound, "custom");
+        assert_eq!(fs::read(path.unwrap())?, wave.as_slice());
+        let profiles = store.reminder_profiles()?;
+        assert!(
+            profiles
+                .iter()
+                .any(|p| p["id"] == "attention" && p["sound"] == "sameAsCompletion")
+        );
+        assert!(
+            profiles
+                .iter()
+                .any(|p| p["id"] == "silent" && p["sound"] == "muted")
+        );
+        assert!(
+            profiles
+                .iter()
+                .any(|p| p["id"] == "queue" && p["sound"] == "queueCall")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reimport_repairs_only_exact_beta2_fallbacks_without_native_edits() -> Result<()> {
+        use crate::legacy::upgrade::Source;
+        use sha2::{Digest, Sha256};
+        let tmp = tempdir()?;
+        let old = tmp.path().join("old");
+        let dst = tmp.path().join("rust");
+        let source = Source::selected(old.clone());
+        let wave = include_bytes!("../../assets/Sounds/ding-soft.wav");
+        let digest = format!("{:x}", Sha256::digest(wave));
+        let public = format!("Reminder Sounds/voice-42-{digest}.wav");
+        fs::create_dir_all(old.join("Reminder Sounds"))?;
+        let prefs = |sound: &str| {
+            let profiles: Vec<_> = ["repair", "changed", "deleted", "unmarked", "later"]
+                .into_iter()
+                .map(|id| json!({"name":id,"id":id,"sound":sound,"customSoundPath":public}))
+                .collect();
+            json!({"dingdong.selectedSound":sound,"dingdong.customSoundPath":public,
+                "dingdong.agentActivity.notificationRules":json!({
+                    "attentionSound":sound,"attentionCustomSoundPath":public,
+                    "profiles":profiles
+                }).to_string()})
+            .to_string()
+        };
+        fs::write(old.join(FILENAME), prefs("default"))?;
+        assert_eq!(source.run(&dst)?.reminder_count, 7);
+        let store = Store::open(&dst, false)?;
+        // Recreate Beta 2 provenance. One profile was imported after the fix.
+        store.db.execute(
+            "DELETE FROM imported WHERE section='legacy-reminder-audio-v2' AND id!='later'",
+            [],
+        )?;
+        store.db.execute("UPDATE reminder_profiles SET document=json_set(document,'$.name','本地改名') WHERE id='unmarked'",[])?;
+        store.set_reminder_sounds(&json!({"attentionSound":"default"}))?;
+        store.change_reminder(&json!({"id":"changed","sound":"muted"}))?;
+        store.change_reminder(&json!({"action":"delete","id":"deleted"}))?;
+        drop(store);
+        fs::write(old.join(FILENAME), prefs("custom"))?;
+        let missing = source.run(&dst)?;
+        assert_eq!(missing.reminder_count, 0);
+        assert_eq!(missing.reminder_warnings.len(), 2);
+        fs::write(old.join(&public), wave)?;
+        let repaired = source.run(&dst)?;
+        assert_eq!(
+            (repaired.reminder_count, repaired.reminder_audio_count),
+            (2, 1)
+        );
+        let repeated = source.run(&dst)?;
+        assert_eq!(
+            (repeated.reminder_count, repeated.reminder_audio_count),
+            (0, 0)
+        );
+        let store = Store::open(&dst, false)?;
+        let docs = store.reminder_profiles()?;
+        assert_eq!(docs.len(), 6);
+        for (id, sound) in [
+            ("completion", "custom"),
+            ("attention", "default"),
+            ("repair", "custom"),
+            ("changed", "muted"),
+            ("unmarked", "default"),
+            ("later", "default"),
+        ] {
+            let p = docs.iter().find(|p| p["id"] == id).unwrap();
+            assert_eq!(p["sound"], sound);
+            if sound == "custom" {
+                assert_eq!(
+                    fs::read(store.managed_sound(p["customSoundPath"].as_str().unwrap())?)?,
+                    wave.as_slice()
+                );
+            }
+        }
         Ok(())
     }
 

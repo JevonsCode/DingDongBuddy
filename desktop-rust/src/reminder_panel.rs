@@ -33,6 +33,21 @@ fn saved_name<'a>(base: &'a str, initial: &str, draft: &'a str) -> &'a str {
     if draft == initial { base } else { draft }
 }
 
+const COLORS: [(&str, &str); 6] = [
+    ("orange", "橙色"),
+    ("pink", "粉色"),
+    ("blue", "蓝色"),
+    ("green", "绿色"),
+    ("purple", "紫色"),
+    ("amber", "琥珀"),
+];
+const STYLES: [(&str, &str); 2] = [("staticMarker", "静态标记"), ("softPulse", "柔和闪动")];
+const STYLE_LABEL: &str = if cfg!(target_os = "macos") {
+    "菜单栏样式"
+} else {
+    "任务栏样式"
+};
+
 struct Edit {
     base: Value,
     id: String,
@@ -41,6 +56,8 @@ struct Edit {
     description: Entity<InputState>,
     kind: String,
     sound: String,
+    color: String,
+    style: String,
     custom: String,
     temporary: bool,
 }
@@ -99,6 +116,14 @@ impl ReminderPanel {
                 || f.description.read(c).value().as_ref()
                     != f.base["description"].as_str().unwrap_or("")
                 || f.kind != f.base["kind"].as_str().unwrap_or("attention")
+                || f.style
+                    != f.base["style"]
+                        .as_str()
+                        .unwrap_or(crate::store::tray::default_appearance(&f.id).1)
+                || f.color
+                    != f.base["color"]
+                        .as_str()
+                        .unwrap_or(crate::store::tray::default_appearance(&f.id).0)
                 || f.sound != f.base["sound"].as_str().unwrap_or("default")
                 || f.sound == "custom"
                     && f.custom != f.base["customSoundPath"].as_str().unwrap_or("")
@@ -128,6 +153,8 @@ impl ReminderPanel {
                 "temporary": f.temporary,
                 "kind":f.kind,
                 "sound":f.sound,
+                "color":f.color,
+                "style":f.style,
                 "customSoundPath":f.custom,
                 "expected":f.base,
             });
@@ -221,7 +248,8 @@ impl ReminderPanel {
         self.open_timing(w, cx);
     }
     pub(crate) fn search_terms(&self) -> String {
-        self.entries
+        let mut terms = self
+            .entries
             .iter()
             .flat_map(|entry| {
                 ["id", "name", "description"]
@@ -229,9 +257,21 @@ impl ReminderPanel {
                     .filter_map(|k| entry[*k].as_str())
             })
             .chain(self.audio.iter().filter_map(|item| item["name"].as_str()))
+            .collect::<Vec<_>>();
+        for title in [STYLE_LABEL, "颜色", "任务栏", "菜单栏", "托盘", "轻闪"]
+            .into_iter()
+            .map(crate::locale::ui)
+            .chain(
+                COLORS
+                    .into_iter()
+                    .chain(STYLES)
+                    .map(|(_, name)| crate::locale::ui(name)),
+            )
             .chain(crate::sound_bank::options().map(|(_, title)| crate::locale::ui(title)))
-            .collect::<Vec<_>>()
-            .join(" ")
+        {
+            terms.push(title);
+        }
+        terms.join(" ")
     }
     pub(crate) fn refresh(&mut self) {
         match self.store.reminder_profiles().and_then(|items| {
@@ -318,8 +358,11 @@ impl ReminderPanel {
             name.update(cx, |field, c| field.focus(w, c));
         }
         self.editor_scroll.set_offset(Point::default());
+        let (hue, style) = crate::store::tray::default_appearance(&id);
         self.edit = Some(Edit {
             temporary,
+            color: base["color"].as_str().unwrap_or(hue).into(),
+            style: base["style"].as_str().unwrap_or(style).into(),
             base,
             id,
             name,
@@ -594,6 +637,54 @@ impl ReminderPanel {
                 }),
             ));
         }
+        let mut styles = segment_strip(p);
+        for (key, caption) in STYLES {
+            styles = styles.child(segment(
+                key,
+                caption,
+                f.style == key,
+                p,
+                cx.listener(move |s, _, _, c| {
+                    if let Some(edit) = &mut s.edit {
+                        edit.style = key.into();
+                        c.notify();
+                    }
+                }),
+            ));
+        }
+        let mut colors = row().gap(px(3.));
+        for (key, caption) in COLORS {
+            let selected = f.color == key;
+            let swatch = crate::store::tray::color(key);
+            colors = colors.child(
+                focusable_control(row().id(key), p)
+                    .size(px(28.))
+                    .rounded_full()
+                    .justify_center()
+                    .cursor_pointer()
+                    .border_2()
+                    .border_color(rgb(if selected { swatch } else { p.surface }))
+                    .hover(move |v| v.bg(rgb(p.field)))
+                    .tooltip(move |w, c| {
+                        gpui_component::tooltip::Tooltip::new(crate::locale::ui(caption))
+                            .build(w, c)
+                    })
+                    .child(
+                        row()
+                            .size(px(20.))
+                            .rounded_full()
+                            .justify_center()
+                            .bg(rgb(swatch))
+                            .when(selected, |v| v.child(icon("check", 0xffffff, 14.))),
+                    )
+                    .on_click(cx.listener(move |s, _, _, c| {
+                        if let Some(edit) = &mut s.edit {
+                            edit.color = key.into();
+                            c.notify();
+                        }
+                    })),
+            );
+        }
         let options = form_card(p)
             .when(!built_in, |v| {
                 v.child(form_row(p, "提醒类型", false, kinds))
@@ -648,7 +739,9 @@ impl ReminderPanel {
                         12.,
                         p.sub,
                     )),
-            );
+            )
+            .child(form_row(p, STYLE_LABEL, true, styles))
+            .child(form_row(p, "颜色", true, colors));
         let form = column()
             .id("reminder-form")
             .when(!self.embedded, |v| {

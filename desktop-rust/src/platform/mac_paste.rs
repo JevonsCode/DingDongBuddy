@@ -12,6 +12,7 @@ enum Stage {
 #[derive(Clone, Copy)]
 enum Foreground {
     Panel,
+    EditorWithKeyPanel,
     Destination,
     Other,
 }
@@ -20,6 +21,7 @@ enum Foreground {
 enum Step {
     Wait,
     Activate,
+    ReleasePanel,
     Verify,
     Manual,
     Changed,
@@ -42,6 +44,8 @@ fn decide(
         return Step::Manual;
     }
     match (stage, foreground) {
+        (Stage::InPanel, Foreground::EditorWithKeyPanel) if !modifiers => Step::ReleasePanel,
+        (Stage::InPanel | Stage::Activating, Foreground::EditorWithKeyPanel) => Step::Wait,
         (Stage::InPanel, Foreground::Panel) if !modifiers => Step::Activate,
         (Stage::InPanel | Stage::Activating, Foreground::Panel) => Step::Wait,
         (Stage::Activating, Foreground::Destination) if modifiers => Step::Wait,
@@ -53,11 +57,13 @@ fn decide(
 #[cfg(target_os = "macos")]
 pub use native::PasteAttempt;
 #[cfg(target_os = "macos")]
-pub(crate) use native::{forget_window, next_paste_marker, record_paste_write, remember_window};
+pub(crate) use native::{
+    forget_window, next_paste_marker, record_paste_write, remember_shortcut, remember_window,
+};
 
 #[cfg(target_os = "macos")]
 mod native {
-    use super::super::{PasteOutcome, hide};
+    use super::super::{PasteOutcome, hide, mac_space::Rect};
     use super::{DEADLINE, Foreground, Stage, Step, decide};
     use gpui::Window;
     use objc2::rc::Retained;
@@ -86,6 +92,9 @@ mod native {
             value: *mut Handle,
         ) -> i32;
         fn AXUIElementGetTypeID() -> usize;
+        fn AXValueGetTypeID() -> usize;
+        fn AXValueGetType(value: Handle) -> u32;
+        fn AXValueGetValue(value: Handle, kind: u32, out: *mut c_void) -> bool;
     }
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -125,7 +134,7 @@ mod native {
         unsafe { CGEventSourceFlagsState(HID_SYSTEM_STATE) & MODIFIERS != 0 }
     }
 
-    fn focused_attribute(app: &Owned, name: &str) -> Option<Owned> {
+    fn attribute(app: &Owned, name: &str) -> Option<Owned> {
         let key = NSString::from_str(name);
         let mut value = ptr::null_mut();
         // SAFETY: The NSString is toll-free bridged to CFString and stays live
@@ -139,9 +148,38 @@ mod native {
             {
                 return None;
             }
-            let value = Owned(NonNull::new(value)?);
-            (CFGetTypeID(value.0.as_ptr()) == AXUIElementGetTypeID()).then_some(value)
+            Some(Owned(NonNull::new(value)?))
         }
+    }
+
+    fn focused_attribute(app: &Owned, name: &str) -> Option<Owned> {
+        let value = attribute(app, name)?;
+        // SAFETY: a successful Copy result owns a live CF object.
+        unsafe { (CFGetTypeID(value.0.as_ptr()) == AXUIElementGetTypeID()).then_some(value) }
+    }
+
+    fn window_bounds(window: &Owned) -> Option<Rect> {
+        fn pair(element: &Owned, name: &str, kind: u32) -> Option<[f64; 2]> {
+            let value = attribute(element, name)?;
+            let ptr = value.0.as_ptr();
+            let mut out = [0f64; 2];
+            // SAFETY: both 64-bit CGPoint and CGSize contain two CGFloats.
+            // Only read a matching AXValue and keep it retained during copy.
+            unsafe {
+                (CFGetTypeID(ptr) == AXValueGetTypeID()
+                    && AXValueGetType(ptr) == kind
+                    && AXValueGetValue(ptr, kind, out.as_mut_ptr().cast()))
+                .then_some(out)
+            }
+        }
+        let [x, y] = pair(window, "AXPosition", 1)?;
+        let [width, height] = pair(window, "AXSize", 2)?;
+        Some(Rect(x, y, width, height))
+    }
+
+    fn trusted() -> bool {
+        // SAFETY: a read-only query, with no permission prompt.
+        unsafe { AXIsProcessTrusted() }
     }
 
     struct Target {
@@ -157,10 +195,10 @@ mod native {
     }
 
     impl Target {
-        fn capture() -> Option<Self> {
+        fn capture(bounds: Option<&mut Option<Rect>>) -> Option<Self> {
             let app = frontmost()?;
             let pid = app.processIdentifier();
-            if pid <= 0 || pid as u32 == std::process::id() || !app.isActive() || !permitted() {
+            if pid <= 0 || pid as u32 == std::process::id() || !app.isActive() || !trusted() {
                 return None;
             }
             // SAFETY: The PID is an existing external application. Keep the
@@ -173,6 +211,12 @@ mod native {
                 handle
             };
             let window = focused_attribute(&access, "AXFocusedWindow")?;
+            if let Some(bounds) = bounds {
+                *bounds = window_bounds(&window);
+            }
+            if !permitted() {
+                return None;
+            }
             let field = focused_attribute(&access, "AXFocusedUIElement")?;
             if frontmost().as_deref() != Some(&*app) || app.isTerminated() {
                 return None;
@@ -191,7 +235,11 @@ mod native {
                 return Foreground::Other;
             };
             if current == self.app && self.app.isActive() {
-                Foreground::Destination
+                if w.is_window_active() {
+                    Foreground::EditorWithKeyPanel
+                } else {
+                    Foreground::Destination
+                }
             } else if current.processIdentifier() as u32 == std::process::id()
                 && (stage == Stage::Activating || w.is_window_active())
             {
@@ -247,8 +295,15 @@ mod native {
 
     pub(crate) fn remember_window() {
         LAUNCH.set(LAUNCH.get().wrapping_add(1));
-        let target = Target::capture();
+        let target = Target::capture(None);
         TARGET.replace(target);
+    }
+
+    pub(crate) fn remember_shortcut() -> Option<Rect> {
+        LAUNCH.set(LAUNCH.get().wrapping_add(1));
+        let mut bounds = None;
+        TARGET.replace(Target::capture(Some(&mut bounds)));
+        bounds
     }
 
     pub(crate) fn forget_window() {
@@ -326,6 +381,14 @@ mod native {
                     self.stage.set(stage);
                     return Waiting;
                 }
+                Step::ReleasePanel => {
+                    // The editor never stopped being frontmost. Relinquish
+                    // keyboard focus, then recheck the receipt, PID, original
+                    // window and field on a later poll before sending paste.
+                    hide(w);
+                    self.stage.set(Stage::Activating);
+                    return Waiting;
+                }
                 Step::Activate => {
                     if !target
                         .app
@@ -387,10 +450,32 @@ mod tests {
     }
 
     #[test]
+    fn nonactivating_panel_must_release_keyboard_before_pasting() {
+        let tick = Duration::from_millis(24);
+        assert_eq!(
+            decide(InPanel, EditorWithKeyPanel, true, true, true, tick),
+            Wait
+        );
+        assert_eq!(
+            decide(InPanel, EditorWithKeyPanel, true, true, false, tick),
+            ReleasePanel
+        );
+        assert_eq!(
+            decide(Activating, EditorWithKeyPanel, true, true, false, tick),
+            Wait
+        );
+        assert_eq!(
+            decide(Activating, Destination, true, true, false, tick),
+            Verify
+        );
+        assert_eq!(decide(Activating, Other, true, true, false, tick), Manual);
+    }
+
+    #[test]
     fn changed_clipboard_lost_permission_or_external_switch_never_dispatch() {
         let tick = Duration::from_millis(24);
         for stage in [InPanel, Activating, Finished] {
-            for front in [Panel, Destination, Other] {
+            for front in [Panel, EditorWithKeyPanel, Destination, Other] {
                 assert_eq!(decide(stage, front, false, true, false, tick), Changed);
                 assert_eq!(decide(stage, front, true, false, false, tick), Manual);
                 assert_eq!(decide(stage, front, true, true, false, DEADLINE), Manual);

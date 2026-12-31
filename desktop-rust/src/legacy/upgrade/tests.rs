@@ -53,6 +53,48 @@ fn system_preferences_without_a_data_directory_do_not_create_a_legacy_folder() -
 }
 
 #[test]
+fn explicit_flutter_completion_alert_survives_upgrade_and_respects_focus_edits() -> Result<()> {
+    for (old_value, saved, expected) in [
+        (json!(true), None, false),
+        (json!(true), Some(true), true),
+        (json!(true), Some(false), false),
+        (json!(false), None, true),
+        (json!("true"), None, true),
+        (json!(null), None, true),
+    ] {
+        let home = tempdir()?;
+        let dest = tempdir()?;
+        let prefs = home.path().join("Library/Preferences");
+        fs::create_dir_all(&prefs)?;
+        let mut values = json!({"flutter.dingdong.selectedSound":"muted"});
+        if !old_value.is_null() {
+            values["flutter.dingdong.agentActivity.notifyCompletions"] = old_value.clone();
+        }
+        plist::to_file_binary(prefs.join("com.dingdongbuddy.app.plist"), &values)?;
+        let source = Source::locate("macos", Some(home.path()), None).unwrap();
+        if let Some(value) = saved {
+            Store::open(dest.path(), false)?.set_attention_only(value)?;
+        }
+        source.run(dest.path())?;
+        let store = Store::open(dest.path(), false)?;
+        assert_eq!(store.attention_only()?, expected);
+        if old_value == true {
+            let result = store
+                .notify(&json!({"source":"Codex","conversationId":"test",
+                "reminderId":"completion","message":"test","deliveryId":"test"}))?
+                .unwrap();
+            assert_eq!(result.alert_desktop, !expected);
+            assert_eq!(store.tray_snapshot()?.len(), usize::from(!expected));
+        }
+        store.set_attention_only(!expected)?;
+        drop(store);
+        source.run(dest.path())?;
+        assert_eq!(Store::reader(dest.path())?.attention_only()?, !expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn data_version_detects_external_wal_commits() -> Result<()> {
     let old = tempdir()?;
     let path = old.path().join("clipboard-history.sqlite");

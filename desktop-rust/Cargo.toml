@@ -46,16 +46,17 @@ plist = "1.11.1"
 rustix = { version = "1.1", features = ["fs", "system"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem", "NSAppearance", "NSApplication", "NSResponder",
     "NSWorkspace", "NSRunningApplication", "libc", "objc2-core-foundation", "NSStatusBar", "NSStatusItem",
-    "NSStatusBarButton", "NSWindow", "NSView", "NSMenu", "NSMenuItem", "NSButton",
-    "NSImage", "NSControl", "NSCell", "NSAccessibility", "NSAccessibilityProtocols", "NSSound", "NSGraphics"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString", "NSArray"] }
+    "NSStatusBarButton", "NSScreen", "NSWindow", "NSView", "NSMenu", "NSMenuItem", "NSButton",
+    "NSImage", "block2", "NSBezierPath", "NSColor", "NSFont", "NSFontDescriptor", "NSStringDrawing", "NSAttributedString", "NSEvent", "NSControl", "NSCell", "NSAccessibility", "NSAccessibilityProtocols", "NSSound", "NSGraphics"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString", "NSArray", "NSRunLoop", "NSDate", "NSDictionary", "NSAttributedString"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "=0.61.3", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_Globalization","Win32_UI_WindowsAndMessaging","Win32_UI_Shell","Win32_UI_Input_KeyboardAndMouse","Win32_System_DataExchange","Win32_System_Ole","Win32_System_Memory","Win32_System_Threading","Win32_System_Registry","Win32_System_ProcessStatus","Win32_System_StationsAndDesktops","Win32_Security","Win32_Storage_FileSystem","Win32_System_WindowsProgramming","Win32_Security_Cryptography","Win32_Graphics_Gdi","Win32_System_LibraryLoader","Win32_Media_Audio"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_Globalization","Win32_UI_WindowsAndMessaging","Win32_UI_Shell","Win32_UI_Input_KeyboardAndMouse","Win32_System_DataExchange","Win32_System_Ole","Win32_System_Memory","Win32_System_Threading","Win32_System_Registry","Win32_System_ProcessStatus","Win32_System_StationsAndDesktops","Win32_Security","Win32_Storage_FileSystem","Win32_System_WindowsProgramming","Win32_Security_Cryptography","Win32_Graphics_Gdi","Win32_System_LibraryLoader","Win32_Media_Audio","Win32_System_Diagnostics_Debug"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

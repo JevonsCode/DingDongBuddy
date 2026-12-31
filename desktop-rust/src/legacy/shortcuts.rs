@@ -159,7 +159,7 @@ pub(super) fn read(
         }
     }
     tx.execute_batch("RELEASE companion_import;")?;
-    super::reminder_profiles::import(tx, dir, native, &prefs, report)?;
+    super::reminder_profiles::import(tx, dir, native, &prefs, false, report)?;
     import_shortcuts(tx, &prefs, report)
 }
 
@@ -199,7 +199,7 @@ pub(super) fn read_upgrade(
         );
     }
     super::presentation::import(tx, &prefs, report)?;
-    super::reminder_profiles::import(tx, folder, profile, &prefs, report)?;
+    super::reminder_profiles::import(tx, folder, profile, &prefs, true, report)?;
     import_shortcuts(tx, &prefs, report)
 }
 

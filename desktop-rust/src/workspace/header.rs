@@ -484,7 +484,7 @@ mod tests {
         let store = Store::open(temp.path(), false)?;
         assert_eq!(
             selected_sound(&store, false)?.map(|v| v.0),
-            Some("dingBright".into())
+            Some("default".into())
         );
         assert!(selected_sound(&store, true)?.is_none());
         store.db.execute("UPDATE reminder_profiles SET document=json_set(document,'$.sound','muted') WHERE id='completion'",[])?;

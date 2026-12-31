@@ -2,6 +2,7 @@
 use super::*;
 use crate::design::{Palette, palette};
 mod bitmap;
+pub(super) mod tray;
 use bitmap::Bitmap;
 
 #[derive(Clone, Copy)]
@@ -226,71 +227,6 @@ impl Layout {
                 ULW_ALPHA,
             ) != 0
         }
-    }
-}
-
-fn marked(icon: HICON) -> HICON {
-    unsafe {
-        let side = GetSystemMetrics(SM_CXSMICON);
-        let Some(mut bitmap) = Bitmap::new(side, side, 1.) else {
-            return null_mut();
-        };
-        if DrawIconEx(bitmap.dc, 0, 0, icon, side, side, 0, null_mut(), DI_NORMAL) == 0 {
-            return null_mut();
-        }
-        let pixels = bitmap.pixels();
-        let radius = (side as f32 * 0.175).max(3.);
-        let center = side as f32 - radius - 1.;
-        for y in 0..side {
-            for x in 0..side {
-                let d = (x as f32 + 0.5 - center).hypot(y as f32 + 0.5 - center);
-                if d < radius + 1. {
-                    let edge = ((d - radius + 0.5).clamp(0., 1.) * 255.).round() as u32;
-                    let g = 119 + (136 * edge) / 255;
-                    let b = 21 + (234 * edge) / 255;
-                    pixels[(y * side + x) as usize] = 0xffff0000 | g << 8 | b;
-                }
-            }
-        }
-        bitmap.icon()
-    }
-}
-
-pub(super) fn badge(host: HWND, count: usize) -> bool {
-    let art = icons::TrayIcon::load();
-    let name = if cfg!(feature = "preview") {
-        "DingDong DEV"
-    } else {
-        "DingDong"
-    };
-    let tip = if count == 0 {
-        wide(name)
-    } else {
-        wide(&format!(
-            "{name} · {count} {}",
-            copy("待处理", "pending", "pendientes")
-        ))
-    };
-    let mark = if count > 0 {
-        marked(art.small())
-    } else {
-        null_mut()
-    };
-    let mut data = NOTIFYICONDATAW {
-        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: host,
-        uID: 1,
-        uFlags: NIF_ICON | NIF_TIP,
-        hIcon: if mark.is_null() { art.small() } else { mark },
-        ..unsafe { std::mem::zeroed() }
-    };
-    data.szTip[..tip.len()].copy_from_slice(&tip);
-    unsafe {
-        let ok = Shell_NotifyIconW(NIM_MODIFY, &data) != 0;
-        if !mark.is_null() {
-            DestroyIcon(mark);
-        }
-        ok
     }
 }
 

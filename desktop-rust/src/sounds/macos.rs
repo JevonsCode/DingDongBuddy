@@ -1,10 +1,9 @@
 //! All native audio objects live on the serial sound worker.
 use super::queue::interrupted;
 use objc2::{AnyThread, rc::autoreleasepool};
-use objc2_app_kit::{NSBeep, NSSound};
-use objc2_foundation::NSData;
+use objc2_app_kit::NSSound;
+use objc2_foundation::{NSData, NSString};
 use std::{
-    path::Path,
     thread,
     time::{Duration, Instant},
 };
@@ -17,36 +16,30 @@ pub(super) fn wav(bytes: &[u8]) {
         let Some(sound) = NSSound::initWithData(NSSound::alloc(), &data) else {
             return;
         };
-        if interrupted() || !sound.play() {
-            return;
-        }
-        // NSSound starts asynchronously. Keep the sound alive and preserve FIFO
-        // ordering. Imported clips are at most 15s; bound a stalled audio device.
-        let start = Instant::now();
-        while sound.isPlaying() {
-            if interrupted() || start.elapsed() >= Duration::from_secs(16) {
-                sound.stop();
-                break;
-            }
-            thread::sleep(POLL);
+        play(&sound);
+    });
+}
+
+pub(super) fn system() {
+    autoreleasepool(|_| {
+        if let Some(sound) = NSSound::soundNamed(&NSString::from_str("Glass")) {
+            play(&sound);
+        } else if !interrupted() {
+            objc2_app_kit::NSBeep();
         }
     });
 }
 
-pub(super) fn custom(path: &Path) {
-    if let Some(bytes) = super::recording::read(path) {
-        wav(&bytes);
-    }
-}
-
-pub(super) fn system() {
-    if interrupted() {
+fn play(sound: &NSSound) {
+    if interrupted() || !sound.play() {
         return;
     }
-    autoreleasepool(|_| NSBeep());
-    // A dispatched system beep has no stop handle. Its cooldown can yield.
-    for _ in 0..12 {
-        if interrupted() {
+    // NSSound starts asynchronously. Keep the sound alive and preserve FIFO
+    // ordering. Imported clips are at most 15s; bound a stalled audio device.
+    let start = Instant::now();
+    while sound.isPlaying() {
+        if interrupted() || start.elapsed() >= Duration::from_secs(16) {
+            sound.stop();
             break;
         }
         thread::sleep(POLL);
@@ -65,6 +58,10 @@ mod tests {
                 let sound = NSSound::initWithData(NSSound::alloc(), &data).expect(id);
                 assert!(sound.duration() > 0., "{id}");
             }
+            let announcement = super::super::queue_call(305);
+            let data = NSData::with_bytes(&announcement);
+            let sound = NSSound::initWithData(NSSound::alloc(), &data).expect("queueCall");
+            assert!(sound.duration() > 0.);
         });
     }
 }

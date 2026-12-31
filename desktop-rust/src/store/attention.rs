@@ -15,12 +15,18 @@ const LATER_MS: i64 = 600_000;
 pub(super) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch(
         "
+    CREATE TABLE IF NOT EXISTS tray_acknowledged(
+      id INTEGER PRIMARY KEY REFERENCES activity(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS activity_unread ON activity(id) WHERE seen=0;
     CREATE TABLE IF NOT EXISTS attention_state(
       id INTEGER PRIMARY KEY REFERENCES activity(id) ON DELETE CASCADE,
       category TEXT NOT NULL, turn TEXT NOT NULL, request TEXT NOT NULL,
       submission INTEGER NOT NULL DEFAULT 0, hold_until INTEGER NOT NULL DEFAULT 0,
       wake INTEGER NOT NULL DEFAULT 0, resolved INTEGER NOT NULL DEFAULT 0
     );
+    CREATE TRIGGER IF NOT EXISTS tray_snoozed AFTER UPDATE OF wake ON attention_state
+    WHEN NEW.wake>0 BEGIN DELETE FROM tray_acknowledged WHERE id=NEW.id; END;
     CREATE INDEX IF NOT EXISTS attention_wake ON attention_state(wake) WHERE wake>0;
     CREATE INDEX IF NOT EXISTS attention_holds ON attention_state(hold_until) WHERE hold_until>0;
     CREATE INDEX IF NOT EXISTS attention_closed ON attention_state(resolved DESC) WHERE resolved>0;

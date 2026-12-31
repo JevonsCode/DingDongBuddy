@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
-const ATTENTION_ONLY: &str = "dingdong.agentActivity.attentionOnly";
+pub(crate) const ATTENTION_ONLY: &str = "dingdong.agentActivity.attentionOnly";
 
 /// Keep the delivery preference independent of quiet hours, minimum duration
 /// and per-profile sounds. Switching back restores them unchanged.
