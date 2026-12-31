@@ -165,13 +165,34 @@ impl Cursor {
     }
 }
 
+fn codex_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|p| PathBuf::from(p).join(".codex"))
+        })
+}
+
+// The observer normally starts after delivery. Check the same trusted, bounded
+// transcript tail first so a delayed question cannot sound before the next poll.
+pub(super) fn answered(thread: &str, created: i64) -> bool {
+    codex_home().is_some_and(|home| answered_in(&home, thread, created))
+}
+
+fn answered_in(home: &Path, thread: &str, created: i64) -> bool {
+    let mut cursor = Cursor::default();
+    cursor.refresh(home, thread).is_ok() && cursor.latest.is_some_and(|(time, _)| time > created)
+}
+
 #[derive(Default)]
 struct Observer {
     cursors: HashMap<String, Cursor>,
 }
 impl Observer {
     fn poll(&mut self, store: &Store, home: &Path, now: i64) -> Result<bool> {
-        let sessions=store.db.prepare_cached("SELECT r.conversation,min(a.stamp) FROM attention_state l
+        let sessions=store.db.prepare_cached("SELECT r.conversation,min(coalesce(r.created,a.stamp)) FROM attention_state l
             JOIN reminder_events r USING(id) JOIN activity a USING(id)
             WHERE r.client='codex' AND length(r.conversation)=36 AND l.category='question'
             AND l.resolved=0 AND a.seen=0 AND a.stamp>=? GROUP BY r.conversation ORDER BY max(a.id) DESC LIMIT 32")?
@@ -210,13 +231,7 @@ pub(crate) fn watch(
             let Ok(store) = Store::open(&dir, false) else {
                 return;
             };
-            let home = std::env::var_os("CODEX_HOME")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("USERPROFILE")
-                        .or_else(|| std::env::var_os("HOME"))
-                        .map(|p| PathBuf::from(p).join(".codex"))
-                });
+            let home = codex_home();
             let mut observer = Observer::default();
             while !stop.load(Ordering::Acquire) && !events.is_closed() {
                 let now = Utc::now().timestamp_millis();
@@ -245,6 +260,46 @@ pub(crate) fn watch(
 mod tests {
     use super::*;
     use std::io::Write;
+    #[test]
+    fn late_question_uses_origin_time_and_leaves_new_question_alone() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let thread = "018a1111-2222-3333-4444-abcdef123456";
+        let home = temp.path();
+        let sessions = home.join("sessions");
+        std::fs::create_dir(&sessions)?;
+        let file = sessions.join(format!("rollout-test-{thread}.jsonl"));
+        let now = Utc::now().timestamp_millis();
+        let at = |ms| chrono::DateTime::from_timestamp_millis(now - ms).unwrap();
+        let v = json!({"type":"event_msg","payload":{"type":"user_message"},"timestamp":at(25000)});
+        writeln!(File::create(&file)?, "{v}")?;
+        let db = Connection::open(home.join("state_5.sqlite"))?;
+        db.execute_batch("CREATE TABLE threads(id TEXT,rollout_path TEXT)")?;
+        db.execute(
+            "INSERT INTO threads VALUES(?,?)",
+            (thread, file.to_string_lossy()),
+        )?;
+        let store = Store::open(&home.join("demo"), false)?;
+        let send = |kind: &str, age: i64| -> Result<i64> {
+            let input = json!({"source":"Codex","conversationId":thread,"kind":"attention",
+                "requestKind":kind,"deliveryId":format!("{kind}-{age}"),
+                "requestId":format!("{kind}-{age}"),"createdAt":at(age)});
+            Ok(store.notify(&input)?.unwrap().id)
+        };
+        assert!(answered_in(home, thread, now - 50000));
+        assert!(!answered_in(home, thread, now - 10000));
+        assert!(!answered_in(home, "missing", now - 50000));
+        let late = send("question", 50000)?;
+        let fresh = send("question", 10000)?;
+        let approval = send("approval", 50000)?;
+        let mut obs = Observer::default();
+        assert!(obs.poll(&store, home, now)?);
+        assert!(!store.can_deliver(late));
+        assert!(store.can_deliver(fresh));
+        assert!(store.can_deliver(approval));
+        assert!(!obs.poll(&store, home, now)?);
+        Ok(())
+    }
+
     #[test]
     fn real_input_only_exact_path_with_partial_records() -> Result<()> {
         let temp = tempfile::tempdir()?;

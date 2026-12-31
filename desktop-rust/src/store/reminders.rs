@@ -1,5 +1,5 @@
 pub(crate) mod decision;
-use super::{Store, activity_policy};
+use super::{Store, activity_policy, attention::Repeat};
 use anyhow::{Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -314,13 +314,6 @@ impl Store {
             id => id,
         };
         ensure!(valid_id(preset), "提醒 ID 无效");
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.db,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        if crate::clipboard_mode::read(&tx)? {
-            return Ok(None);
-        }
         let nested = &v["conversationTarget"];
         let conv = [
             text(nested, "conversationId"),
@@ -349,7 +342,30 @@ impl Store {
             .map(|v| v.timestamp_millis());
         let uid = text(v, "deliveryId");
         let client = activity_policy::client(text(nested, "client"), source);
-        let key = if !uid.is_empty() {
+        let action = super::attention::Request::new(v);
+        // Never do transcript I/O under the notification writer lock.
+        if preset == "attention"
+            && client == "codex"
+            && created.is_some()
+            && !crate::clipboard_mode::read(&self.db)?
+            && action.already_answered(client, conv, created)
+        {
+            return Ok(None);
+        }
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        if crate::clipboard_mode::read(&tx)? {
+            return Ok(None);
+        }
+        let identified = !conv.is_empty() && client != "unknown";
+        let key = if identified
+            && preset == "attention"
+            && let Some(id) = action.identity(client, conv)
+        {
+            Some(id)
+        } else if !uid.is_empty() {
             // Keep old keys for normal deliveries. An explicit different
             // client must not consume a request from another application.
             Some(if client == activity_policy::client("", source) {
@@ -399,39 +415,44 @@ impl Store {
         let following = v["fallback"] == true && v["followsAttention"] == true && !conv.is_empty();
         // Delivery retries are different from new events in the same session.
         // Never infer identity from just a project path, or from an unknown client.
-        let identified = !conv.is_empty() && client != "unknown";
         let attention = actual_kind == "attention";
-        let action = super::attention::Request::new(v);
         if identified
             && preset == "attention"
             && super::attention::obsolete(&tx, client, conv, &action, created)?
         {
             return Ok(None);
         }
-        let scoped_request = !uid.is_empty() && !uid.starts_with("stop:");
-        if !late
-            && identified
-            && !scoped_request
-            && (preset == "attention" || (preset == "completion" && v["fallback"] == true))
-            && tx.query_row(
-                "SELECT EXISTS(
+        let repeat = if identified && preset == "attention" {
+            action.repeat(&tx, client, conv, message, text(v, "detail"), policy.group)?
+        } else {
+            Repeat::New
+        };
+        let scoped_request = (!uid.is_empty() && !uid.starts_with("stop:"))
+            || (preset == "attention" && action.identified() && !following);
+        if repeat == Repeat::Duplicate
+            || !late
+                && identified
+                && !scoped_request
+                && (preset == "attention" || (preset == "completion" && v["fallback"] == true))
+                && tx.query_row(
+                    "SELECT EXISTS(
                     SELECT 1 FROM activity a JOIN reminder_events r USING(id)
                     JOIN activity_context c USING(id)
                     WHERE r.reminder_id=?1 AND r.conversation=?2 AND r.client=?3
                     AND a.stamp>=?4 AND (a.seen=0 OR ?7)
                     AND coalesce(json_extract(c.document,'$.silent'),0)=0
                     AND ((a.message=?5 AND r.detail=?6) OR ?7))",
-                params![
-                    preset,
-                    conv,
-                    client,
-                    now - 120_000,
-                    message,
-                    text(v, "detail"),
-                    following
-                ],
-                |r| r.get::<_, bool>(0),
-            )?
+                    params![
+                        preset,
+                        conv,
+                        client,
+                        now - 120_000,
+                        message,
+                        text(v, "detail"),
+                        following
+                    ],
+                    |r| r.get::<_, bool>(0),
+                )?
         {
             if let Some(key) = &key {
                 tx.execute(
@@ -476,8 +497,11 @@ impl Store {
         } else {
             (None, false, false)
         };
-        let send_phone = !silent && definition["toPhone"] != false && v["alertPhone"] != false;
-        let silent = silent || recent_alert;
+        let send_phone = !silent
+            && repeat != Repeat::QuietUpdate
+            && definition["toPhone"] != false
+            && v["alertPhone"] != false;
+        let silent = silent || recent_alert || repeat == Repeat::QuietUpdate;
         // Keep each event and its target immutable. A queued desktop or phone
         // notification must always refer to the message that triggered it.
         let id = super::activity_policy::next_id(&tx)?;

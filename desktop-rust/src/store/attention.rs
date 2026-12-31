@@ -27,6 +27,7 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
     );
     CREATE TRIGGER IF NOT EXISTS tray_snoozed AFTER UPDATE OF wake ON attention_state
     WHEN NEW.wake>0 BEGIN DELETE FROM tray_acknowledged WHERE id=NEW.id; END;
+    CREATE INDEX IF NOT EXISTS attention_request ON attention_state(request) WHERE request<>'';
     CREATE INDEX IF NOT EXISTS attention_wake ON attention_state(wake) WHERE wake>0;
     CREATE INDEX IF NOT EXISTS attention_holds ON attention_state(hold_until) WHERE hold_until>0;
     CREATE INDEX IF NOT EXISTS attention_closed ON attention_state(resolved DESC) WHERE resolved>0;
@@ -114,6 +115,103 @@ impl Request {
         }
     }
 }
+#[derive(PartialEq, Eq)]
+pub(super) enum Repeat {
+    New,
+    Duplicate,
+    QuietUpdate,
+}
+
+impl Request {
+    pub(super) fn already_answered(&self, client: &str, conv: &str, created: Option<i64>) -> bool {
+        !self.approval
+            && client == "codex"
+            && conv.len() == 36
+            && created.is_some_and(|time| observer::answered(conv, time))
+    }
+
+    // When a tool call ID is reused in a later turn, an identical delivery
+    // token must not hide the new decision. Transports may also redeliver
+    // the same call with a different token or newer timestamp.
+    pub(super) fn identity(&self, client: &str, conv: &str) -> Option<String> {
+        (!self.request.is_empty() && !self.turn.is_empty()).then(|| {
+            crate::bridge::content_version(&(
+                "attention-v1",
+                client,
+                conv,
+                &self.turn,
+                self.approval,
+                &self.request,
+            ))
+        })
+    }
+
+    pub(super) fn identified(&self) -> bool {
+        !self.request.is_empty() || !self.turn.is_empty()
+    }
+
+    // Stable request IDs survive retries through different transports. Only
+    // compare free-form prompts when neither side has a stronger request ID.
+    pub(super) fn repeat(
+        &self,
+        db: &Connection,
+        client: &str,
+        conv: &str,
+        message: &str,
+        detail: &str,
+        grouped: bool,
+    ) -> Result<Repeat> {
+        let now = Utc::now().timestamp_millis();
+        if !self.request.is_empty() {
+            let category = if self.approval {
+                "approval"
+            } else {
+                "question"
+            };
+            let known: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM attention_state s JOIN reminder_events r USING(id)
+                 WHERE s.request<>'' AND s.request=?1 AND s.category=?2
+                 AND r.client=?3 AND r.conversation=?4 AND r.reminder_id='attention'
+                 AND (s.turn=?5 OR s.turn='' OR ?5='')
+                 AND (s.resolved=0 OR s.resolved>?6))",
+                params![
+                    self.request,
+                    category,
+                    client,
+                    conv,
+                    self.turn,
+                    now - 86_400_000
+                ],
+                |row| row.get(0),
+            )?;
+            return Ok(if known {
+                Repeat::Duplicate
+            } else {
+                Repeat::New
+            });
+        }
+        if !grouped || self.approval {
+            return Ok(Repeat::New);
+        }
+        // A second wording of the same pending question stays in history.
+        // Only a known shared turn can silence a different message.
+        let same: Option<bool> = db.query_row(
+            "SELECT max(a.message=?4 AND r.detail=?5)
+             FROM attention_state s JOIN reminder_events r USING(id) JOIN activity a USING(id)
+             WHERE r.client=?1 AND r.conversation=?2 AND r.reminder_id='attention'
+             AND s.category='question' AND s.request='' AND s.turn=?3
+             AND a.seen=0 AND s.resolved=0 AND (?3<>'' OR a.stamp>=?6)",
+            params![client, conv, self.turn, message, detail, now - 120_000],
+            |row| row.get(0),
+        )?;
+        Ok(match same {
+            Some(true) => Repeat::Duplicate,
+            Some(false) if !self.turn.is_empty() => Repeat::QuietUpdate,
+            _ => Repeat::New,
+        })
+    }
+}
+
 pub(super) fn record(db: &Connection, id: i64, preset: &str, r: &Request) -> Result<()> {
     let category = if preset != "attention" {
         "named"
@@ -396,6 +494,66 @@ mod tests {
     fn example(conv: &str, key: &str, kind: &str, time: i64) -> Value {
         json!({"source":"Codex","conversationId":conv,"kind":"attention","requestKind":kind,
         "deliveryId":key,"requestId":key,"turnId":key,"message":"Please choose","createdAt":chrono::DateTime::from_timestamp_millis(time)})
+    }
+
+    #[test]
+    fn request_identity_outlives_delivery_retries_and_replies() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let t = Utc::now().timestamp_millis() - 1000;
+        let s = Store::open(dir.path(), false)?;
+        for kind in ["question", "approval"] {
+            let first = example("alpha", kind, kind, t);
+            assert!(s.notify(&first)?.unwrap().alert_desktop);
+            let mut retry = first.clone();
+            retry["deliveryId"] = json!(format!("hook-{kind}"));
+            retry["message"] = json!("Updated prompt");
+            assert!(s.notify(&retry)?.is_none());
+            let phase = if kind == "question" {
+                "continued"
+            } else {
+                "resolved"
+            };
+            let receipt = json!({"source":"Codex","conversationId":"alpha","phase":phase,
+                "requestId":kind,"turnId":kind,"createdAt":chrono::DateTime::from_timestamp_millis(t+20)});
+            assert_eq!(s.conversation_progress(&receipt)?.0["affectedCount"], 1);
+            retry["createdAt"] = json!(Utc::now());
+            retry["deliveryId"] = json!(format!("later-{kind}"));
+            assert!(Store::open(dir.path(), false)?.notify(&retry)?.is_none());
+            retry["conversationId"] = json!("beta");
+            assert!(s.notify(&retry)?.unwrap().alert_desktop);
+            retry["conversationId"] = json!("alpha");
+            retry["turnId"] = json!("next-turn");
+            assert!(s.notify(&retry)?.unwrap().alert_desktop);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_question_retries_do_not_hide_independent_decisions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let s = Store::open(dir.path(), false)?;
+        let mut v = json!({"source":"Codex","conversationId":"abc","kind":"attention",
+            "requestKind":"question","message":"Choose folder","deliveryId":"mcp","turnId":"T"});
+        assert!(s.notify(&v)?.unwrap().alert_desktop);
+        v["deliveryId"] = json!("hook");
+        assert!(s.notify(&v)?.is_none());
+        v["deliveryId"] = json!("next");
+        v["message"] = json!("Still waiting for a choice");
+        assert!(!s.notify(&v)?.unwrap().alert_desktop);
+        v["requestId"] = json!("new-request");
+        v["deliveryId"] = json!("new-request");
+        assert!(s.notify(&v)?.unwrap().alert_desktop);
+        v["deliveryId"] = Value::Null;
+        v["requestId"] = json!("grant");
+        v["requestKind"] = json!("approval");
+        assert!(s.notify(&v)?.unwrap().alert_desktop);
+        v["requestId"] = json!("grant2");
+        assert!(s.notify(&v)?.unwrap().alert_desktop);
+        v["requestId"] = Value::Null;
+        v["requestKind"] = json!("question");
+        v["turnId"] = json!("T2");
+        assert!(s.notify(&v)?.unwrap().alert_desktop);
+        Ok(())
     }
 
     #[test]

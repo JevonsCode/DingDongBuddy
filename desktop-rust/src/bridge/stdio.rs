@@ -17,6 +17,12 @@ fn notify_tool(mut definition: Value) -> Value {
     definition["inputSchema"]["properties"]["notificationKind"]["description"] = json!(
         "默认 attention，表示需要用户操作。普通任务完成由客户端回调记录，手动上报完成请明确传 completion。"
     );
+    let fields = &mut definition["inputSchema"]["properties"];
+    fields["requestId"]["description"] =
+        json!("客户端提供的原请求标识。重投时保持不变，不能用本次投递号代替。");
+    fields["turnId"]["description"] = json!("客户端提供的原会话轮次标识。没有可靠标识时省略。");
+    fields["requestKind"]["description"] = json!("普通提问使用 question，操作授权使用 approval。");
+    fields["createdAt"]["description"] = json!("原事件的 RFC 3339 时间，重投时沿用原值。");
     definition["inputSchema"]["properties"]["conversationTarget"] = json!({
         "type": "object",
         "description": "仅传入客户端提供的准确绑定。不清楚时省略。",
@@ -107,6 +113,9 @@ fn tools() -> Vec<Value> {
                 ("reminderId", "string"),
                 ("kind", "string"),
                 ("notificationKind", "string"),
+                ("turnId", "string"),
+                ("requestId", "string"),
+                ("requestKind", "string"),
                 ("deliveryId", "string"),
                 ("createdAt", "string"),
                 ("sound", "string"),
@@ -152,6 +161,29 @@ fn tools() -> Vec<Value> {
             &[],
         ),
     ]
+}
+
+#[cfg(test)]
+#[test]
+fn notifications_expose_correlation_fields_to_mcp_callers() {
+    let tools = tools();
+    let notify = tools
+        .iter()
+        .find(|item| item["name"] == "dingdong_notify")
+        .unwrap();
+    for name in [
+        "conversationId",
+        "turnId",
+        "requestId",
+        "requestKind",
+        "deliveryId",
+        "createdAt",
+    ] {
+        assert_eq!(
+            notify["inputSchema"]["properties"][name]["type"], "string",
+            "{name}"
+        );
+    }
 }
 pub(crate) fn request(
     profile: &Path,
