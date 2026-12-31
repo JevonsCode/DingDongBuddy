@@ -2,7 +2,7 @@ name: Rust desktop Beta candidate
 
 on:
   push:
-    branches: [JVS/dingdong-rust-beta2-rc2]
+    branches: [JVS-A/dingdong-mac-beta3]
 
 permissions:
   contents: read
