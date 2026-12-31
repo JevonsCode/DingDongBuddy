@@ -29,6 +29,29 @@ enum Step {
 
 const DEADLINE: Duration = Duration::from_millis(700);
 
+// The first AX request to an editor can take tens of milliseconds. Give just
+// that read a bounded cold start budget, then keep paste checks responsive.
+fn capture_focused_window<T>(
+    shortcut: bool,
+    mut set_timeout: impl FnMut(Duration) -> bool,
+    read: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    const QUICK: Duration = Duration::from_millis(15);
+    let initial = if shortcut {
+        Duration::from_millis(100)
+    } else {
+        QUICK
+    };
+    if !set_timeout(initial) {
+        return None;
+    }
+    let window = read()?;
+    if shortcut && !set_timeout(QUICK) {
+        return None;
+    }
+    Some(window)
+}
+
 fn decide(
     stage: Stage,
     foreground: Foreground,
@@ -203,15 +226,19 @@ mod native {
             }
             // SAFETY: The PID is an existing external application. Keep the
             // timeout local to our own AX reference, never system-wide.
-            let access = unsafe {
-                let handle = Owned(NonNull::new(AXUIElementCreateApplication(pid))?);
-                if AXUIElementSetMessagingTimeout(handle.0.as_ptr(), 0.015) != 0 {
+            let access = unsafe { Owned(NonNull::new(AXUIElementCreateApplication(pid))?) };
+            let window = super::capture_focused_window(
+                bounds.is_some(),
+                // SAFETY: access owns this live application reference for both calls.
+                |timeout| unsafe {
+                    AXUIElementSetMessagingTimeout(access.0.as_ptr(), timeout.as_secs_f32()) == 0
+                },
+                || focused_attribute(&access, "AXFocusedWindow"),
+            )?;
+            if let Some(bounds) = bounds {
+                if !app.isActive() || frontmost().as_deref() != Some(&*app) {
                     return None;
                 }
-                handle
-            };
-            let window = focused_attribute(&access, "AXFocusedWindow")?;
-            if let Some(bounds) = bounds {
                 *bounds = window_bounds(&window);
             }
             if !permitted() {
@@ -432,6 +459,40 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::{DEADLINE, Duration, Foreground::*, Stage::*, Step::*, decide};
+
+    #[test]
+    fn cold_editor_window_is_found_before_falling_back_to_the_pointer() {
+        let budget = std::cell::Cell::new(Duration::ZERO);
+        let read = || (budget.get() >= Duration::from_millis(29)).then_some("editor");
+        let set = |timeout| {
+            budget.set(timeout);
+            true
+        };
+        assert_eq!(
+            super::capture_focused_window(true, set, read),
+            Some("editor")
+        );
+        assert_eq!(budget.get(), Duration::from_millis(15));
+        assert_eq!(super::capture_focused_window(false, set, read), None);
+    }
+
+    #[test]
+    fn unavailable_window_or_timeout_does_not_bind_a_paste_target() {
+        assert_eq!(
+            super::capture_focused_window::<()>(true, |_| false, || panic!("no timeout")),
+            None
+        );
+        assert_eq!(
+            super::capture_focused_window::<()>(true, |_| true, || None),
+            None
+        );
+        let mut calls = 0;
+        let set = |_| {
+            calls += 1;
+            calls == 1
+        };
+        assert_eq!(super::capture_focused_window(true, set, || Some(())), None);
+    }
 
     #[test]
     fn waits_for_modifiers_and_asynchronous_activation() {
