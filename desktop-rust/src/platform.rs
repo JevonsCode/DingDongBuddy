@@ -4,6 +4,14 @@ mod tray_menu;
 #[cfg(not(target_os = "macos"))]
 use gpui::Window;
 pub(crate) use tray_menu::Monitoring;
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TrayIdle {
+    #[default]
+    Awake,
+    Resting,
+    Sleeping,
+}
 #[derive(Debug)]
 pub enum Event {
     Toggle,
@@ -52,6 +60,7 @@ mod imp {
     mod icons;
     mod paste;
     use super::*;
+    pub(crate) use attention::set_tray_idle;
     pub use attention::{
         dismiss_activity, pending_undo_id, set_card_dark, set_tray_state, snoozed_activity,
     };
@@ -168,6 +177,7 @@ mod imp {
         unsafe { IsWindowVisible(hwnd(w)) != 0 && IsIconic(hwnd(w)) == 0 }
     }
     thread_local! {
+        static PANEL_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static INTERRUPTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
     unsafe extern "system" fn observe_panel(
@@ -178,12 +188,24 @@ mod imp {
         id: usize,
         _: usize,
     ) -> LRESULT {
-        // SWP_HIDEWINDOW can bypass WM_SHOWWINDOW. Read the resulting
-        // visibility instead of dereferencing a message payload.
-        if msg == WM_CLOSE
+        // SWP_HIDEWINDOW can bypass WM_SHOWWINDOW. Only a transition to
+        // hidden counts, not a layout change while waiting for activation.
+        // Only the main workspace calls watch_panel. Other windows never
+        // receive this subclass, even when sharing its event thread.
+        if msg == WM_SHOWWINDOW {
+            PANEL_SHOWN.set(wp != 0);
+        }
+        let hidden = if msg == WM_WINDOWPOSCHANGED {
+            // SAFETY: this callback runs on the thread owning this HWND.
+            let visible = unsafe { IsWindowVisible(h) != 0 };
+            PANEL_SHOWN.replace(visible) && !visible
+        } else {
+            false
+        };
+        if hidden
+            || msg == WM_CLOSE
             || (msg == WM_SHOWWINDOW && wp == 0)
             || (msg == WM_SIZE && wp == SIZE_MINIMIZED as usize)
-            || (msg == WM_WINDOWPOSCHANGED && unsafe { IsWindowVisible(h) == 0 })
         {
             INTERRUPTIONS.set(INTERRUPTIONS.get().wrapping_add(1));
         }
@@ -198,7 +220,11 @@ mod imp {
     pub fn watch_panel(w: &Window) -> Option<u64> {
         // SAFETY: on the owning thread, repeated registrations with the
         // same callback/id update one entry. Never acknowledge on failure.
-        let installed = unsafe { SetWindowSubclass(hwnd(w), Some(observe_panel), 1, 0) };
+        let installed = unsafe {
+            let h = hwnd(w);
+            PANEL_SHOWN.set(IsWindowVisible(h) != 0);
+            SetWindowSubclass(h, Some(observe_panel), 1, 0)
+        };
         (installed != 0).then(panel_epoch)
     }
     pub fn panel_epoch() -> u64 {
@@ -378,6 +404,15 @@ mod imp {
         }
         let (ready, rx) = std::sync::mpsc::sync_channel(1);
         thread::spawn(move || unsafe {
+            // Keep Explorer's physical icon coordinates and the native popup
+            // in the same space. This thread owns only the tray and alerts.
+            use windows_sys::Win32::UI::HiDpi::{
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+            };
+            if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_null() {
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+            }
             let instance = GetModuleHandleW(null());
             let name = wide("DingDong.PureRust.Tray");
             let wc = WNDCLASSW {
@@ -507,7 +542,11 @@ mod imp {
                     0
                 }
                 WM_CLIPBOARDUPDATE => {
-                    post(Event::Changed);
+                    if EVENTS.get().is_some_and(|(_, monitoring, mode)| {
+                        monitoring.get() && mode.modules().clipboard
+                    }) {
+                        post(Event::Changed);
+                    }
                     0
                 }
                 TRAY if w > 1 => {
@@ -532,11 +571,11 @@ mod imp {
                     0
                 }
                 TRAY if l as u32 == WM_RBUTTONUP => {
-                    let (monitoring, only) = EVENTS
+                    let (monitoring, modules) = EVENTS
                         .get()
-                        .map(|(_, monitor, mode)| (monitor.get(), mode.get()))
+                        .map(|(_, monitor, mode)| (monitor.get(), mode.modules()))
                         .unwrap_or_default();
-                    let items = tray_menu::mode_entries(monitoring, only);
+                    let items = tray_menu::mode_entries(monitoring, modules);
                     let menu = build_tray_menu(&items);
                     if menu.is_null() {
                         return 0;
@@ -568,6 +607,8 @@ mod imp {
         }
     }
 }
+#[cfg(windows)]
+pub(crate) use imp::set_tray_idle;
 #[cfg(windows)]
 pub use imp::{
     PasteAttempt, deliver, dismiss_activity, hide, hwnd, motion_enabled, panel_epoch,

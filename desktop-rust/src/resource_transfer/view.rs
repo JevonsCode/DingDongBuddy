@@ -1,40 +1,51 @@
+mod bundled;
+mod receipts;
 mod sharing;
 use super::{
     files,
     format::Candidate,
     persist::{self, Outcome, Prepared, Receipt},
+    selection::Selection,
 };
+use crate::locale::{message, ui};
 use crate::{
     design::{Appearance, Palette, button, check_mark, column, kind_name, label, row},
     store::Store,
 };
 use anyhow::{Context as _, Result};
 use gpui::{prelude::*, *};
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 #[derive(Clone)]
 pub(crate) enum TransferAction {
+    Bundled,
     ImportFile,
     ImportLink,
     Inbox,
     Send(Vec<String>, Entity<crate::device_panel::DeviceModel>),
-    Export(Option<Vec<String>>),
+    PreparingExport,
+    Export(Vec<String>),
     History,
 }
 pub(crate) enum TransferEvent {
-    Done { changed: bool },
+    Done,
+    Exported(usize),
+    Imported,
+    ImportNotice(&'static str),
 }
 pub(crate) struct TransferView {
     dir: PathBuf,
     appearance: Appearance,
     action: TransferAction,
+    manager_focus: FocusHandle,
     busy: bool,
     notice: String,
     items: Arc<Vec<Candidate>>,
     outcomes: Vec<Outcome>,
-    selected: HashSet<String>,
+    selected: Selection,
     plan: Option<Arc<Prepared>>,
     receipt: Option<Receipt>,
+    bundled: Option<crate::bridge::library_api::bundled::Added>,
     history: Option<Vec<Receipt>>,
     opened: bool,
     link: Option<Entity<gpui_component::input::InputState>>,
@@ -44,18 +55,25 @@ pub(crate) struct TransferView {
 }
 impl EventEmitter<TransferEvent> for TransferView {}
 impl TransferView {
-    pub(crate) fn new(dir: PathBuf, appearance: Appearance, action: TransferAction) -> Self {
+    pub(crate) fn new(
+        dir: PathBuf,
+        appearance: Appearance,
+        action: TransferAction,
+        manager_focus: FocusHandle,
+    ) -> Self {
         Self {
             dir,
             appearance,
             action,
+            manager_focus,
             busy: false,
             notice: String::new(),
             items: Default::default(),
             outcomes: Vec::new(),
-            selected: HashSet::new(),
+            selected: Selection::default(),
             plan: None,
             receipt: None,
+            bundled: None,
             history: None,
             opened: false,
             link: None,
@@ -67,7 +85,20 @@ impl TransferView {
     fn importing(&self) -> bool {
         matches!(self.action, TransferAction::ImportFile)
     }
-    pub(crate) fn choose_import_file(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn open_picker(&mut self, cx: &mut Context<Self>) {
+        match self.action {
+            TransferAction::ImportFile => self.choose_import_file(cx),
+            TransferAction::Export(_) => self.export(cx),
+            _ => {}
+        }
+    }
+    pub(crate) fn export_selection(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        if matches!(self.action, TransferAction::PreparingExport) {
+            self.action = TransferAction::Export(ids);
+            self.export(cx);
+        }
+    }
+    fn choose_import_file(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -75,7 +106,7 @@ impl TransferView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择资源包 JSON".into()),
+            prompt: Some(crate::locale::ui("选择资源包 JSON").into()),
         });
         let dir = self.dir.clone();
         self.busy = true;
@@ -89,7 +120,12 @@ impl TransferView {
                             let path = paths.first().context("请选择一个 JSON 文件")?;
                             let items = files::read_file(path)?;
                             let matches = persist::inspect(&Store::reader(&dir)?, &items)?;
-                            Ok(Some((items, matches)))
+                            let source = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or_default()
+                                .to_owned();
+                            Ok(Some((items, matches, source)))
                         })
                         .await
                 }
@@ -99,13 +135,15 @@ impl TransferView {
             let _ = this.update(c, |s, c| {
                 s.busy = false;
                 match result {
-                    Ok(Some((items, states))) => {
-                        s.selected = items.iter().map(|item| item.id().to_owned()).collect();
+                    Ok(Some((items, states, source))) => {
+                        s.origin = ("file".into(), source);
+                        s.selected = Selection::new(&items, true);
                         s.items = Arc::new(items);
                         s.outcomes = states;
                         s.plan = None;
                         s.opened = true;
                     }
+                    Ok(None) if !s.opened => s.close(c),
                     Ok(None) => (),
                     Err(e) => s.notice = e.to_string(),
                 };
@@ -115,7 +153,7 @@ impl TransferView {
         .detach();
     }
     fn prepare(&mut self, cx: &mut Context<Self>) {
-        if self.busy || self.selected.is_empty() {
+        if self.busy || self.selected.count == 0 {
             return;
         }
         let all = self.items.clone();
@@ -125,11 +163,7 @@ impl TransferView {
         self.notice.clear();
         cx.notify();
         let job = cx.background_executor().spawn(async move {
-            let selected = all
-                .iter()
-                .filter(|i| choices.contains(i.id()))
-                .cloned()
-                .collect();
+            let selected = choices.collect(&all);
             persist::prepare(&Store::reader(&dir)?, selected, files::fetch_online)
         });
         cx.spawn(async move |this, c| {
@@ -157,6 +191,9 @@ impl TransferView {
         self.notice.clear();
         cx.notify();
         let (kind, source) = self.origin.clone();
+        // A confirmed import completes even if the user navigates back while
+        // the transaction is running. Keep its change notification alive.
+        let keep_alive = cx.entity();
         let job = cx.background_executor().spawn(async move {
             persist::commit_from(&Store::open(&dir, false)?, &plan, &kind, &source)
         });
@@ -166,16 +203,30 @@ impl TransferView {
                 s.busy = false;
                 match result {
                     Ok(receipt) => {
+                        if receipt.imported > 0 {
+                            c.emit(TransferEvent::Imported);
+                        }
+                        if receipt.history_unavailable {
+                            c.emit(TransferEvent::ImportNotice(
+                                "原导入历史无法读取，本次结果未记入历史。",
+                            ));
+                        }
                         s.receipt = Some(receipt);
                         s.plan = None;
                         s.items = Default::default();
-                        s.selected.clear();
+                        s.selected = Selection::default();
                         s.outcomes.clear();
                     }
-                    Err(e) => s.notice = e.to_string(),
+                    Err(e) => {
+                        s.notice = e.to_string();
+                        c.emit(TransferEvent::ImportNotice(
+                            "资源导入失败，未保存本次更改。请重试。",
+                        ));
+                    }
                 };
                 c.notify();
             });
+            drop(keep_alive);
         })
         .detach();
     }
@@ -198,7 +249,7 @@ impl TransferView {
                 Ok(Ok(Some(path))) => {
                     c.background_executor()
                         .spawn(async move {
-                            files::export(&Store::reader(&dir)?, ids.as_deref(), &path).map(Some)
+                            files::export(&Store::reader(&dir)?, Some(&ids), &path).map(Some)
                         })
                         .await
                 }
@@ -208,8 +259,8 @@ impl TransferView {
             let _ = this.update(c, |s, c| {
                 s.busy = false;
                 match result {
-                    Ok(Some(n)) => s.notice = format!("已导出 {n} 项资源"),
-                    Ok(None) => (),
+                    Ok(Some(n)) => c.emit(TransferEvent::Exported(n)),
+                    Ok(None) => s.close(c),
                     Err(e) => s.notice = e.to_string(),
                 };
                 c.notify();
@@ -255,25 +306,28 @@ impl TransferView {
                         } else {
                             (s.items.get(ix)?, *s.outcomes.get(ix)?)
                         };
-                        let mut caption = match outcome {
-                            Outcome::New => "新增",
+                        let mut caption = ui(match outcome {
+                            Outcome::New if reviewing => "待导入",
+                            Outcome::New => "待复核",
+                            Outcome::Duplicate if !reviewing => "可能重复，复核时确认",
+                            Outcome::Conflict if !reviewing => "可能冲突，复核时确认",
                             Outcome::Duplicate => "重复，跳过",
                             Outcome::Conflict => "同 ID 内容冲突，保留本地",
                             Outcome::Online => "在线资源",
-                        }
+                        })
                         .to_owned();
-                        if item.review {
-                            caption.push_str(" · 导入后停用，需复核规则");
+                        if item.review && (!reviewing || outcome == Outcome::New) {
+                            caption.push_str(" · ");
+                            caption.push_str(ui("导入后停用，需复核规则"));
                         }
                         if let Some(link) = &item.link {
                             let domain = url::Url::parse(link)
                                 .ok()
                                 .and_then(|u| u.host_str().map(str::to_owned))
-                                .unwrap_or_else(|| "无效地址".into());
+                                .unwrap_or_else(|| ui("无效地址").into());
                             caption += &format!(" · {domain}");
                         }
-                        let id = item.id().to_owned();
-                        let selected = s.selected.contains(&id);
+                        let selected = s.selected.contains(ix);
                         let tone = if outcome == Outcome::Conflict {
                             p.danger
                         } else {
@@ -281,35 +335,42 @@ impl TransferView {
                         };
                         let mut line = row()
                             .id(("transfer-item", ix))
-                            .h(px(51.))
+                            .h(px(61.))
+                            .border_b_1()
+                            .border_color(rgb(p.divider))
                             .w_full()
                             .px(px(5.))
                             .gap(px(8.))
                             .when(!reviewing, |r| r.child(check_mark(selected, p)))
+                            .child(crate::design::kind_tile(item.kind(), p, 32.))
                             .child(
                                 column()
                                     .min_w_0()
                                     .flex_1()
                                     .child(
-                                        label(
-                                            format!(
-                                                "{} · {}",
-                                                item.title(),
-                                                kind_name(item.kind())
+                                        row()
+                                            .w_full()
+                                            .gap(px(8.))
+                                            .child(
+                                                label(item.title().to_owned(), 14., p.ink)
+                                                    .min_w_0()
+                                                    .line_clamp(1)
+                                                    .text_ellipsis()
+                                                    .font_weight(FontWeight::MEDIUM),
+                                            )
+                                            .child(
+                                                label(kind_name(item.kind()), 11., p.sub)
+                                                    .flex_shrink_0(),
                                             ),
-                                            13.,
-                                            p.ink,
-                                        )
-                                        .truncate(),
                                     )
-                                    .child(label(caption, 11., tone).truncate()),
+                                    .child(label(caption, 12., tone).line_clamp(1).text_ellipsis()),
                             );
                         if !reviewing {
                             line = line
                                 .cursor_pointer()
                                 .on_click(c.listener(move |s, _, _, c| {
-                                    if !s.busy && !s.selected.remove(&id) {
-                                        s.selected.insert(id.clone());
+                                    if !s.busy && s.plan.is_none() {
+                                        s.selected.toggle(&s.items, ix);
                                     }
                                     c.notify();
                                 }));
@@ -324,18 +385,8 @@ impl TransferView {
         .into_any_element()
     }
     fn close(&self, cx: &mut Context<Self>) {
-        cx.emit(TransferEvent::Done {
-            changed: self.receipt.as_ref().is_some_and(|r| r.imported > 0),
-        });
+        cx.emit(TransferEvent::Done);
     }
-}
-fn summary(receipt: &Receipt) -> String {
-    format!(
-        "新增 {} 项 · 重复 {} 项 · 冲突 {} 项",
-        receipt.imported,
-        receipt.duplicates.len(),
-        receipt.conflicts.len()
-    )
 }
 impl Render for TransferView {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -345,11 +396,12 @@ impl Render for TransferView {
             self.load_history(cx);
         }
         let name = match self.action {
+            TransferAction::Bundled => "补回内置资源",
             TransferAction::ImportFile => "导入资源包",
             TransferAction::Inbox => "收到的资源包",
             TransferAction::ImportLink => "从链接导入",
             TransferAction::Send(..) => "发送到电脑",
-            TransferAction::Export(_) => "导出资源包",
+            TransferAction::PreparingExport | TransferAction::Export(_) => "导出资源包",
             TransferAction::History => "导入历史",
         };
         let mut view =
@@ -371,14 +423,28 @@ impl Render for TransferView {
                         ))
                     },
                 ));
-        if self.busy {
+        if self.busy || matches!(self.action, TransferAction::PreparingExport) {
+            // The clicked button is removed during asynchronous work. Keep
+            // Escape routed to the manager instead of a detached tab stop.
+            w.focus(&self.manager_focus);
             return view.child(label("正在处理…", 12., p.sub));
+        }
+        if matches!(self.action, TransferAction::Bundled) {
+            return view.child(self.bundled_card(p, cx));
         }
         if !self.notice.is_empty() {
             view = view.child(label(self.notice.clone(), 12., p.ink));
         }
         if let Some(receipt) = &self.receipt {
-            return view.child(label(summary(receipt), 14., p.ink));
+            return view
+                .child(receipt.card(p))
+                .when(receipt.history_unavailable, |v| {
+                    v.child(label(
+                        "原导入历史无法读取，本次结果未记入历史。",
+                        12.,
+                        p.danger,
+                    ))
+                });
         }
         if matches!(self.action, TransferAction::Send(..)) {
             return if self.opened {
@@ -393,11 +459,8 @@ impl Render for TransferView {
         if matches!(self.action, TransferAction::Inbox) && !self.opened {
             return view.child(self.inbox_list(p, cx));
         }
-        if matches!(self.action, TransferAction::Export(_)) {
-            let description = match &self.action {
-                TransferAction::Export(Some(ids)) => format!("已选择 {} 项资源", ids.len()),
-                _ => "导出当前资源列表".to_owned(),
-            };
+        if let TransferAction::Export(ids) = &self.action {
+            let description = message("已选 {count} 项", &[("count", &ids.len().to_string())]);
             return view
                 .child(label(description, 13., p.sub))
                 .child(label(
@@ -414,30 +477,7 @@ impl Render for TransferView {
                 ));
         }
         if matches!(self.action, TransferAction::History) {
-            let mut history = column()
-                .id("transfer-history")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .gap(px(6.));
-            if let Some(rows) = &self.history {
-                if rows.is_empty() {
-                    history = history.child(label("暂无导入记录", 13., p.sub));
-                }
-                for entry in rows {
-                    history = history.child(
-                        column()
-                            .gap(px(3.))
-                            .child(label(
-                                format!("{} · {}", entry.source_label(), entry.at),
-                                11.,
-                                p.sub,
-                            ))
-                            .child(label(summary(entry), 13., p.ink)),
-                    );
-                }
-            }
-            return view.child(history);
+            return view.child(self.history_list(p));
         }
         if self.importing() && !self.opened {
             return view.child(button(
@@ -449,21 +489,9 @@ impl Render for TransferView {
             ));
         }
         if let Some(plan) = &self.plan {
-            let mut counts = [0; 3];
-            for (_, out) in &plan.rows {
-                match out {
-                    Outcome::New => counts[0] += 1,
-                    Outcome::Duplicate => counts[1] += 1,
-                    Outcome::Conflict => counts[2] += 1,
-                    _ => (),
-                }
-            }
             view = view
                 .child(label(
-                    format!(
-                        "新增 {} 项 · 重复 {} 项 · 冲突 {} 项",
-                        counts[0], counts[1], counts[2]
-                    ),
+                    receipts::counts(plan.new_count, plan.duplicates, plan.conflicts),
                     13.,
                     p.sub,
                 ))
@@ -477,7 +505,8 @@ impl Render for TransferView {
                                 "调整选择",
                                 false,
                                 p,
-                                cx.listener(|s, _, _, c| {
+                                cx.listener(|s, _, w, c| {
+                                    w.focus(&s.manager_focus);
                                     s.plan = None;
                                     s.notice.clear();
                                     c.notify();
@@ -501,7 +530,7 @@ impl Render for TransferView {
                     false,
                     p,
                     cx.listener(|s, _, _, c| {
-                        s.selected = s.items.iter().map(|i| i.id().to_owned()).collect();
+                        s.selected = Selection::new(&s.items, true);
                         c.notify();
                     }),
                 ))
@@ -511,7 +540,7 @@ impl Render for TransferView {
                     false,
                     p,
                     cx.listener(|s, _, _, c| {
-                        s.selected.clear();
+                        s.selected = Selection::new(&s.items, false);
                         c.notify();
                     }),
                 ))
@@ -525,11 +554,7 @@ impl Render for TransferView {
                     ))
                 });
             view = view.child(switches).child(self.choices(p, cx));
-            let online = self
-                .items
-                .iter()
-                .any(|i| i.link.is_some() && self.selected.contains(i.id()));
-            let next = if online {
+            let next = if self.selected.online > 0 {
                 "获取所选在线正文并复核"
             } else {
                 "复核所选资源"
@@ -538,11 +563,14 @@ impl Render for TransferView {
                 row()
                     .gap(px(8.))
                     .child(label(
-                        format!("已选 {} 项", self.selected.len()),
+                        message(
+                            "已选 {count} 项",
+                            &[("count", &self.selected.count.to_string())],
+                        ),
                         12.,
                         p.sub,
                     ))
-                    .when(!self.selected.is_empty(), |r| {
+                    .when(self.selected.count > 0, |r| {
                         r.child(button(
                             "transfer-review",
                             next,

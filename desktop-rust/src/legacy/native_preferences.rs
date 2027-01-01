@@ -74,6 +74,34 @@ mod tests {
     }
 
     #[test]
+    fn voice_and_subagent_preferences_import_without_overwriting_local_choices() -> Result<()> {
+        use crate::store::reminders::sources::{SUBAGENTS, Sources, VOICE};
+        let old = tempdir()?;
+        let target = tempdir()?;
+        let store = Store::open(target.path(), false)?;
+        let file = old.path().join(DOMAIN);
+        let prefs = json!({"flutter.dingdong.agentActivity.notifyCodexVoice":true,
+            "flutter.dingdong.agentActivity.notifySubagents":true});
+        let mut bytes = Vec::new();
+        plist::to_writer_binary(&mut bytes, &prefs)?;
+        fs::write(&file, bytes)?;
+        store.set_setting(SUBAGENTS, "false")?;
+        let original = run(&store, old.path(), Some(&file))?;
+        assert_eq!(original.presentation_count, 1);
+        assert_eq!(
+            Sources::read(&store.db)?,
+            Sources {
+                voice: true,
+                subagents: false
+            }
+        );
+        store.set_setting(VOICE, "false")?;
+        assert_eq!(run(&store, old.path(), Some(&file))?.presentation_count, 0);
+        assert_eq!(Sources::read(&store.db)?, Sources::default());
+        Ok(())
+    }
+
+    #[test]
     fn xml_and_binary_without_json_import_only_allowed_fields_and_respect_deletions() -> Result<()>
     {
         for binary in [false, true] {

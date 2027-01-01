@@ -11,6 +11,13 @@ CREATE TABLE IF NOT EXISTS resource_policy(
  template INTEGER NOT NULL, policy TEXT NOT NULL, title_key TEXT NOT NULL,skill_name TEXT NOT NULL,skill_description TEXT NOT NULL,version TEXT NOT NULL,
  FOREIGN KEY(section,id) REFERENCES items(section,id) ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS resource_activation ON resource_policy(activation,template,id);
+CREATE INDEX IF NOT EXISTS resource_skill_name ON resource_policy(skill_name COLLATE NOCASE,id) WHERE skill_name<>'';
+CREATE INDEX IF NOT EXISTS resource_native_routes ON resource_policy(id)
+ WHERE json_extract(policy,'$.modes')<>'{}';
+CREATE TABLE IF NOT EXISTS skill_text_history(
+ id TEXT PRIMARY KEY,section TEXT NOT NULL DEFAULT 'library' CHECK(section='library'),
+ token TEXT NOT NULL DEFAULT (hex(randomblob(16))),history TEXT NOT NULL,
+ FOREIGN KEY(section,id) REFERENCES items(section,id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS managed_skill_heads(
  id TEXT PRIMARY KEY,section TEXT NOT NULL DEFAULT 'library' CHECK(section='library'),digest TEXT NOT NULL,bindings TEXT NOT NULL,
  FOREIGN KEY(section,id) REFERENCES items(section,id) ON DELETE CASCADE);
@@ -27,6 +34,9 @@ CREATE TABLE IF NOT EXISTS resource_scope_labels(
  id TEXT NOT NULL REFERENCES resource_policy(id) ON DELETE CASCADE,dimension TEXT NOT NULL,value TEXT NOT NULL,
  PRIMARY KEY(id,dimension,value)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS scope_resources ON resource_scope_labels(dimension,value,id);
+CREATE TABLE IF NOT EXISTS resource_offers(
+ section TEXT NOT NULL DEFAULT 'library' CHECK(section='library'),resource_id TEXT PRIMARY KEY,count INTEGER NOT NULL,at INTEGER NOT NULL,
+ FOREIGN KEY(section,resource_id) REFERENCES items(section,id) ON DELETE CASCADE) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS resource_evidence(
  section TEXT NOT NULL DEFAULT 'library' CHECK(section='library'),resource_id TEXT NOT NULL,client TEXT NOT NULL,project TEXT NOT NULL,
  event TEXT NOT NULL,ok INTEGER NOT NULL,at INTEGER NOT NULL,detail TEXT NOT NULL,count INTEGER NOT NULL,
@@ -38,11 +48,11 @@ CREATE INDEX IF NOT EXISTS activity_time ON activity(stamp);
 
 pub(super) fn schema(db: &Connection) -> Result<()> {
     db.execute_batch(SCHEMA)?;
-    Ok(())
+    super::usage::initialize(db)
 }
 pub(super) fn backfill(db: &mut Connection) -> Result<()> {
     let ready: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM settings WHERE key='library-policy-v1')",
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE key='library-policy-v2')",
         [],
         |r| r.get(0),
     )?;
@@ -51,19 +61,29 @@ pub(super) fn backfill(db: &mut Connection) -> Result<()> {
     }
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if tx.execute(
-        "INSERT OR IGNORE INTO settings VALUES('library-policy-v1','1')",
+        "INSERT OR IGNORE INTO settings VALUES('library-policy-v2','1')",
         [],
     )? != 0
     {
+        // Rebuild only legacy Skill projections and genuinely missing rows.
+        // Advance by key, including invalid documents that stay out of the catalog.
+        let mut after: Option<String> = None;
         loop {
-            let ids=tx.prepare_cached("SELECT i.id FROM items i LEFT JOIN resource_policy p ON i.id=p.id WHERE i.section='library' AND p.id IS NULL ORDER BY i.id LIMIT 192")?
-                .query_map([], |r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let ids = tx
+                .prepare_cached(
+                    "SELECT i.id FROM items i LEFT JOIN resource_policy p ON i.id=p.id
+                WHERE i.section='library' AND i.id>=coalesce(?1,'') AND (?1 IS NULL OR i.id>?1)
+                AND (p.id IS NULL OR i.kind='skill') ORDER BY i.id LIMIT 192",
+                )?
+                .query_map([&after], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             if ids.is_empty() {
                 break;
             }
-            for id in ids {
-                project(&tx, &id)?;
+            for id in &ids {
+                project(&tx, id)?;
             }
+            after = ids.into_iter().last();
         }
     }
     tx.commit()?;
@@ -88,6 +108,9 @@ pub(crate) struct PackageTarget {
 }
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Policy {
+    // Distinct from the ID-specific version the client acknowledges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_artifact: Option<String>,
     pub groups: Vec<String>,
     pub strict: bool,
     pub roots: Vec<String>,
@@ -113,6 +136,7 @@ impl Policy {
             .filter_map(|(k, v)| v.as_str().map(|m| (k.clone(), m.to_owned())))
             .collect();
         Self {
+            skill_artifact: None,
             groups: strings(&doc["triggerGroupIds"]),
             native_present: vec![],
             package_targets: None,
@@ -161,6 +185,11 @@ pub(crate) fn server_name(title: &str, id: &str) -> String {
     format!("dingdong-{}-{suffix}", slug(title))
 }
 pub(crate) fn skill_meta(title: &str, body: &str, doc: &Value) -> (String, String) {
+    let (name, description, _) = skill_header(title, body, doc);
+    (name, description)
+}
+
+fn skill_header(title: &str, body: &str, doc: &Value) -> (String, String, bool) {
     let head = body.trim_start_matches('\u{feff}');
     let front = head
         .split_once('\n')
@@ -176,19 +205,37 @@ pub(crate) fn skill_meta(title: &str, body: &str, doc: &Value) -> (String, Strin
             None
         });
     let data = front.and_then(|s| serde_yaml::from_str::<Value>(s).ok());
-    let name = data
-        .as_ref()
-        .and_then(|v| v["name"].as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| slug(title));
-    let desc = data
-        .as_ref()
-        .and_then(|v| v["description"].as_str())
+    let fields = data.as_ref().unwrap_or(&Value::Null);
+    let name = fields["name"].as_str().unwrap_or_default().trim();
+    let description = fields["description"].as_str().unwrap_or_default().trim();
+    let valid = validate_skill_metadata(name, description).is_ok();
+    let title = if name.is_empty() {
+        slug(title)
+    } else {
+        name.to_owned()
+    };
+    let desc = fields["description"]
+        .as_str()
         .or_else(|| doc["note"].as_str())
         .unwrap_or_default()
         .trim();
-    (name, desc.to_owned())
+    (title, desc.to_owned(), valid)
+}
+
+pub(crate) fn validate_skill_metadata(name: &str, desc: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 64
+            && name.split('-').all(|p| !p.is_empty()
+                && p.bytes()
+                    .all(|v| v.is_ascii_lowercase() || v.is_ascii_digit())),
+        "Invalid Skill name"
+    );
+    ensure!(
+        !desc.is_empty() && desc.encode_utf16().count() <= 1024,
+        "Invalid Skill description"
+    );
+    Ok(())
 }
 pub(crate) fn project(db: &Connection, id: &str) -> Result<()> {
     let (kind,title,body,pinned,doc):(String,String,String,bool,String)=db.prepare_cached("SELECT i.kind,i.title,i.body,i.pinned,coalesce(json_remove(m.document,'$.content'),'{}') FROM items i LEFT JOIN item_meta m USING(section,id) WHERE i.section='library' AND i.id=?")?.query_row([id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
@@ -201,7 +248,9 @@ pub(crate) fn project(db: &Connection, id: &str) -> Result<()> {
     let mut rule = Policy::from_json(&doc);
     let mut package_digest: Option<String> = None;
     if kind == "skill" {
-        rule.native_present=db.prepare_cached("SELECT json_extract(target,'$.agent'), json_extract(target,'$.workspace') FROM api_skill_targets WHERE resource_id=? AND (operation IS NOT NULL OR json_extract(observed,'$.status')<>'absent')")?.query_map([id],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        // A missing observation cannot confirm removal. Keep this in sync
+        // with native_delivery::prior so the next reconcile can resolve it.
+        rule.native_present=db.prepare_cached("SELECT json_extract(target,'$.agent'), json_extract(target,'$.workspace') FROM api_skill_targets WHERE resource_id=? AND (operation IS NOT NULL OR json_extract(observed,'$.status') IS NOT 'absent')")?.query_map([id],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         let head = db
             .prepare_cached("SELECT digest,bindings FROM managed_skill_heads WHERE id=?")?
             .query_row([id], |r| {
@@ -213,18 +262,21 @@ pub(crate) fn project(db: &Connection, id: &str) -> Result<()> {
             rule.package_targets = serde_json::from_str::<Option<Vec<PackageTarget>>>(&bindings)?;
         }
     }
+    let digest = package_digest
+        .as_deref()
+        .or_else(|| doc["skillPackageDigest"].as_str());
     let (name, desc) = if kind == "skill" {
-        skill_meta(&title, &body, &doc)
+        let (name, desc, valid) = skill_header(&title, &body, &doc);
+        if valid {
+            // Include both the actual text and managed manifest. An imported
+            // digest alone must not make different documents look identical.
+            rule.skill_artifact = Some(crate::bridge::content_version(&(&body, digest)));
+        }
+        (name, desc)
     } else {
         (String::new(), String::new())
     };
-    let version = crate::bridge::content_version(&(
-        id,
-        &body,
-        package_digest
-            .as_deref()
-            .or_else(|| doc["skillPackageDigest"].as_str()),
-    ));
+    let version = crate::bridge::content_version(&(id, &body, digest));
     db.prepare_cached("INSERT INTO resource_policy(id,activation,template,policy,title_key,skill_name,skill_description,version)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO UPDATE SET activation=excluded.activation,template=excluded.template,policy=excluded.policy,title_key=excluded.title_key,skill_name=excluded.skill_name,skill_description=excluded.skill_description,version=excluded.version")?.execute(
         params![id,activation,manual,serde_json::to_string(&rule)?,title.to_lowercase(),name,desc,version])?;
@@ -492,8 +544,13 @@ pub(crate) fn record_evidence(
         "未知资源事件"
     );
     let at = chrono::Utc::now().timestamp_millis();
-    Ok(db.query_row("INSERT INTO resource_evidence(resource_id,client,project,event,ok,at,detail,count) VALUES(?1,?2,?3,?4,?5,?6,?7,1)
-        ON CONFLICT(resource_id,client,project,event) DO UPDATE SET ok=excluded.ok,at=excluded.at,detail=excluded.detail,count=resource_evidence.count+1 RETURNING count",
+    Ok(db.query_row("INSERT INTO resource_evidence(resource_id,client,project,event,ok,at,detail,count,success_count,success_at)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,1,?5,CASE WHEN ?5 THEN ?6 END)
+        ON CONFLICT(resource_id,client,project,event) DO UPDATE SET
+        success_count=coalesce(success_count,CASE WHEN ok THEN count ELSE 0 END)+excluded.ok,
+        success_at=CASE WHEN excluded.ok THEN max(excluded.at,coalesce(success_at,CASE WHEN ok THEN at END,excluded.at))
+                   ELSE coalesce(success_at,CASE WHEN ok THEN at END) END,
+        ok=excluded.ok,at=excluded.at,detail=excluded.detail,count=resource_evidence.count+1 RETURNING count",
         params![id,client,project,event,ok,at,detail],|r|r.get(0))?)
 }
 impl Store {

@@ -92,19 +92,25 @@ impl ResourceManager {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
+        let mut last_group = None;
         for (idx, d) in Destination::ALL.into_iter().enumerate() {
-            if idx % 3 == 0 {
-                let group = ["工作空间", "扩展与接入", "使用记录"][idx / 3];
+            if !d.available(self.modules) {
+                continue;
+            }
+            let index = idx / 3;
+            if last_group != Some(index) {
+                let has_previous = last_group.replace(index).is_some();
+                let group = ["工作空间", "扩展与接入", "使用记录"][index];
                 links = links.child(
                     row()
                         .flex_shrink_0()
                         .h(px(if compact { 20. } else { 27. }))
-                        .when(idx > 0 && !compact, |v| v.mt(px(17.)))
+                        .when(has_previous && !compact, |v| v.mt(px(17.)))
                         .px(px(12.))
                         .when(!compact, |v| {
                             v.child(label(group, 12., p.dim).font_weight(FontWeight::MEDIUM))
                         })
-                        .when(compact && idx > 0, |v| {
+                        .when(compact && has_previous, |v| {
                             v.child(div().h(px(1.)).w_full().bg(rgb(p.border)))
                         }),
                 );

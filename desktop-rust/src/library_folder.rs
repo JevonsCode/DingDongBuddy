@@ -7,7 +7,7 @@ mod scan;
 mod tests;
 mod view;
 
-use crate::{bridge::library_api::document, skill_store, store::Store};
+use crate::{bridge::library_api::document, clipboard_mode::Modules, skill_store, store::Store};
 use anyhow::{Context as _, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -120,10 +120,17 @@ impl Config {
             ensure!(self.root.to_str().is_some(), "路径编码无效");
             scan::check_root(store, &self.root)?;
         }
-        store.db.execute_batch("CREATE TABLE IF NOT EXISTS library_folder_links(
+        let tx = rusqlite::Transaction::new_unchecked(
+            &store.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        require_library(&tx)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS library_folder_links(
           root TEXT NOT NULL,path TEXT NOT NULL,member TEXT NOT NULL,id TEXT NOT NULL,kind TEXT NOT NULL,
           title TEXT NOT NULL,base TEXT NOT NULL,PRIMARY KEY(root,path,member), UNIQUE(root,id))")?;
-        store.set_setting(SETTING, &serde_json::to_string(self)?)
+        store.set_setting(SETTING, &serde_json::to_string(self)?)?;
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -301,7 +308,13 @@ fn compare(base: &str, disk: &str, local: &str) -> State {
         State::Conflict
     }
 }
+fn require_library(db: &Connection) -> Result<()> {
+    ensure!(Modules::read(db)?.library, "内容管理已关闭");
+    Ok(())
+}
+
 fn review(store: &Store, config: Config) -> Result<Review> {
+    require_library(&store.db)?;
     if !config.active() {
         return Ok(Review::default());
     }
@@ -414,7 +427,7 @@ fn review(store: &Store, config: Config) -> Result<Review> {
         .iter_mut()
         .filter(|row| row.state == State::Same && row.disk != row.base)
         .peekable();
-    if converged.peek().is_some() && !crate::clipboard_mode::enabled(store) {
+    if converged.peek().is_some() && Modules::read(&store.db)?.library {
         let writer = Store::open(&store.dir, false)?;
         for row in converged {
             persist::accept_common_version(&writer, &config, row)?;
@@ -430,7 +443,7 @@ fn review(store: &Store, config: Config) -> Result<Review> {
 }
 
 // Only opted-in, inactive resources can change unattended. Read-only scans and
-// package staging run outside the GPUI event loop. Clipboard-only mode pauses it.
+// package staging run outside the GPUI event loop. Recheck each write in its transaction.
 pub(crate) fn watch(
     dir: PathBuf,
     mode: crate::clipboard_mode::Mode,
@@ -442,7 +455,7 @@ pub(crate) fn watch(
             cx.background_executor()
                 .timer(Duration::from_secs(30))
                 .await;
-            if mode.get() {
+            if !mode.modules().library {
                 continue;
             }
             let folder = dir.clone();
@@ -463,6 +476,9 @@ pub(crate) fn watch(
 
 fn automatic(dir: &Path) -> Result<bool> {
     let reader = Store::reader(dir)?;
+    if !Modules::read(&reader.db)?.library {
+        return Ok(false);
+    }
     let config = Config::load(&reader)?;
     if !config.auto || !config.active() {
         return Ok(false);
@@ -473,7 +489,7 @@ fn automatic(dir: &Path) -> Result<bool> {
         return Ok(false);
     }
     let store = Store::open(dir, false)?;
-    if crate::clipboard_mode::enabled(&store) {
+    if !Modules::read(&store.db)?.library {
         return Ok(false);
     }
     let mut changed = false;

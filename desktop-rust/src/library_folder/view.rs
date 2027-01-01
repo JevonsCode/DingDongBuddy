@@ -420,6 +420,7 @@ impl FolderView {
             let run = (|| -> Result<Review> {
                 if !matches!(action, Action::Refresh) {
                     let store = Store::open(&dir, false)?;
+                    require_library(&store.db)?;
                     match action {
                         Action::Set(mut config) => {
                             if config.active() && config.root != current.root {
@@ -598,6 +599,8 @@ impl FolderView {
         self.busy = true;
         c.notify();
         let job = c.background_executor().spawn(async move {
+            let store = Store::reader(&dir)?;
+            require_library(&store.db)?;
             let mut truncated = false;
             let raw_file = if row.disk.is_some() {
                 Some(scan::read(&root, &row)?.body)
@@ -611,7 +614,6 @@ impl FolderView {
             let mut path = row.key.path.clone();
             let mut masked_changes = Vec::new();
             let (local, installed) = if row.local.is_some() {
-                let store = Store::reader(&dir)?;
                 let snapshot = store.db.unchecked_transaction()?;
                 let doc =
                     persist::local_document(&snapshot, &row)?.context("本地资源已移除，请刷新")?;

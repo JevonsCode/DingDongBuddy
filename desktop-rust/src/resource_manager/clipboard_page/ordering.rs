@@ -23,8 +23,10 @@ pub(super) fn allowed(filter: &Filters) -> bool {
     (filter.category == ":archive" || filter.category.starts_with(":group:"))
         && filter.text.trim().is_empty()
         && filter.rule_id.is_empty()
+        && filter.clip_kind.is_empty()
         && filter.sources.is_empty()
         && filter.source.is_empty()
+        && filter.computer.is_empty()
         && !filter.copies_first
 }
 fn reorder(
@@ -38,6 +40,10 @@ fn reorder(
         return Ok(());
     }
     let tx = rusqlite::Transaction::new_unchecked(&store.db, TransactionBehavior::Immediate)?;
+    ensure!(
+        crate::clipboard_mode::Modules::read(&tx)?.clipboard,
+        "剪贴板已关闭"
+    );
     let (query, binds) = store.page_query(Section::Clipboard, filter, None, usize::MAX)?;
     let mut list = tx.prepare(&format!("SELECT id,section,pinned FROM ({query})"))?;
     let mut visible = list
@@ -61,10 +67,10 @@ fn reorder(
         .position(|(k, _)| k == target)
         .ok_or_else(|| anyhow::anyhow!("目标条目已变化"))?;
     ensure!(visible[from].1 == visible[to].1, "不能跨越置顶分界调整顺序");
-    let keys: ClipKeys = visible.iter().map(|(k, _)| k.clone()).collect();
     let record = visible.remove(from);
     visible.insert(to, record);
-    let mut order = visible.into_iter().map(|(k, _)| k);
+    let keys: BTreeSet<_> = visible.iter().map(|(k, _)| k).collect();
+    let mut order = visible.iter().map(|(k, _)| k);
     // Ungrouped live clipboard entries never participate in archive order.
     let mut all=tx.prepare("SELECT c.id,c.section,c.sort_key FROM list_cards c WHERE c.section='archive' OR (c.section='clip' AND EXISTS(SELECT 1 FROM list_labels g WHERE g.rid=c.rid AND g.category='group') AND NOT EXISTS(SELECT 1 FROM item_meta a WHERE a.section='archive' AND a.origin=c.id)) ORDER BY c.pin_key,CASE WHEN c.pin_key=0 AND c.sort_key=9223372036854775807 THEN -9223372036854775808 ELSE c.sort_key END,c.time_key,c.id,c.section")?;
     let active = all
@@ -79,35 +85,33 @@ fn reorder(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(all);
-    for (index, (old_key, old_rank)) in active.into_iter().enumerate() {
-        let rank = i64::try_from(index)?;
-        let key = if keys.contains(&old_key) {
-            order
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("归档顺序已变化"))?
-        } else {
-            old_key.clone()
-        };
-        if old_key == key && old_rank == rank {
-            continue;
-        }
-        let section = key.section().key();
-        let pending: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM list_pending WHERE section=?1 AND id=?2)",
-            params![section, key.id],
-            |r| r.get(0),
-        )?;
-        tx.execute("INSERT INTO item_meta(section,id,document) VALUES(?1,?2,json_object('sortOrder',?3)) ON CONFLICT(section,id) DO UPDATE SET document=json_set(item_meta.document,'$.sortOrder',?3)",params![section,key.id,rank])?;
-        tx.execute(
-            "UPDATE list_cards SET sort_key=?3 WHERE section=?1 AND id=?2",
-            params![section, key.id, rank],
-        )?;
-        // Reordering changes no searchable data. Preserve pending work that predated this write.
-        if !pending {
-            tx.execute(
-                "DELETE FROM list_pending WHERE section=?1 AND id=?2",
-                params![section, key.id],
-            )?;
+    {
+        let mut is_pending =
+            tx.prepare("SELECT EXISTS(SELECT 1 FROM list_pending WHERE section=?1 AND id=?2)")?;
+        let mut save_order=tx.prepare("INSERT INTO item_meta(section,id,document) VALUES(?1,?2,json_object('sortOrder',?3)) ON CONFLICT(section,id) DO UPDATE SET document=json_set(item_meta.document,'$.sortOrder',?3)")?;
+        let mut save_rank =
+            tx.prepare("UPDATE list_cards SET sort_key=?3 WHERE section=?1 AND id=?2")?;
+        let mut clear = tx.prepare("DELETE FROM list_pending WHERE section=?1 AND id=?2")?;
+        for (index, (old_key, old_rank)) in active.into_iter().enumerate() {
+            let rank = i64::try_from(index)?;
+            let key = if keys.contains(&old_key) {
+                order
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("归档顺序已变化"))?
+            } else {
+                &old_key
+            };
+            if &old_key == key && old_rank == rank {
+                continue;
+            }
+            let section = key.section().key();
+            let pending: bool = is_pending.query_row(params![section, key.id], |r| r.get(0))?;
+            save_order.execute(params![section, key.id, rank])?;
+            save_rank.execute(params![section, key.id, rank])?;
+            // Reordering changes no searchable data. Preserve pending work that predated this write.
+            if !pending {
+                clear.execute(params![section, key.id])?;
+            }
         }
     }
     ensure!(order.next().is_none(), "归档顺序已变化");
@@ -116,7 +120,7 @@ fn reorder(
 }
 impl ClipboardWorkspace {
     pub(super) fn move_item(&mut self, drag: &ClipDrag, dest: ClipboardKey, c: &mut Context<Self>) {
-        if self.busy
+        if !self.selection_ready(c)
             || drag.view != c.entity_id()
             || drag.group != self.category
             || !allowed(&self.filters())
@@ -126,6 +130,15 @@ impl ClipboardWorkspace {
         let dir = self.store.dir.clone();
         let filter = self.filters();
         let key = drag.key.clone();
+        let Some(index) = self
+            .list
+            .read(c)
+            .clipboard_pages()
+            .and_then(|pages| pages.position(&key))
+        else {
+            return;
+        };
+        self.active = Some((index, key.clone()));
         self.busy = true;
         c.notify();
         c.spawn(async move |view, c| {
@@ -150,9 +163,10 @@ impl ClipboardWorkspace {
 }
 #[cfg(test)]
 mod tests {
-    use super::{ClipKeys, ClipboardKey, Filters, Section, Store, reorder};
+    use super::{ClipboardKey, Filters, Section, Store, reorder};
     use anyhow::Result;
     use rusqlite::params;
+    use std::collections::BTreeSet;
     #[test]
     fn archive_drag_preserves_other_group_positions_and_pin_boundary_across_pages() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -193,6 +207,11 @@ mod tests {
         let before = ordered(&all)?;
         let group = ordered(&f)?;
         assert_eq!(before.len(), 126);
+        let typed = Filters {
+            clip_kind: "image".into(),
+            ..f.clone()
+        };
+        assert!(!super::allowed(&typed));
         assert!(group.len() > 75);
         assert!(reorder(&store, &f, &group[0], &group[71]).is_err());
         reorder(&store, &f, &group[4], &group[72])?;
@@ -201,7 +220,7 @@ mod tests {
         let moved = expected.remove(4);
         expected.insert(72, moved);
         assert_eq!(ordered(&f)?, expected);
-        let set: ClipKeys = group.into_iter().collect();
+        let set: BTreeSet<_> = group.into_iter().collect();
         for (i, key) in before.iter().enumerate().filter(|(_, k)| !set.contains(k)) {
             assert_eq!(&after[i], key);
         }

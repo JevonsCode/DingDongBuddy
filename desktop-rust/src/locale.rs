@@ -138,11 +138,15 @@ pub(crate) fn ui(source: &'static str) -> &'static str {
 }
 
 pub(crate) fn search_term(source: &str) -> Option<&'static str> {
+    search_term_in(language_code(), source)
+}
+
+pub(crate) fn search_term_in(language: &str, source: &str) -> Option<&'static str> {
     let index = catalog::MESSAGES
         .binary_search_by(|row| row.0.cmp(source))
         .ok()?;
     let (zh, en, es) = catalog::MESSAGES[index];
-    Some(match language_code() {
+    Some(match language {
         "zh" => zh,
         "es" => es,
         _ => en,

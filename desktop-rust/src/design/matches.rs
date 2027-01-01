@@ -22,6 +22,24 @@ impl Matches {
         !self.0.is_empty() && haystack.to_lowercase().contains(&self.0)
     }
 
+    // Only substitute the ephemeral excerpt when neither visible line explains
+    // the result. The original title, edit target and copy payload stay intact.
+    pub(crate) fn resource_summary(
+        &self,
+        title: &str,
+        summary: String,
+        context: Option<&str>,
+    ) -> String {
+        if let Some(line) = context
+            && self.contains(line)
+            && !self.contains(title)
+            && !self.contains(&summary)
+        {
+            return line.to_owned();
+        }
+        summary
+    }
+
     // GPUI expects non-overlapping UTF-8 byte ranges in the ORIGINAL string.
     // Lowercase can change byte length and even turn one scalar into several.
     // Snap boundaries to whole grapheme clusters, including emoji and accents.
@@ -117,6 +135,24 @@ mod tests {
             .into_iter()
             .map(|r| text[r].to_owned())
             .collect()
+    }
+
+    #[test]
+    fn resource_lines_prefer_a_visible_hit_over_the_extra_excerpt() {
+        let q = Matches::new("aurora");
+        let line = "…see Aurora at the end";
+        let hit = Some(line);
+        assert_eq!(q.resource_summary("文档", "开头".into(), hit), line);
+        assert_eq!(q.resource_summary("AURORA", "开头".into(), hit), "开头");
+        assert_eq!(
+            q.resource_summary("文档", "Aurora 项目".into(), hit),
+            "Aurora 项目"
+        );
+        assert_eq!(
+            q.resource_summary("文档", "开头".into(), Some("旧查询")),
+            "开头"
+        );
+        assert_eq!(q.resource_summary("文档", "开头".into(), None), "开头");
     }
 
     #[test]

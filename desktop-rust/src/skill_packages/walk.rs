@@ -256,6 +256,14 @@ impl Capture {
                     Some(s) => s.capture(&mut handle, limit)?,
                     None => stream(&mut handle, &mut io::sink(), limit)?,
                 };
+                #[cfg(unix)]
+                let entry = {
+                    use std::os::unix::fs::PermissionsExt;
+                    BlobRef {
+                        executable: handle.metadata()?.permissions().mode() & 0o111 != 0,
+                        ..entry
+                    }
+                };
                 self.bytes += entry.bytes as usize;
                 self.files.insert(key, entry);
             }

@@ -1,25 +1,22 @@
 use super::*;
 use crate::locale::{message, ui};
-pub(super) fn rule_label(name: &str) -> &str {
-    match name {
-        "Links" => ui("链接"),
-        "Images" => ui("图片"),
-        "Files" => ui("文件"),
-        "Text" => ui("文本"),
-        "未分类" => ui("未分类"),
-        name => name,
-    }
-}
 impl ClipboardWorkspace {
     fn choose_group(&mut self, value: String, c: &mut Context<Self>) {
-        self.category = if self.category == value {
+        let next = if self.category == value {
             String::new()
         } else {
             value
         };
+        self.set_scope(next);
         self.reload_from_top(false, c);
     }
-    fn header(&self, p: Palette, c: &mut Context<Self>) -> AnyElement {
+    fn set_scope(&mut self, next: String) {
+        if let Err(error) = GroupView::Manager.remember(&self.store, &self.category, &next) {
+            self.notice = error.to_string();
+        }
+        self.category = next;
+    }
+    fn header(&self, p: Palette, w: &Window, c: &mut Context<Self>) -> AnyElement {
         let list = self.list.read(c);
         let count = list.len;
         let has_more = list.has_more();
@@ -56,7 +53,7 @@ impl ClipboardWorkspace {
             rules = rules.child(
                 choice(
                     ("manager-clip-rule", ix),
-                    rule_label(&rule.name).to_owned(),
+                    rule.display_name().to_owned(),
                     self.rule_id == id,
                     p,
                     c.listener(move |s, _, _, c| {
@@ -78,6 +75,9 @@ impl ClipboardWorkspace {
             .child(label("分组", 12., p.sub).flex_shrink_0().pr(px(4.)));
         for (ix, group) in self.groups.iter().enumerate() {
             let key = format!(":group:{group}");
+            let owner = self.owner.clone();
+            let focus = self.focus.clone();
+            let group = group.clone();
             groups = groups.child(
                 choice(
                     ("manager-clip-group", ix),
@@ -87,7 +87,15 @@ impl ClipboardWorkspace {
                     c.listener(move |s, _, _, c| s.choose_group(key.clone(), c)),
                 )
                 .tab_index(0)
-                .flex_shrink_0(),
+                .flex_shrink_0()
+                .context_menu(move |menu, _, _| {
+                    crate::clip_group_menu::menu(
+                        menu.action_context(focus.clone()),
+                        &group,
+                        &owner,
+                        p,
+                    )
+                }),
             );
         }
         let source_title = match self.picked.len() {
@@ -162,7 +170,7 @@ impl ClipboardWorkspace {
                         "管理分类",
                         false,
                         p,
-                        c.listener(|s, _, w, c| s.open(Page::ClipOrganizer, w, c)),
+                        c.listener(|_, _, _, c| c.emit(ManageCategories)),
                     )),
             )
             .child(
@@ -211,18 +219,30 @@ impl ClipboardWorkspace {
                     .child(sort),
             )
             .when(self.source_open, |v| v.child(self.source_picker(p, c)))
-            .child(row().gap(px(10.)).child(rules).when(count > 0, |v| {
-                v.child(
-                    button(
-                        "manager-clip-select-loaded",
-                        label_all,
-                        false,
-                        p,
-                        c.listener(|s, _, _, c| s.query_selection(false, c)),
-                    )
-                    .tab_index(0),
-                )
-            }))
+            .child(
+                row()
+                    .gap(px(10.))
+                    .child(rules)
+                    .when(self.computer.visible(), |v| {
+                        v.child(self.computer.picker(p, w, c, |s, id, c| {
+                            s.computer.selected = id;
+                            s.source_open = false;
+                            s.reload_from_top(false, c);
+                        }))
+                    })
+                    .when(count > 0, |v| {
+                        v.child(
+                            button(
+                                "manager-clip-select-loaded",
+                                label_all,
+                                false,
+                                p,
+                                c.listener(|s, _, _, c| s.select_loaded(c)),
+                            )
+                            .tab_index(0),
+                        )
+                    }),
+            )
             .when(!self.groups.is_empty(), |v| v.child(groups))
             .child(div().w_full().h(px(1.)).bg(rgb(p.divider)))
             .into_any_element()
@@ -232,6 +252,9 @@ impl ClipboardWorkspace {
         let mut options = column()
             .id("manager-clip-source-options")
             .track_scroll(&self.sources_scroll)
+            .w_full()
+            .min_h_0()
+            .h_full()
             .max_h(px(128.))
             .overflow_y_scroll()
             .gap(px(2.));
@@ -247,6 +270,8 @@ impl ClipboardWorkspace {
             visible += 1;
             options = options.child(
                 focusable_control(row().id(("manager-clip-source-option", ix)), p)
+                    .w_full()
+                    .flex_shrink_0()
                     .h(px(31.))
                     .px(px(6.))
                     .rounded(px(7.))
@@ -257,8 +282,9 @@ impl ClipboardWorkspace {
                     .child(check_mark(active, p))
                     .child(
                         label(name.clone(), 12., p.ink)
-                            .line_clamp(1)
-                            .text_ellipsis(),
+                            .min_w_0()
+                            .flex_1()
+                            .truncate(),
                     )
                     .on_click(c.listener(move |s, _, _, c| {
                         if !s.picked.insert(key.clone()) {
@@ -267,6 +293,13 @@ impl ClipboardWorkspace {
                         s.reload_from_top(false, c);
                     })),
             );
+        }
+        if visible == 0 {
+            options = options.child(row().h(px(32.)).px(px(6.)).child(label(
+                "没有匹配的来源",
+                12.,
+                p.sub,
+            )));
         }
         column()
             .p(px(10.))
@@ -304,10 +337,12 @@ impl ClipboardWorkspace {
                     )),
             )
             .child(
-                scroll_region(&self.sources_scroll, options)
-                    .id("clip-source-viewport")
-                    .h(px((visible * 33).clamp(32, 128) as f32))
-                    .flex_none(),
+                fixed_scroll_region(
+                    &self.sources_scroll,
+                    options,
+                    px((visible * 33).clamp(32, 128) as f32),
+                )
+                .id("clip-source-viewport"),
             )
             .into_any_element()
     }
@@ -393,6 +428,8 @@ impl ClipboardWorkspace {
             let mut choices = column()
                 .id("manager-archive-group-choices")
                 .track_scroll(&self.groups_scroll)
+                .w_full()
+                .h_full()
                 .max_h(px(190.))
                 .min_h_0()
                 .overflow_y_scroll()
@@ -402,11 +439,18 @@ impl ClipboardWorkspace {
                 let selected = self.group_picks.contains(group);
                 choices = choices.child(
                     focusable_control(row().id(("manager-grp-option", ix)), p)
+                        .w_full()
+                        .flex_shrink_0()
                         .gap(px(6.))
                         .h(px(27.))
                         .cursor_pointer()
                         .child(check_mark(selected, p))
-                        .child(label(group.clone(), 13., p.ink))
+                        .child(
+                            label(group.clone(), 13., p.ink)
+                                .min_w_0()
+                                .flex_1()
+                                .truncate(),
+                        )
                         .on_click(c.listener(move |s, _, _, c| {
                             if !s.group_picks.insert(key.clone()) {
                                 s.group_picks.remove(&key);
@@ -418,10 +462,12 @@ impl ClipboardWorkspace {
             card = card
                 .when(!self.groups.is_empty(), |v| {
                     v.child(
-                        scroll_region(&self.groups_scroll, choices)
-                            .id("archive-groups-viewport")
-                            .h(px((self.groups.len() * 30).min(190) as f32))
-                            .flex_none(),
+                        fixed_scroll_region(
+                            &self.groups_scroll,
+                            choices,
+                            px((self.groups.len() * 30).min(190) as f32),
+                        )
+                        .id("archive-groups-viewport"),
                     )
                 })
                 .child(Input::new(&self.group_input));
@@ -439,8 +485,9 @@ impl ClipboardWorkspace {
                         "取消",
                         false,
                         p,
-                        c.listener(|s, _, _, c| {
+                        c.listener(|s, _, w, c| {
                             s.handle_escape(c);
+                            w.focus(&s.focus);
                         }),
                     ))
                     .child(button(
@@ -460,6 +507,7 @@ impl ClipboardWorkspace {
         column()
             .size_full()
             .min_h_0()
+            .track_focus(&self.focus)
             .items_center()
             .justify_center()
             .bg(rgb(p.bg))
@@ -494,6 +542,7 @@ impl Render for ClipboardWorkspace {
             let filtered = !self.category.is_empty()
                 || !self.rule_id.is_empty()
                 || !self.search.is_empty()
+                || !self.computer.selected.is_empty()
                 || !self.picked.is_empty();
             if model.loading {
                 div().flex_1().into_any_element()
@@ -505,9 +554,10 @@ impl Render for ClipboardWorkspace {
                         false,
                         p,
                         c.listener(|s, _, w, c| {
-                            s.category.clear();
+                            s.set_scope(String::new());
                             s.rule_id.clear();
                             s.picked.clear();
+                            s.computer.selected.clear();
                             s.search.clear();
                             s.source_open = false;
                             s.input.update(c, |i, c| i.set_value("", w, c));
@@ -534,7 +584,7 @@ impl Render for ClipboardWorkspace {
                         .update(c, |v, c| v.ensure_visible(range.start, range.end, c));
                     range
                         .map(|i| {
-                            let item = s.list.read(c).get(i).cloned();
+                            let item = s.list.read(c).get_shared(i);
                             match item {
                                 Some(item) => s.clip_row(i, item, p, c),
                                 None => div().h(px(widgets::ROW_HEIGHT)).into_any_element(),
@@ -559,7 +609,7 @@ impl Render for ClipboardWorkspace {
             .px(px(widgets::GUTTER))
             .pt(px(24.))
             .pb(px(18.))
-            .child(self.header(p, c))
+            .child(self.header(p, w, c))
             .on_key_down(c.listener(|s, e: &KeyDownEvent, w, c| {
                 if e.keystroke.modifiers.control && e.keystroke.key == "f" {
                     s.input.update(c, |i, c| i.focus(w, c));
@@ -567,7 +617,16 @@ impl Render for ClipboardWorkspace {
                 }
             }))
             .when(!self.notice.is_empty(), |v| {
-                v.child(widgets::error(&self.notice, p).px(px(20.)))
+                v.child(
+                    widgets::error(&self.notice, p)
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .bg(rgb(p.field))
+                        .border_b_1()
+                        .border_color(rgb(p.divider)),
+                )
             })
             .child(
                 column()
@@ -577,6 +636,7 @@ impl Render for ClipboardWorkspace {
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
+                    .overflow_hidden()
                     .on_key_down(c.listener(|s, e: &KeyDownEvent, w, c| s.key(e, w, c)))
                     .child(list),
             )

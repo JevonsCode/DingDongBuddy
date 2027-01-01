@@ -1,22 +1,41 @@
 use super::*;
 use crate::store::activity_policy::{self, Policy};
-use gpui_component::input::InputEvent;
-
-// Saving the item limit also trims stored history. Never turn an invalid
-// draft (e.g. "-1") into an immediate request to retain just one record.
-fn valid_limit(raw: &str, max: i64) -> Option<i64> {
-    raw.trim()
-        .parse::<i64>()
-        .ok()
-        .filter(|value| (1..=max).contains(value))
+use crate::store::retention::Update;
+use activity_policy::Limits;
+impl retention::Limits for Limits {
+    const LABELS: [&'static str; 2] = ["详细记录上限", "计数时间范围（小时）"];
+    const NOTE: &'static str = "降低上限时，如需清理详细记录，会先请你确认。";
+    const REVIEW: &'static str = "保存将清理 {count} 条动态详情。";
+    const SAVED: &'static str = "已保存，已清理 {count} 条动态详情";
+    fn values(self) -> [i64; 2] {
+        [self.items, self.hours]
+    }
+    fn parse(items: Option<i64>, hours: Option<i64>) -> Result<Self, &'static str> {
+        Self::checked(items, hours)
+    }
+    fn load(store: &Store) -> anyhow::Result<Self> {
+        Self::read(&store.db)
+    }
+    fn persist(
+        self,
+        store: &Store,
+        expected: Self,
+        confirmed: Option<usize>,
+    ) -> anyhow::Result<Update> {
+        self.save(&store.db, expected, confirmed)
+    }
+    fn refresh(owner: &mut Workspace, _removed: usize, cx: &mut Context<Workspace>) {
+        owner.refresh_activity(cx);
+        owner.phone_activity(None, cx);
+        cx.notify();
+    }
 }
 
 pub(super) struct ActivityHistory {
     store: Rc<Store>,
     owner: WeakEntity<Workspace>,
     appearance: Appearance,
-    fields: [Entity<InputState>; 2],
-    _events: Vec<Subscription>,
+    limits: Entity<retention::RetentionForm<Limits>>,
     feedback: String,
 }
 
@@ -28,61 +47,22 @@ impl ActivityHistory {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let policy = Policy::read(&store.db);
-        let feedback = policy
-            .as_ref()
-            .err()
-            .map(ToString::to_string)
-            .unwrap_or_default();
-        let values = policy.map(|p| [p.items, p.hours]).unwrap_or([500, 24]);
-        let fields = values.map(|v| cx.new(|c| InputState::new(w, c).default_value(v.to_string())));
-        let events = fields
-            .iter()
-            .zip([
-                (activity_policy::ITEMS, 5000),
-                (activity_policy::HOURS, activity_policy::MAX_HOURS),
-            ])
-            .map(|(field, (key, max))| {
-                cx.subscribe_in(
-                    field,
-                    w,
-                    move |s: &mut Self, field, event: &InputEvent, w, c| {
-                        if !matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                            return;
-                        }
-                        let raw = field.read(c).value();
-                        let Some(value) = valid_limit(&raw, max) else {
-                            s.feedback = crate::locale::message(
-                                "请输入 1 到 {max} 之间的整数。",
-                                &[("max", &max.to_string())],
-                            );
-                            c.notify();
-                            return;
-                        };
-                        let value = value.to_string();
-                        let changed = s.store.setting(key).as_deref() != Some(value.as_str());
-                        if changed && !s.save(key, &value, c) {
-                            return;
-                        }
-                        if !changed && !s.feedback.is_empty() {
-                            s.feedback.clear();
-                            c.notify();
-                        }
-                        if raw.as_ref() != value {
-                            field.update(c, |s, c| s.set_value(value, w, c));
-                        }
-                    },
-                )
-            })
-            .collect();
+        let limits = cx.new(|c| {
+            retention::RetentionForm::new(store.clone(), owner.clone(), appearance.clone(), w, c)
+        });
         Self {
             store,
             owner,
             appearance,
-            fields,
-            _events: events,
-            feedback,
+            limits,
+            feedback: String::new(),
         }
+    }
+    pub(super) fn imported(&self, cx: &mut Context<Self>) {
+        if let Ok(policy) = Limits::read(&self.store.db) {
+            self.limits.update(cx, |s, c| s.imported(policy, c));
+        }
+        cx.notify();
     }
     fn save(&mut self, key: &'static str, value: &str, cx: &mut Context<Self>) -> bool {
         let result = activity_policy::save(&self.store.db, key, value);
@@ -141,20 +121,6 @@ impl Render for ActivityHistory {
                 ),
             ));
         }
-        let mut limits = form_card(p);
-        for (index, (field, title)) in self
-            .fields
-            .iter()
-            .zip(["详细记录上限", "计数时间范围（小时）"])
-            .enumerate()
-        {
-            limits = limits.child(form_row(
-                p,
-                title,
-                index > 0,
-                div().w(px(96.)).child(Input::new(field)),
-            ));
-        }
         column()
             .gap(px(10.))
             .child(card)
@@ -163,24 +129,25 @@ impl Render for ActivityHistory {
                     .mt(px(10.))
                     .font_weight(FontWeight::SEMIBOLD),
             )
-            .child(limits)
+            .child(self.limits.clone())
             .when(!self.feedback.is_empty(), |v| {
                 v.child(label(self.feedback.clone(), 12., p.danger))
             })
-            .child(label("降低上限会立即清理多出的详细记录。", 12., p.sub))
             .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::valid_limit;
+    use super::Limits;
     #[test]
     fn history_limit_rejects_invalid_drafts_before_the_destructive_save() {
+        let parse = |s: &str| s.trim().parse::<i64>().ok();
         for bad in ["", "0", "-1", "5001", "0.4", "x"] {
-            assert_eq!(valid_limit(bad, 5000), None);
+            assert!(Limits::checked(parse(bad), Some(24)).is_err());
         }
-        assert_eq!(valid_limit(" 1 ", 5000), Some(1));
-        assert_eq!(valid_limit("5000", 5000), Some(5000));
+        assert!(Limits::checked(parse(" 1 "), Some(1)).is_ok());
+        assert!(Limits::checked(parse("5000"), Some(8760)).is_ok());
+        assert!(Limits::checked(Some(1), Some(8761)).is_err());
     }
 }

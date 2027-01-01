@@ -24,23 +24,18 @@ pub(super) struct Receipt {
     pub(super) imported: usize,
     #[serde(skip)]
     pub(super) inserted_ids: Vec<String>,
+    #[serde(skip)]
+    pub(super) history_unavailable: bool,
     pub(super) duplicates: Vec<String>,
     pub(super) conflicts: Vec<String>,
     pub(super) online: Vec<String>,
 }
-impl Receipt {
-    pub(super) fn source_label(&self) -> String {
-        match self.kind.as_str() {
-            "link" => format!("链接 · {}", self.source),
-            "device" => format!("设备 · {}", self.source),
-            "api" => "Agent API".into(),
-            _ => "JSON 文件".into(),
-        }
-    }
-}
 #[derive(Debug)]
 pub(super) struct Prepared {
     pub(super) rows: Vec<(Candidate, Outcome)>,
+    pub(super) new_count: usize,
+    pub(super) duplicates: usize,
+    pub(super) conflicts: usize,
 }
 
 #[derive(Default)]
@@ -60,8 +55,7 @@ impl Existing {
         }
         Ok(existing)
     }
-    fn classify(&mut self, item: &Candidate) -> Outcome {
-        let key = content_key(item.kind(), item.body());
+    fn compare(&self, item: &Candidate, key: [u8; 32]) -> Outcome {
         if let Some(old) = self.by_id.get(item.id()) {
             return if *old == key {
                 Outcome::Duplicate
@@ -69,22 +63,32 @@ impl Existing {
                 Outcome::Conflict
             };
         }
-        if !self.content.insert(key) && !item.local_backup {
+        if !item.local_backup && self.content.contains(&key) {
             return Outcome::Duplicate;
         }
-        self.by_id.insert(item.id().to_owned(), key);
         Outcome::New
+    }
+    fn classify(&mut self, item: &Candidate) -> Outcome {
+        let key = content_key(item.kind(), item.body());
+        let outcome = self.compare(item, key);
+        if outcome == Outcome::New {
+            self.content.insert(key);
+            self.by_id.insert(item.id().to_owned(), key);
+        }
+        outcome
     }
 }
 pub(super) fn inspect(store: &Store, items: &[Candidate]) -> Result<Vec<Outcome>> {
-    let mut existing = Existing::load(&store.db)?;
+    // An unchecked row must not affect the preview of any other row.
+    // Only the selected set participates in bundle-level deduplication.
+    let existing = Existing::load(&store.db)?;
     Ok(items
         .iter()
         .map(|item| {
             if item.link.is_some() {
                 Outcome::Online
             } else {
-                existing.classify(item)
+                existing.compare(item, content_key(item.kind(), item.body()))
             }
         })
         .collect())
@@ -107,14 +111,26 @@ pub(super) fn prepare(
         }
     }
     let mut existing = Existing::load(&store.db)?;
+    // Classify and count once off the UI thread, even for very large bundles.
+    let (mut new_count, mut duplicates, mut conflicts) = (0, 0, 0);
+    let rows = items
+        .into_iter()
+        .map(|item| {
+            let outcome = existing.classify(&item);
+            match outcome {
+                Outcome::New => new_count += 1,
+                Outcome::Duplicate => duplicates += 1,
+                Outcome::Conflict => conflicts += 1,
+                Outcome::Online => anyhow::bail!("尚未复核在线资源"),
+            }
+            Ok((item, outcome))
+        })
+        .collect::<Result<_>>()?;
     Ok(Prepared {
-        rows: items
-            .into_iter()
-            .map(|item| {
-                let outcome = existing.classify(&item);
-                (item, outcome)
-            })
-            .collect(),
+        rows,
+        new_count,
+        duplicates,
+        conflicts,
     })
 }
 type Conditions = BTreeSet<(String, String, String)>;
@@ -198,14 +214,22 @@ fn insert(
     resources::project(db, item.id())?;
     Ok(())
 }
-const HISTORY: &str = "resource_bundle_history_v2";
-fn receipts(db: &Connection) -> Result<Vec<Receipt>> {
+pub(super) const HISTORY: &str = "resource_bundle_history_v2";
+pub(super) const MAX_HISTORY: usize = 50;
+pub(super) fn receipts(db: &Connection) -> Result<Vec<Receipt>> {
     let raw: Option<String> = db
         .query_row("SELECT value FROM settings WHERE key=?", [HISTORY], |r| {
             r.get(0)
         })
         .optional()?;
     Ok(serde_json::from_str(raw.as_deref().unwrap_or("[]"))?)
+}
+pub(super) fn save_receipts(db: &Connection, history: &[Receipt]) -> Result<()> {
+    db.execute(
+        "INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)",
+        params![HISTORY, serde_json::to_string(history)?],
+    )?;
+    Ok(())
 }
 pub(super) fn history(store: &Store) -> Result<Vec<Receipt>> {
     receipts(&store.db)
@@ -241,6 +265,8 @@ pub(super) fn commit_from(
         if item.link.is_some() {
             receipt.online.push(item.title().to_string())
         }
+        // Only rows the user reviewed as new may be inserted. A concurrent
+        // deletion must never turn a displayed skip into an unapproved write.
         let effective = if *proposed == Outcome::New {
             existing.classify(item)
         } else {
@@ -263,13 +289,17 @@ pub(super) fn commit_from(
     if receipt.imported > 0 {
         refresh_search(&tx)?;
     }
-    let mut history = receipts(&tx).unwrap_or_default();
-    history.insert(0, receipt.clone());
-    history.truncate(50);
-    tx.execute(
-        "INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)",
-        params![HISTORY, serde_json::to_string(&history)?],
-    )?;
+    match receipts(&tx) {
+        Ok(mut history) => {
+            history.insert(0, receipt.clone());
+            history.truncate(MAX_HISTORY);
+            save_receipts(&tx, &history)?;
+        }
+        // Keep unreadable history intact instead of overwriting it with a
+        // single receipt. This does not invalidate a successful resource import.
+        Err(e) if e.is::<serde_json::Error>() => receipt.history_unavailable = true,
+        Err(e) => return Err(e),
+    }
     tx.commit()?;
     Ok(receipt)
 }

@@ -283,6 +283,25 @@ fn route_checked(
     } else {
         insert_group(&tx, name, &rules, &stamp)?
     };
+    // Check the final set of scopes before committing any rule or touching
+    // a previously installed directory. Only materialize native Skills.
+    if !affected.is_empty() {
+        let mut q=tx.prepare_cached(
+            "SELECT p.id FROM json_each(?1) a JOIN resource_policy p ON p.id=a.value
+             WHERE EXISTS(SELECT 1 FROM json_each(p.policy,'$.modes') m WHERE m.value='nativeProject')")?;
+        for row in q.query_map([serde_json::to_string(&affected)?], |r| {
+            r.get::<_, String>(0)
+        })? {
+            if let Some(doc) = document::get(&tx, &row?)?
+                && super::native_delivery::occupied(s, &doc)?
+            {
+                if editor {
+                    return error(409, super::native_delivery::COLLISION);
+                }
+                return Ok(super::native_delivery::collision());
+            }
+        }
+    }
     let group = get(&tx, &id)?.context("Missing group")?;
     tx.commit()?;
     finish(
@@ -333,6 +352,9 @@ pub(super) fn bind(s: &Store, id: &str, p: &Value) -> Result<(u16, Value)> {
         }
     }
     d["updatedAt"] = json!(chrono::Utc::now().to_rfc3339());
+    if super::native_delivery::occupied(s, &d)? {
+        return Ok(super::native_delivery::collision());
+    }
     document::replace_resource(&tx, &d)?;
     tx.commit()?;
     if is_skill {
@@ -340,6 +362,6 @@ pub(super) fn bind(s: &Store, id: &str, p: &Value) -> Result<(u16, Value)> {
     }
     Ok((
         200,
-        json!({"status":"updated","item":document::api(&d,true)}),
+        json!({"status":"updated","item":document::with_usage(&s.db,&d,true)?}),
     ))
 }

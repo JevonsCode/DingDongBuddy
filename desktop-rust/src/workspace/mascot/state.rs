@@ -22,6 +22,8 @@ pub(super) struct State {
     tap_window_ends: u64,
     taps: u8,
     thinking_ends: u64,
+    #[cfg(windows)]
+    preview_until: u64,
 }
 impl State {
     pub(super) fn new(now: u64) -> Self {
@@ -34,6 +36,8 @@ impl State {
             tap_window_ends: 0,
             taps: 0,
             thinking_ends: 0,
+            #[cfg(windows)]
+            preview_until: 0,
         }
     }
     pub(super) fn tap(&mut self, now: u64) {
@@ -67,6 +71,9 @@ impl State {
         if now < self.thinking_ends {
             return Pose::Thinking;
         }
+        self.base_pose(now)
+    }
+    fn base_pose(&self, now: u64) -> Pose {
         if self.unseen {
             return Pose::Reminder;
         }
@@ -76,10 +83,36 @@ impl State {
             _ => Pose::Normal,
         }
     }
-    pub(super) fn next_wake(&self, now: u64) -> Option<u64> {
-        if self.thinking_ends > now {
-            return Some(self.thinking_ends - now);
+    #[cfg(windows)]
+    pub(super) fn preview_sleep(&mut self, now: u64) {
+        self.preview_until = now.saturating_add(2_000);
+    }
+    #[cfg(windows)]
+    pub(super) fn tray_idle(&self, now: u64) -> crate::platform::TrayIdle {
+        use crate::platform::TrayIdle;
+        if now < self.preview_until {
+            return TrayIdle::Sleeping;
         }
+        // Popup taps are local. Only delivered, unacknowledged notifications
+        // may light the tray, not unread history left in the activity list.
+        match self.base_pose(now) {
+            Pose::Resting => TrayIdle::Resting,
+            Pose::Sleeping => TrayIdle::Sleeping,
+            _ => TrayIdle::Awake,
+        }
+    }
+    pub(super) fn next_wake(&self, now: u64) -> Option<u64> {
+        let thinking = self.thinking_ends.checked_sub(now).filter(|&ms| ms > 0);
+        #[cfg(windows)]
+        let preview = self.preview_until.checked_sub(now).filter(|&ms| ms > 0);
+        #[cfg(not(windows))]
+        let preview = None;
+        [thinking, preview, self.next_idle(now)]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+    fn next_idle(&self, now: u64) -> Option<u64> {
         if self.unseen {
             return None;
         }
@@ -129,6 +162,40 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::{Pose, State};
+    #[cfg(windows)]
+    #[test]
+    fn tray_uses_real_idle_time_during_taps_and_temporary_previews() {
+        use crate::platform::TrayIdle::*;
+        let mut state = State::new(0);
+        state.agent(2, Some(1000), false);
+        for at in [179_100, 179_200, 179_300] {
+            state.tap(at);
+        }
+        assert_eq!(state.pose(179_500), Pose::Thinking);
+        assert_eq!(state.tray_idle(179_500), Awake);
+        assert_eq!(state.next_wake(179_500), Some(500));
+        assert_eq!(state.tray_idle(180_000), Resting);
+        assert_eq!(state.next_wake(180_000), Some(1300));
+        state.preview_sleep(200_000);
+        assert_eq!(state.tray_idle(200_000), Sleeping);
+        assert_eq!(state.pose(200_000), Pose::Resting);
+        state.preview_sleep(201_000);
+        assert_eq!(state.next_wake(202_000), Some(1000));
+        assert_eq!(state.tray_idle(202_999), Sleeping);
+        assert_eq!(state.tray_idle(203_000), Resting);
+        assert_eq!(state.tray_idle(300_000), Sleeping);
+        assert_eq!(state.next_wake(300_000), None);
+        state.captured(301_000);
+        assert_eq!(state.tray_idle(301_000), Awake);
+        state.preview_sleep(481_000);
+        state.agent(481_010, Some(1001), true);
+        assert_eq!(state.next_wake(481_010), Some(1990));
+        assert_eq!(state.tray_idle(483_000), Awake);
+        assert_eq!(state.next_wake(483_000), None);
+        state.agent(890_000, Some(1001), false);
+        assert_eq!(state.tray_idle(890_000), Awake);
+        assert_eq!(state.next_wake(890_000), Some(180_000));
+    }
     #[test]
     fn idle_transitions_share_the_wake_baseline_and_old_history_does_not_wake() {
         let mut s = State::new(0);

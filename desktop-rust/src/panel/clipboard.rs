@@ -3,19 +3,24 @@ use crate::locale::ui;
 use gpui_component::input::InputEvent;
 
 mod preview;
+mod record;
 #[cfg(test)]
 mod tests;
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) record: Option<crate::resource_manager::ClipRecord>,
+    pub(super) scroll: ScrollHandle,
+    library_review: Option<crate::resource_manager::Removal>,
     preview: Option<Entity<InputState>>,
-    preview_width: std::cell::Cell<Option<Pixels>>,
     copied: Option<std::time::Instant>,
+    code: Option<Arc<qrcode::QrCode>>,
+    show_qr: bool,
 }
 
 impl Page {
     fn previews_item(&self, item: &Item) -> bool {
-        matches!(self, Self::Detail(preview) if preview.id == item.id && preview.section == item.section)
+        matches!(self, Self::Detail(preview) | Self::ClipRecord(preview) if preview.id == item.id && preview.section == item.section)
     }
 
     fn preview_text(&self) -> Option<&str> {
@@ -23,7 +28,6 @@ impl Page {
             Self::Detail(i) if !matches!(i.kind.as_str(), "image" | "sensitive" | "mcp") => {
                 Some(&i.body)
             }
-            Self::Qr(text, _) => Some(text),
             _ => None,
         }
     }
@@ -37,25 +41,61 @@ impl Page {
     }
 }
 
+fn preview_code(store: &Store, item: &Item) -> Option<Arc<qrcode::QrCode>> {
+    // Upper bound even for an all-numeric symbol. Let the encoder check
+    // actual capacity at correction level M, preserving every original byte.
+    const MAX: usize = 7089;
+    let hidden;
+    let text = match item.kind.as_str() {
+        "file" | "file-url" | "image" | "mcp" => return None,
+        "sensitive" => {
+            hidden = store.protected_qr_text(item, MAX).ok()??;
+            &hidden
+        }
+        _ => &item.body,
+    };
+    if text.len() > MAX || text.trim().is_empty() {
+        return None;
+    }
+    qrcode::QrCode::new(text.as_bytes()).ok().map(Arc::new)
+}
+
 impl Panel {
     pub(crate) fn previews_item(&self, item: &Item) -> bool {
         self.page.previews_item(item)
     }
 
     pub(super) fn bind_clipboard(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = self.page.preview_text() {
-            // Even numeric QR payloads cannot exceed 7089 bytes. Avoid doing
-            // QR work for large clipboard entries.
-            if !text.is_empty() && text.len() <= 7089 {
-                self.code = qrcode::QrCode::new(text.as_bytes()).ok().map(Arc::new);
+        if let Page::Delete(Section::Library, item) = &self.page {
+            match crate::resource_manager::Removal::for_card(&self.store, item) {
+                Ok(review) => self.clip_state.library_review = Some(review),
+                Err(e) => {
+                    self.error = crate::locale::search_term(&e.to_string())
+                        .unwrap_or(&e.to_string())
+                        .to_owned()
+                }
             }
-            if matches!(self.page, Page::Detail(_)) {
-                self.clip_state.preview = Some(cx.new(|c| {
-                    InputState::new(w, c)
-                        .multi_line(true)
-                        .default_value(text.to_owned())
-                }));
+        }
+        if let Page::Detail(item) = &self.page {
+            self.clip_state.code = preview_code(&self.store, item);
+        }
+        let text = if let Page::ClipRecord(item) = &self.page {
+            match crate::resource_manager::ClipRecord::load(&self.store, item) {
+                Ok((record, text)) => {
+                    self.clip_state.record = Some(record);
+                    text
+                }
+                Err(_) => {
+                    self.error = ui("条目已变化，请重新选择").into();
+                    None
+                }
             }
+        } else {
+            self.page.preview_text().map(str::to_owned)
+        };
+        if let Some(text) = text {
+            self.clip_state.preview =
+                Some(cx.new(|c| InputState::new(w, c).multi_line(true).default_value(text)));
         }
         if matches!(self.page, Page::Share(_))
             && let Some(devices) = &self.device_screen
@@ -141,7 +181,12 @@ impl Panel {
         self.finish_clip(result, w, cx)
     }
 
-    fn finish_clip(&mut self, result: anyhow::Result<()>, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn finish_clip(
+        &mut self,
+        result: anyhow::Result<()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match result {
             Ok(()) => {
                 if let Page::ClipboardEdit(item, _)
@@ -279,7 +324,14 @@ impl Panel {
                                     .font_weight(FontWeight::MEDIUM)
                                     .truncate(),
                             )
-                            .child(label("已删除的记录无法恢复。", 12., p.sub)),
+                            .child(label("已删除的记录无法恢复。", 12., p.sub))
+                            .when_some(
+                                self.clip_state
+                                    .library_review
+                                    .as_ref()
+                                    .and_then(|r| r.effects()),
+                                |v, text| v.child(label(text, 12., p.sub).line_height(px(18.))),
+                            ),
                     ),
             )
             .child(div().flex_1())
@@ -290,25 +342,34 @@ impl Panel {
                     .child(button("cancel", "取消", false, p, |_, w, _| {
                         w.remove_window()
                     }))
-                    .child(button(
-                        "confirm",
-                        "删除",
-                        true,
-                        p.destructive(),
-                        cx.listener(|s, _, w, c| {
-                            let Page::Delete(section, item) = &s.page else {
-                                return;
-                            };
-                            let result = if *section == Section::Library && item.kind == "skill" {
-                                crate::bridge::library_api::remove_editor_resource(
-                                    &s.store, &item.id,
-                                )
-                            } else {
-                                s.store.remove(*section, &item.id)
-                            };
-                            s.finish_clip(result, w, c)
-                        }),
-                    )),
+                    .when(
+                        item.section != Section::Library
+                            || self.clip_state.library_review.is_some(),
+                        |v| {
+                            v.child(button(
+                                "confirm",
+                                "删除",
+                                true,
+                                p.destructive(),
+                                cx.listener(|s, _, w, c| {
+                                    let Page::Delete(section, item) = &s.page else {
+                                        return;
+                                    };
+                                    if *section == Section::Library {
+                                        if let Some(review) = s.clip_state.library_review.clone() {
+                                            s.run_removal(review, w, c);
+                                        }
+                                        return;
+                                    }
+                                    let result = s.store.change_clipboard_card(
+                                        item,
+                                        store::clipboard_edit::CardChange::Delete,
+                                    );
+                                    s.finish_clip(result, w, c)
+                                }),
+                            ))
+                        },
+                    ),
             )
             .into_any_element()
     }

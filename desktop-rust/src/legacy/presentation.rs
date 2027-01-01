@@ -2,6 +2,7 @@ use super::Imported;
 use crate::startup_preferences::LAUNCH_AT_LOGIN;
 use crate::store::activity_policy as activity;
 use crate::store::reminder_timing::{MINIMUM_CHOICES, QuietHours, ReminderTiming};
+use crate::store::reminders::sources::{SUBAGENTS, VOICE};
 use crate::store::retention::{DAYS, ITEMS};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Transaction, params};
@@ -21,6 +22,8 @@ pub(super) const UPGRADE_KEYS: &[&str] = &[
     WORKSPACE,
     crate::design::OPACITY_KEY,
     NOTIFICATIONS,
+    VOICE,
+    SUBAGENTS,
     activity::REMEMBER,
     activity::ITEMS,
     ITEMS,
@@ -37,6 +40,8 @@ pub(super) const KEYS: &[&str] = &[
     THEME,
     WORKSPACE,
     NOTIFICATIONS,
+    VOICE,
+    SUBAGENTS,
     SYMBOLS,
     TOKENS,
     MIGRATED_TOKENS,
@@ -129,6 +134,8 @@ pub(super) fn import(
         ),
         (WORKSPACE, "default_tab", "默认工作区"),
         (NOTIFICATIONS, "reminderTiming", "提醒时段"),
+        (VOICE, VOICE, "Codex 语音任务提醒"),
+        (SUBAGENTS, SUBAGENTS, "子智能体提醒"),
         (SYMBOLS, SYMBOLS, "会话标记"),
         (
             crate::api_port::KEY,
@@ -202,7 +209,7 @@ pub(super) fn import(
                 .context("保留天数格式无效"),
             NOTIFICATIONS => rules(raw),
             SYMBOLS => symbols(raw),
-            activity::REMEMBER | activity::GROUP => raw
+            VOICE | SUBAGENTS | activity::REMEMBER | activity::GROUP => raw
                 .as_bool()
                 .map(|v| v.to_string())
                 .context("最近通知开关格式无效"),

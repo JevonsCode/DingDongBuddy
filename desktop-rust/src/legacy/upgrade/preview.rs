@@ -71,7 +71,7 @@ impl Source {
         Ok([history, archive, resources as i64, activity as i64])
     }
     pub(crate) fn preview(&self, remember: bool) -> String {
-        match self.counts(remember) {
+        let mut text = match self.counts(remember) {
             Ok([history, archives, resources, activity]) => crate::locale::message(
                 "旧库预览 · 历史 {history} · 归档 {archives} · 资源 {resources} · 动态 {activity}",
                 &[
@@ -82,6 +82,14 @@ impl Source {
                 ],
             ),
             Err(_) => crate::locale::ui("无法完整预览，请先检查旧版资料。").to_owned(),
+        };
+        if self
+            .folder
+            .join(crate::resource_transfer::HISTORY_FILE)
+            .is_file()
+        {
+            text.push_str(crate::locale::ui(" · 含资源导入历史"));
         }
+        text
     }
 }

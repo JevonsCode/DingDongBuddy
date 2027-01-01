@@ -8,6 +8,10 @@ const VERSION: &str = "dingdong.telemetry.lastVersion";
 const BUILD: &str = "dingdong.telemetry.lastBuild";
 const PENDING: &str = "dingdong.telemetry.pendingLifecycleEvent";
 const ENDPOINT: &str = "https://dingdong.xn--m8txu.com/v1/telemetry/lifecycle";
+// Flutter saved "enabled" by default. Only a deliberate choice in the
+// installed Rust UI can authorize delivery, even after an old backup import.
+const OPT_IN: &str = "dingdong.telemetry.localOptIn.v2";
+const PREVIEW_CHOICE: &str = "dingdong.telemetry.previewChoice.v2";
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,12 +44,61 @@ fn put(db: &Connection, key: &str, value: &str) -> Result<()> {
     )?;
     Ok(())
 }
+pub(crate) fn isolated() -> bool {
+    cfg!(feature = "preview")
+        || crate::releases::VERSION.contains("-dev.")
+        || std::env::args_os().any(|arg| arg == "--profile")
+}
+
+fn opted_in(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT count(*) = 2 FROM settings WHERE key IN (?1, ?2) AND value = 'enabled'",
+        [OPT_IN, crate::releases::CONSENT],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn consent(db: &Connection) -> Result<bool> {
+    if isolated() {
+        return Ok(get(db, PREVIEW_CHOICE)?.as_deref() == Some("enabled"));
+    }
+    opted_in(db)
+}
+
+pub(crate) fn set_consent(db: &Connection, enabled: bool) -> Result<()> {
+    save_choice(db, enabled, isolated())
+}
+
+fn save_choice(db: &Connection, enabled: bool, isolated: bool) -> Result<()> {
+    let value = if enabled { "enabled" } else { "disabled" };
+    if isolated {
+        return put(db, PREVIEW_CHOICE, value);
+    }
+    let tx = rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    put(&tx, crate::releases::CONSENT, value)?;
+    put(&tx, OPT_IN, value)?;
+    // Never replay a queued event from before the user's current consent.
+    tx.execute("DELETE FROM settings WHERE key=?", [PENDING])?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn uuid(db: &Connection) -> Result<String> {
     Ok(db.query_row("SELECT lower(hex(randomblob(4))||'-'||hex(randomblob(2))||'-4'||substr(hex(randomblob(2)),2)||'-'||substr('89ab',(random() & 3)+1,1)||substr(hex(randomblob(2)),2)||'-'||hex(randomblob(6)))",[],|r|r.get(0))?)
 }
+// Match the desktop lifecycle protocol used by the relay.
+fn architecture(arch: &str) -> &'static str {
+    match arch {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        "x86" => "x86",
+        _ => "other",
+    }
+}
+
 fn next(db: &mut Connection, version: &str, build: &str) -> Result<Option<Event>> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if get(&tx, crate::releases::CONSENT)?.as_deref() == Some("disabled") {
+    if !opted_in(&tx)? {
         tx.execute("DELETE FROM settings WHERE key=?", [PENDING])?;
         tx.commit()?;
         return Ok(None);
@@ -70,12 +123,13 @@ fn next(db: &mut Connection, version: &str, build: &str) -> Result<Option<Event>
             id
         }
     };
-    let existing = get(&tx, "had-existing-profile")?.as_deref() == Some("true");
+    let existing = get(&tx, "had-existing-profile")?.as_deref() == Some("true")
+        || get(&tx, crate::legacy::upgrade::CHOICE)?.as_deref() == Some("imported");
     let event = Event {
         schema_version: 1,
         event_id: uuid(&tx)?,
         installation_id,
-        event: if existing || previous_version.is_some() {
+        event: if existing || previous_version.is_some() || previous_build.is_some() {
             "upgrade"
         } else {
             "install"
@@ -86,7 +140,7 @@ fn next(db: &mut Connection, version: &str, build: &str) -> Result<Option<Event>
         previous_version,
         previous_build,
         platform: std::env::consts::OS.into(),
-        architecture: std::env::consts::ARCH.into(),
+        architecture: architecture(std::env::consts::ARCH).into(),
         occurred_at: chrono::Utc::now().to_rfc3339(),
     };
     put(&tx, PENDING, &serde_json::to_string(&event)?)?;
@@ -100,23 +154,30 @@ fn deliver(
     mut send: impl FnMut(&Event) -> Result<()>,
 ) -> Result<()> {
     while let Some(event) = next(db, version, build)? {
-        if get(db, crate::releases::CONSENT)?.as_deref() == Some("disabled") {
-            continue;
+        // Revocation clears the queue. A rapid off/on can restore the
+        // opt-in while invalidating the event prepared by this worker.
+        if !opted_in(db)? || !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM settings WHERE key=? AND json_extract(value,'$.eventId')=?)",
+            (PENDING, &event.event_id),
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(());
         }
         send(&event)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        put(&tx, VERSION, &event.current_version)?;
-        put(&tx, BUILD, &event.current_build)?;
-        tx.execute("DELETE FROM settings WHERE key=? AND json_valid(value) AND json_extract(value,'$.eventId')=?",(PENDING,&event.event_id))?;
+        if tx.execute(
+            "DELETE FROM settings WHERE key=? AND json_valid(value) AND json_extract(value,'$.eventId')=?",
+            (PENDING, &event.event_id),
+        )? == 1 {
+            put(&tx, VERSION, &event.current_version)?;
+            put(&tx, BUILD, &event.current_build)?;
+        }
         tx.commit()?;
     }
     Ok(())
 }
 pub(crate) fn sync(dir: &Path) -> Result<()> {
-    if cfg!(feature = "preview")
-        || crate::releases::VERSION.contains("-dev.")
-        || std::env::args_os().any(|arg| arg == "--profile")
-    {
+    if isolated() {
         return Ok(());
     }
     static SYNC: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -149,9 +210,74 @@ pub(crate) fn sync(dir: &Path) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn migrated_profile_is_an_upgrade_with_a_supported_architecture() -> Result<()> {
+        for (target, expected) in [
+            ("x86_64", "x64"),
+            ("aarch64", "arm64"),
+            ("x86", "x86"),
+            ("unknown", "other"),
+        ] {
+            assert_eq!(architecture(target), expected);
+        }
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)")?;
+        put(&db, "had-existing-profile", "false")?;
+        put(&db, crate::legacy::upgrade::CHOICE, "imported")?;
+        save_choice(&db, true, false)?;
+        let event = next(&mut db, "2", "2")?.unwrap();
+        assert_eq!(event.event, "upgrade");
+        assert_eq!(event.architecture, architecture(std::env::consts::ARCH));
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_default_or_preview_choice_never_authorizes_reporting() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)")?;
+        for old in [None, Some("enabled"), Some("disabled"), Some("unknown")] {
+            if let Some(value) = old {
+                put(&db, crate::releases::CONSENT, value)?;
+            }
+            put(&db, PENDING, "old event")?;
+            save_choice(&db, true, true)?;
+            assert!(!opted_in(&db)?);
+            deliver(&mut db, "2", "2", |_| panic!("no explicit consent"))?;
+            for key in [OPT_IN, PENDING, ID, VERSION, BUILD] {
+                assert_eq!(get(&db, key)?, None, "{key}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn opting_out_clears_pending_and_reenabling_cannot_replay_it() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)")?;
+        put(&db, "had-existing-profile", "true")?;
+        save_choice(&db, true, false)?;
+        assert!(opted_in(&db)?);
+        let old = next(&mut db, "2", "2")?.unwrap();
+        assert_eq!(old.event, "upgrade");
+        save_choice(&db, false, false)?;
+        assert!(get(&db, PENDING)?.is_none());
+        // A legacy setting alone cannot undo a local opt-out.
+        put(&db, crate::releases::CONSENT, "enabled")?;
+        assert!(!opted_in(&db)?);
+        save_choice(&db, true, false)?;
+        let new = next(&mut db, "3", "3")?.unwrap();
+        assert_eq!(new.current_version, "3");
+        assert_ne!(old.event_id, new.event_id);
+        put(&db, crate::releases::CONSENT, "disabled")?;
+        deliver(&mut db, "3", "3", |_| panic!("legacy opt-out"))?;
+        assert!(get(&db, PENDING)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn failed_delivery_retries_same_event_disable_clears_pending_and_upgrades_once() -> Result<()> {
         let mut db = Connection::open_in_memory()?;
         db.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)")?;
+        save_choice(&db, true, false)?;
         let mut first = String::new();
         assert!(
             deliver(&mut db, "1", "1", |ev| {
@@ -166,9 +292,9 @@ mod tests {
             Ok(())
         })?;
         deliver(&mut db, "1", "1", |_| panic!("duplicate"))?;
-        put(&db, crate::releases::CONSENT, "disabled")?;
+        save_choice(&db, false, false)?;
         deliver(&mut db, "2", "2", |_| panic!("after opt out"))?;
-        put(&db, crate::releases::CONSENT, "enabled")?;
+        save_choice(&db, true, false)?;
         deliver(&mut db, "2", "2", |ev| {
             assert_eq!(ev.event, "upgrade");
             assert_eq!(ev.previous_version.as_deref(), Some("1"));

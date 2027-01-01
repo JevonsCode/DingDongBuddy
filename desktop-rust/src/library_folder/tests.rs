@@ -73,6 +73,37 @@ fn packages_prompts_and_multi_server_tools_preserve_identity_and_attachments() -
 }
 
 #[test]
+fn library_toggle_pauses_watch_and_stale_actions_without_forgetting_folder() -> Result<()> {
+    let (_tmp, store, mut config) = setup()?;
+    config.auto = true;
+    config.save(&store)?;
+    fs::write(config.root.join("prompts/notes.md"), "preserved")?;
+    let pending = rows(&store, &config)?;
+    Modules {
+        library: false,
+        ..Modules::default()
+    }
+    .save(&store)?;
+    assert!(!automatic(&store.dir)?);
+    assert!(review(&store, config.clone()).is_err());
+    assert!(persist::pull(&store, &config, &pending[0], true).is_err());
+    assert!(persist::initialize(&store, &config).is_err());
+    assert!(Config::default().save(&store).is_err());
+    assert!(Config::load(&store)? == config);
+
+    Modules {
+        notifications: false,
+        clipboard: false,
+        library: true,
+    }
+    .save(&store)?;
+    assert!(automatic(&store.dir)?);
+    assert!(!automatic(&store.dir)?);
+    assert_eq!(rows(&store, &config)?[0].state, State::Same);
+    Ok(())
+}
+
+#[test]
 fn simultaneous_changes_and_removals_are_never_automatic() -> Result<()> {
     let (_tmp, store, mut config) = setup()?;
     let file = config.root.join("prompts/notes.md");

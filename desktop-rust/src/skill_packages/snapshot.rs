@@ -1,3 +1,5 @@
+#[path = "flutter.rs"]
+pub(super) mod flutter;
 #[path = "platform.rs"]
 mod platform;
 #[path = "walk.rs"]
@@ -38,6 +40,31 @@ impl Snapshot {
         Ok(snapshot)
     }
 
+    /// Import only the explicit in-memory files. The bundled Skill never needs
+    /// a temporary source directory or network access.
+    pub(super) fn from_bytes(store: &super::Objects, files: &[(&str, &[u8])]) -> io::Result<Self> {
+        let mut entries = BTreeMap::new();
+        for &(path, bytes) in files {
+            let entry = store.capture(&mut io::Cursor::new(bytes), 32 << 20)?;
+            store.copy_verified(&entry, &mut io::sink())?;
+            if entries.insert(path.to_owned(), entry).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "duplicate package path",
+                ));
+            }
+        }
+        let snapshot = Self {
+            manifest: Manifest {
+                files: entries,
+                empty_dirs: BTreeSet::new(),
+            },
+            objects: Some(store.clone()),
+        };
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
+
     pub(crate) fn inspect_selected(root: &Path) -> io::Result<Self> {
         let (files, empty_dirs) = walk::read_files(root, None)?;
         let manifest = Manifest { files, empty_dirs };
@@ -71,6 +98,22 @@ impl Snapshot {
             io::Error::new(io::ErrorKind::NotFound, format!("file not found: {}", name))
         })?;
         self.objects()?.copy_verified(entry, dest)
+    }
+
+    /// Only for a private, newly created regular file. Never chmod a blob
+    /// or reopen an existing path to grant permissions.
+    pub(crate) fn write_new_file(&self, name: &str, file: &mut std::fs::File) -> io::Result<()> {
+        self.copy_file(name, file)?;
+        #[cfg(unix)]
+        if self.files()[name].executable {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(io::Error::other("unexpected link in Skill staging area"));
+            }
+            file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
     }
 
     pub fn body(&self) -> io::Result<String> {
@@ -120,6 +163,14 @@ impl Snapshot {
             hasher.update(dir.as_bytes());
         }
 
+        // Keep v2 hashes byte-identical for old manifests with no modes.
+        for (path, entry) in &self.manifest.files {
+            if entry.executable {
+                hasher.update((u64::MAX - 1).to_be_bytes());
+                hasher.update((path.len() as u64).to_be_bytes());
+                hasher.update(path.as_bytes());
+            }
+        }
         format!("{:x}", hasher.finalize())
     }
     pub(super) fn validate(&self) -> io::Result<()> {
@@ -231,7 +282,6 @@ pub(super) fn writable_child_path(
     name: &std::ffi::OsStr,
 ) -> io::Result<(Vec<std::fs::File>, std::path::PathBuf)> {
     use std::fs;
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
     let strict = pin_directory(parent)?;
 
@@ -248,7 +298,21 @@ pub(super) fn writable_child_path(
 
     let marker_file = platform::open_checked(&marker, true)?;
 
-    let parent_file = fs::OpenOptions::new()
+    let mut handles = permit_child_writes(strict, parent)?;
+    handles.push(marker_file);
+
+    Ok((handles, parent.join(name)))
+}
+
+/// Keep the directory non-removable while allowing atomic file replacement.
+/// Acquire the new handle before dropping the stricter leaf guard.
+#[cfg(windows)]
+pub(super) fn permit_child_writes(
+    mut handles: Vec<std::fs::File>,
+    parent: &Path,
+) -> io::Result<Vec<std::fs::File>> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let parent_file = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(1 | 2)
         .custom_flags(0x00200000 | 0x02000000)
@@ -269,12 +333,9 @@ pub(super) fn writable_child_path(
         ));
     }
 
-    let mut handles = strict;
     handles.pop();
     handles.push(parent_file);
-    handles.push(marker_file);
-
-    Ok((handles, parent.join(name)))
+    Ok(handles)
 }
 
 #[cfg(not(windows))]
@@ -419,6 +480,7 @@ mod tests {
                 BlobRef {
                     hash,
                     bytes: bytes.len() as u64,
+                    executable: false,
                 },
             );
         }
@@ -431,6 +493,26 @@ mod tests {
             objects: None,
         }
     }
+    #[test]
+    fn mode_changes_manifest_not_object_and_legacy_bytes_round_trip() {
+        let mut snap = snapshot(BTreeMap::from([(
+            "SKILL.md".to_owned(),
+            b"sample".to_vec(),
+        )]));
+        let bytes = serde_json::to_string(&snap.manifest).unwrap();
+        assert!(!bytes.contains("executable"));
+        let prior = snap.digest();
+        snap.manifest = serde_json::from_str(&bytes).unwrap();
+        assert_eq!(snap.digest(), prior);
+        snap.manifest.files.get_mut("SKILL.md").unwrap().executable = true;
+        assert_ne!(snap.digest(), prior);
+        assert!(
+            serde_json::to_string(&snap.manifest)
+                .unwrap()
+                .contains("executable")
+        );
+    }
+
     #[test]
     fn missing_skill_md() {
         let mut files = BTreeMap::new();

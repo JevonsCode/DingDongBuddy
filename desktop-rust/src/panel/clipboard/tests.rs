@@ -18,7 +18,7 @@ fn clip(kind: &str) -> Item {
 }
 
 #[test]
-fn hidden_records_have_no_text_viewer_or_qr_and_cannot_open_body_editors() {
+fn hidden_records_have_no_text_viewer_and_cannot_open_body_editors() {
     let hidden = clip("sensitive");
     assert!(Page::Detail(hidden.clone()).preview_text().is_none());
     assert!(!visible_title(&hidden).contains(&hidden.title));
@@ -39,6 +39,20 @@ fn hidden_records_have_no_text_viewer_or_qr_and_cannot_open_body_editors() {
         Page::Detail(text.clone()).preview_text(),
         Some(text.body.as_str())
     );
+}
+
+#[test]
+fn manager_records_open_separately_and_only_track_the_selected_row() {
+    let item = clip("text");
+    let record = Page::ClipRecord(item.clone());
+    assert!(record.available_in_clipboard_mode());
+    assert_ne!(record.slot(), Page::Detail(item.clone()).slot());
+    assert_eq!(record.size(), (660., 640.));
+    assert!(record.previews_item(&item));
+    let mut other = item;
+    other.section = Section::Archive;
+    assert!(!record.previews_item(&other));
+    assert!(Page::ClipRecord(clip("sensitive")).preview_text().is_none());
 }
 
 #[test]
@@ -121,11 +135,72 @@ fn standalone_workspaces_extend_the_caption_without_stealing_editor_guards() {
         Page::Voice(1),
         Page::Devices,
         Page::Detail(clip("text")),
-        Page::Qr("example".into(), Section::Clipboard),
+        Page::Qr(
+            qrcode::QrCode::new("example").unwrap().into(),
+            Section::Clipboard,
+        ),
     ] {
         assert!(page.immersive_preview(), "{}", page.caption());
         assert!(!page.editor_dialog());
     }
     // The manager intercepts the native close directly, including dirty drafts.
     assert!(!Page::Manager.guards_close());
+}
+
+#[test]
+fn qr_actions_require_a_portable_encodable_body() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = super::Store::open(dir.path(), false)?;
+    for kind in ["file", "file-url", "image", "mcp", "sensitive"] {
+        assert!(super::preview_code(&db, &clip(kind)).is_none());
+    }
+    let mut item = clip("text");
+    assert_eq!(Page::Detail(item.clone()).size(), (304., 420.));
+    item.section = Section::Archive;
+    for body in [
+        "".into(),
+        " \n\t".into(),
+        "a".repeat(2400),
+        "0".repeat(7090),
+    ] {
+        item.body = body;
+        assert!(super::preview_code(&db, &item).is_none());
+    }
+    item.body = "  合成测试\n".into();
+    let code = super::preview_code(&db, &item).unwrap();
+    let viewer = Page::Qr(code, item.section);
+    assert_eq!(viewer.size(), (620., 680.));
+    assert!(viewer.preview_text().is_none());
+    Ok(())
+}
+
+#[test]
+fn privacy_changes_block_stale_cards_and_local_attachments() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = super::Store::open(dir.path(), false)?;
+    db.db.execute_batch(
+        "INSERT INTO items VALUES('clip','id','text','QA','qa sample','[]','QA',0,0,1,1)",
+    )?;
+    let old = clip("text");
+    assert_eq!(db.card_body(&old)?, "qa sample");
+    db.db
+        .execute_batch("UPDATE items SET kind='sensitive' WHERE id='id'")?;
+    assert!(db.card_body(&old).is_err());
+    let mut hidden = clip("sensitive");
+    hidden.body.clear();
+    assert!(super::preview_code(&db, &hidden).is_some());
+    assert!(hidden.body.is_empty());
+    db.db
+        .execute_batch("INSERT INTO clipboard_formats VALUES('clip','id','CF_HDROP',x'00')")?;
+    assert!(super::preview_code(&db, &hidden).is_none());
+    db.db.execute_batch(
+        r#"DELETE FROM clipboard_formats;
+        INSERT INTO item_meta(section,id,tags) VALUES('clip','id','["file-url","image"]')"#,
+    )?;
+    assert!(super::preview_code(&db, &hidden).is_none());
+    db.db
+        .execute_batch("DELETE FROM item_meta; UPDATE items SET updated=42 WHERE id='id'")?;
+    assert!(db.card_body(&hidden).is_err());
+    assert!(super::preview_code(&db, &hidden).is_none());
+    Ok(())
 }

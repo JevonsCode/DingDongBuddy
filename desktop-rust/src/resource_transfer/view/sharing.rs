@@ -163,7 +163,7 @@ impl TransferView {
                     Ok((items, states)) => {
                         s.items = Arc::new(items);
                         s.outcomes = states;
-                        s.selected.clear();
+                        s.selected = Selection::new(&s.items, false);
                         s.plan = None;
                         s.opened = true;
                         s.origin = ("device".into(), sender);
@@ -234,7 +234,7 @@ impl TransferView {
                     result
                 }) {
                     Ok(()) => {
-                        s.notice = "已加入传输队列，可在设备页查看进度。".into();
+                        s.notice = ui("已加入传输队列，可在设备页查看进度。").into();
                         s.opened = true;
                     }
                     Err(e) => s.notice = e.to_string(),

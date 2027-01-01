@@ -28,28 +28,21 @@ impl Runtime {
             for peer in self.computers.values() {
                 hub.save(peer.clone());
             }
-        } else if self.computers.values().any(|p| !p.paused) {
-            self.open_hub()?;
         }
-        let mut reconnect = Vec::new();
         for peer in &self.phones {
             self.preferences.insert(
                 peer.id.clone(),
                 Preferences::read(&self.store.db, &peer.id)?,
             );
-            if !peer.paused && !self.links.contains_key(&peer.room) {
-                reconnect.push(peer.id.clone());
-            }
         }
-        for id in reconnect {
-            self.reconnect(&id)?;
-        }
-        Ok(())
+        self.resume_devices(Modules::read(&self.store.db)?)
     }
     pub(super) fn open_hub(&mut self) -> Result<()> {
         if self.hub.is_some() {
             return Ok(());
         }
+        let modules = Modules::read(&self.store.db)?;
+        ensure!(allows_peer(modules, true), "电脑同步已关闭");
         let net = storage::network(&self.store)?;
         self.network = Some(net.clone());
         let post = self.events.clone();
@@ -137,6 +130,9 @@ impl Runtime {
         Ok(())
     }
     pub(super) fn computer_event(&mut self, event: lan::Event) -> Result<()> {
+        if self.hub.is_none() {
+            return Ok(());
+        }
         match event {
             lan::Event::Changed => {}
             lan::Event::Notice(message) => self.notice = message,
@@ -237,7 +233,7 @@ impl Runtime {
                         if host {
                             let mut me = json!(self.local);
                             me["kind"] = json!("computer");
-                            link.writer.send(&json!({"type":"welcome","fileTransferVersion":2,"libraryBundleVersion":1,"host":me,"permissions":{"autoSendClipboard":self.details.get(&id).is_some_and(|d|d.auto),"receiveAgentNotifications":false,"transportPreference":"localNetwork"}}))?;
+                            link.writer.send(&json!({"type":"welcome","fileTransferVersion":2,"libraryBundleVersion":1,"host":me,"permissions":{"autoSendClipboard":Modules::read(&self.store.db)?.clipboard && self.details.get(&id).is_some_and(|d|d.auto),"receiveAgentNotifications":false,"transportPreference":"localNetwork"}}))?;
                         }
                         if let Some(name) = remote["name"]
                             .as_str()
@@ -258,19 +254,25 @@ impl Runtime {
                         }
                     }
                     "clipboard.create" => {
-                        if storage::receive_text(
-                            &self.store,
-                            &id,
-                            &pair.credential.peer.name,
-                            &body,
-                        )? {
+                        if Modules::read(&self.store.db)?.clipboard
+                            && storage::receive_text(
+                                &self.store,
+                                &id,
+                                &pair.credential.peer.name,
+                                &body,
+                            )?
+                        {
                             self.revision = self.revision.wrapping_add(1);
                             self.notice = crate::locale::message(
                                 "已收到来自 {name} 的文本",
                                 &[("name", &pair.credential.peer.name)],
                             );
-                            self.desktop
-                                .write(body["content"].as_str().context("对方文本为空")?, vec![])?;
+                            if Modules::read(&self.store.db)?.clipboard {
+                                self.desktop.write(
+                                    body["content"].as_str().context("对方文本为空")?,
+                                    vec![],
+                                )?;
+                            }
                         }
                     }
                     "transfer.probe" => {
@@ -284,7 +286,7 @@ impl Runtime {
                         if body["itemId"] == files::BUNDLE
                             && (!link.bundles
                                 || link.version != 2
-                                || crate::clipboard_mode::enabled(&self.store))
+                                || !Modules::read(&self.store.db)?.library)
                         {
                             self.file_queue.push_back(files::Frame{peer:id,value:json!({"type":"transfer.reply","id":body["id"],"request":body["request"],"error":"item_unavailable"})});
                             return Ok(());
@@ -300,7 +302,9 @@ impl Runtime {
                             )?);
                             if self.files.received != previous {
                                 self.revision = self.revision.wrapping_add(1);
-                                if let Some(path) = self.files.delivered_file.take() {
+                                if let Some(path) = self.files.delivered_file.take()
+                                    && Modules::read(&self.store.db)?.clipboard
+                                {
                                     self.desktop.file(&path)?;
                                 }
                             }
@@ -389,6 +393,7 @@ impl Runtime {
         item: &str,
         manual: bool,
     ) -> Result<()> {
+        ensure!(Modules::read(&self.store.db)?.clipboard, "剪贴板已关闭");
         ensure!(self.online.contains_key(id), "设备当前离线");
         if let Some(path) = storage::item_file(&self.store, section, item)? {
             return self.start_file(id, path, Some(item.into()), None);
@@ -404,6 +409,9 @@ impl Runtime {
         Ok(())
     }
     pub(super) fn auto_clipboard(&mut self, item: &str) -> Result<()> {
+        if !Modules::read(&self.store.db)?.clipboard {
+            return Ok(());
+        }
         let allowed=self.store.db.query_row("SELECT EXISTS(SELECT 1 FROM list_cards c LEFT JOIN item_meta m USING(section,id) WHERE c.section='clip' AND c.id=? AND c.kind!='sensitive'
             AND NOT EXISTS(SELECT 1 FROM json_each(m.sources) WHERE value LIKE '来自 %') AND NOT EXISTS(SELECT 1 FROM json_each(m.tags) WHERE value LIKE 'device-origin:%'))",[item],|r|r.get::<_,bool>(0))?;
         if !allowed {

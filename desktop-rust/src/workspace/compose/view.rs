@@ -4,7 +4,7 @@ use crate::{
     design::*,
     locale::{message, ui},
     store::Item,
-    workspace::Workspace,
+    workspace::{Workspace, keyboard},
 };
 use gpui::{prelude::*, *};
 use gpui_component::{scroll::ScrollableElement, tooltip::Tooltip};
@@ -35,6 +35,20 @@ impl Render for DraftDrag {
 }
 
 impl Workspace {
+    fn discard_draft_rows(&mut self, cx: &mut Context<Self>) {
+        if self.tab == 2 {
+            self.content.update(cx, |list, _| list.discard_rows());
+        }
+    }
+
+    fn draft_failure(&mut self, error: &'static str, cx: &mut Context<Self>) {
+        if matches!(error, super::CHANGED | super::RETRY) {
+            self.discard_draft_rows(cx);
+            self.load_list(false, cx);
+        }
+        self.compose_notice(ui(error).into(), cx);
+    }
+
     fn edit_part(&mut self, index: usize, action: Edit, cx: &mut Context<Self>) {
         if self.tab != 2 {
             return;
@@ -46,7 +60,7 @@ impl Workspace {
                 .verify(&self.store)
                 .and_then(|()| draft.edit(index, action))
             {
-                self.compose_notice(ui(error).into(), cx);
+                self.draft_failure(error, cx);
             }
             cx.notify();
         }
@@ -81,12 +95,17 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(in crate::workspace) fn check_composition(&mut self, cx: &mut Context<Self>) {
+    // The caller refreshes the list on failure. Workspace::reload already
+    // schedules it, even when the composition is suspended on another tab.
+    pub(in crate::workspace) fn check_composition(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(draft) = &mut self.composer
             && let Err(error) = draft.verify(&self.store)
         {
+            self.discard_draft_rows(cx);
             self.compose_notice(ui(error).into(), cx);
+            return false;
         }
+        true
     }
 
     pub(in crate::workspace) fn forget_cancelled_draft(&mut self) {
@@ -108,7 +127,9 @@ impl Workspace {
             self.notice.clear();
             self.notice_expiry.take();
             self.composer = Some(draft);
-            self.check_composition(cx);
+            if !self.check_composition(cx) {
+                self.load_list(false, cx);
+            }
             w.focus(&self.focus);
             cx.notify();
         }
@@ -136,7 +157,7 @@ impl Workspace {
         if let Some(draft) = &mut self.composer
             && let Err(error) = draft.toggle(&self.store, item)
         {
-            self.compose_notice(ui(error).into(), cx);
+            self.draft_failure(error, cx);
         }
         cx.notify();
     }
@@ -152,7 +173,7 @@ impl Workspace {
         if draft.reviewing() {
             draft.preview = None;
         } else if let Err(error) = draft.verify(&self.store).and_then(|()| draft.preview()) {
-            self.compose_notice(ui(error).into(), cx);
+            self.draft_failure(error, cx);
         }
         w.focus(&self.focus);
         cx.notify();
@@ -171,7 +192,13 @@ impl Workspace {
                 );
                 w.focus(&self.focus);
             }
-            Err(error) => self.compose_notice(error.to_string(), cx),
+            Err(error) => {
+                if !draft.reviewing() {
+                    self.discard_draft_rows(cx);
+                    self.load_list(false, cx);
+                }
+                self.compose_notice(error.to_string(), cx)
+            }
         }
         cx.notify();
     }
@@ -184,7 +211,8 @@ impl Workspace {
     ) -> bool {
         let key = e.keystroke.key.as_str();
         let m = e.keystroke.modifiers;
-        if m.control && m.shift && key == "j" {
+        let command = keyboard::command_modifier(m);
+        if command && m.shift && key == "j" {
             if !e.is_held {
                 self.toggle_compose(w, cx);
             }
@@ -204,16 +232,29 @@ impl Workspace {
             } else {
                 self.toggle_compose(w, cx);
             }
-        } else if m.control && key == "enter" {
+        } else if command && key == "enter" {
             if !e.is_held {
                 self.copy_composition(w, cx);
             }
         } else if draft.reviewing() {
+            if !m.modified() && matches!(key, "left" | "right") {
+                let page = draft.preview.as_ref().and_then(|view| {
+                    if key == "left" {
+                        view.page.checked_sub(1)
+                    } else {
+                        (view.page + 1 < view.starts.len()).then_some(view.page + 1)
+                    }
+                });
+                if let Some(page) = page {
+                    self.show_draft_page(page, w, cx);
+                }
+                return true;
+            }
             if scroll_page(&draft.result_scroll, e) {
                 cx.notify();
                 return true;
             }
-            if m.control && key == "f" {
+            if command && !m.shift && key == "f" {
                 draft.preview = None;
                 cx.notify();
                 return false;
@@ -225,6 +266,18 @@ impl Workspace {
             return false;
         }
         true
+    }
+
+    fn show_draft_page(&mut self, page: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.check_composition(cx) {
+            self.load_list(false, cx);
+            return;
+        }
+        if let Some(draft) = &mut self.composer {
+            draft.turn_page(page);
+            w.focus(&self.focus);
+            cx.notify();
+        }
     }
 
     pub(in crate::workspace) fn compose_button(
@@ -255,7 +308,7 @@ impl Workspace {
                     ui(if active {
                         "取消拼接 · Esc"
                     } else {
-                        "按顺序拼接文字 · Ctrl+Shift+J"
+                        keyboard::key_hint("按顺序拼接文字 · ⌘⇧J", "按顺序拼接文字 · Ctrl+Shift+J")
                     })
                 })
                 .build(w, c)
@@ -313,7 +366,10 @@ impl Workspace {
                         cx.listener(|s, _, w, c| s.copy_composition(w, c)),
                     )
                     .tooltip(|w, c| {
-                        Tooltip::element(|_, _| ui("拼接复制 · Ctrl+Enter")).build(w, c)
+                        Tooltip::element(|_, _| {
+                            ui(keyboard::key_hint("拼接复制 · ⌘↩", "拼接复制 · Ctrl+Enter"))
+                        })
+                        .build(w, c)
                     }),
                 )
             })
@@ -496,7 +552,7 @@ impl Workspace {
                                 .verify(&s.store)
                                 .and_then(|()| draft.set_separator(sep))
                             {
-                                s.compose_notice(ui(error).into(), c);
+                                s.draft_failure(error, c);
                             }
                             c.notify();
                         }
@@ -576,14 +632,7 @@ impl Workspace {
                             p.sub,
                             p.surface,
                             p,
-                            cx.listener(move |s, _, w, c| {
-                                s.check_composition(c);
-                                if let Some(draft) = &mut s.composer {
-                                    draft.turn_page(page);
-                                    w.focus(&s.focus);
-                                    c.notify();
-                                }
-                            }),
+                            cx.listener(move |s, _, w, c| s.show_draft_page(page, w, c)),
                         )
                         .into_any_element()
                     } else {

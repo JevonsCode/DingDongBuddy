@@ -1,4 +1,89 @@
 use super::*;
+pub(super) const ENTRY_STEP: f32 = 56.;
+
+fn revision_time(rev: &Revision) -> String {
+    rev.recorded_at
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
+fn list_entry(
+    entry: Option<&Entry>,
+    title: String,
+    active: bool,
+    compact: bool,
+    p: Palette,
+) -> Div {
+    let source = match entry {
+        None => "未保存",
+        Some(e) if e.builtin.is_none() => "自定义",
+        Some(e) if e.file.is_some() => "本地覆盖",
+        Some(_) => "内置",
+    };
+    let invalid = entry.is_some_and(|e| e.error.is_some());
+    let badge = entry.map(|e| {
+        if invalid {
+            ("无效", p.danger, p.danger_bg)
+        } else if e.installed {
+            ("已检测", p.success, p.success_bg)
+        } else {
+            ("未检测到", p.sub, p.field)
+        }
+    });
+    let ink = if invalid {
+        p.danger
+    } else if active {
+        p.accent
+    } else {
+        p.ink
+    };
+    row()
+        .w_full()
+        .min_w_0()
+        .gap(px(8.))
+        .when(!compact, |r| {
+            r.child(icon(
+                if entry.is_none() {
+                    "circle-plus"
+                } else if invalid {
+                    "triangle-alert"
+                } else {
+                    "plug"
+                },
+                if active || invalid { ink } else { p.sub },
+                16.,
+            ))
+        })
+        .child(
+            column()
+                .min_w_0()
+                .flex_1()
+                .child(
+                    label(title, 13., ink)
+                        .w_full()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .when(active, |v| v.font_weight(FontWeight::SEMIBOLD)),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(px(4.))
+                        .child(label(source, 11., p.sub).min_w_0().flex_1().truncate())
+                        .when_some(badge, |r, (status, tint, background)| {
+                            r.child(
+                                label(status, 10., tint)
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .px(px(5.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(background)),
+                            )
+                        }),
+                ),
+        )
+}
 impl AdapterView {
     fn status(&self, p: Palette) -> Div {
         let mut out = form_card(p);
@@ -78,11 +163,7 @@ impl AdapterView {
             .map(|v| normalized(&v.document))
             .unwrap_or_default();
         for (i, rev) in revisions.iter().enumerate().rev() {
-            let time = rev
-                .recorded_at
-                .with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string();
+            let time = revision_time(rev);
             let current = i + 1 == revisions.len() && normalized(&rev.document) == reference;
             let mut line = row()
                 .gap(px(7.))
@@ -92,14 +173,18 @@ impl AdapterView {
             if current {
                 line = line.child(label("当前版本", 12., p.success));
             } else {
+                let comparison = rev.clone();
+                let restore = rev.clone();
                 line = line
                     .child(button(
                         ("adapter-diff", i),
                         "查看差异",
-                        self.comparison == Some(i),
+                        self.comparison.as_ref() == Some(rev),
                         p,
                         c.listener(move |s, _, _, c| {
-                            s.comparison = (s.comparison != Some(i)).then_some(i);
+                            s.comparison = (s.comparison.as_ref() != Some(&comparison))
+                                .then(|| comparison.clone());
+                            s.message.clear();
                             c.notify();
                         }),
                     ))
@@ -108,11 +193,13 @@ impl AdapterView {
                         "恢复此版本",
                         false,
                         p,
-                        c.listener(move |s, _, w, c| s.request(Action::Restore(i), w, c)),
+                        c.listener(move |s, _, w, c| {
+                            s.request(Action::Restore(restore.clone()), w, c)
+                        }),
                     ));
             }
             out = out.child(line);
-            if self.comparison == Some(i) {
+            if self.comparison.as_ref() == Some(rev) {
                 let draft = if self.editing {
                     self.editor.read(c).value().to_string()
                 } else {
@@ -145,35 +232,73 @@ impl AdapterView {
 impl Render for AdapterView {
     fn render(&mut self, w: &mut Window, c: &mut Context<Self>) -> impl IntoElement {
         let p = self.appearance.colors(w);
-        let rail = if w.viewport_size().width < px(700.) {
-            154.
-        } else {
-            198.
-        };
+        let compact = w.viewport_size().width < px(700.);
+        let rail = if compact { 172. } else { 230. };
+        // Reserve the scroll gutter, focus halo, insets and optional icon.
+        let name_width = px(rail - if compact { 36. } else { 60. });
         let mut list = column()
             .id("adapter-list")
+            .overflow_x_hidden()
+            .w_full()
+            .min_w_0()
             .flex_1()
             .min_h_0()
             .pr(px(14.))
             .track_scroll(&self.list_scroll)
             .overflow_y_scroll();
         self.entry_focus.clear();
+        if self.creating {
+            let title = crate::panel::fitted_line(
+                crate::locale::ui("新建适配器"),
+                name_width,
+                13.,
+                FontWeight::SEMIBOLD,
+                w,
+            );
+            list = list.child(
+                column().w_full().min_w_0().flex_none().p(px(3.)).child(
+                    column()
+                        .w_full()
+                        .h(px(ENTRY_STEP - 6.))
+                        .justify_center()
+                        .px(px(8.))
+                        .rounded(px(7.))
+                        .bg(rgb(p.selection))
+                        .child(list_entry(None, title, true, compact, p)),
+                ),
+            );
+        }
         for (i, entry) in self.snapshot.rows.iter().enumerate() {
             let target = key(entry);
             let active = self.selected.as_ref().is_some_and(|v| key(v) == target);
-            let source = match (entry.builtin.is_some(), entry.file.is_some()) {
-                (true, true) => "本地覆盖",
-                (true, false) => "内置",
-                _ => "自定义",
-            };
-            let focus = crate::panel::list_focus("adapter-focus", i, &self.list_scroll, w, c)
-                .tab_stop(true);
+            let position = i + usize::from(self.creating);
+            let focus =
+                crate::panel::list_focus("adapter-focus", position, &self.list_scroll, w, c)
+                    .tab_stop(true);
+            let caption = crate::panel::fitted_line(
+                &entry.name,
+                name_width,
+                13.,
+                if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                },
+                w,
+            );
+            let tooltip = (caption != entry.name).then(|| entry.name.clone());
             let button = focusable_control(column().id(("adapter-entry", i)), p)
                 .track_focus(&focus)
                 .w_full()
                 .flex_none()
                 .px(px(8.))
-                .py(px(8.))
+                .h(px(ENTRY_STEP - 6.))
+                .justify_center()
+                .when_some(tooltip, |v, name| {
+                    v.tooltip(move |w, c| {
+                        gpui_component::tooltip::Tooltip::new(name.clone()).build(w, c)
+                    })
+                })
                 .rounded(px(7.))
                 .cursor_pointer()
                 .when(active, |v| v.bg(rgb(p.selection)))
@@ -181,24 +306,17 @@ impl Render for AdapterView {
                 .on_click(
                     c.listener(move |s, _, w, c| s.request(Action::Select(target.clone()), w, c)),
                 )
-                .child(
-                    label(
-                        entry.name.clone(),
-                        13.,
-                        if entry.error.is_some() {
-                            p.danger
-                        } else if active {
-                            p.accent
-                        } else {
-                            p.ink
-                        },
-                    )
-                    .truncate(),
-                )
-                .child(label(source, 11., p.sub));
+                .child(list_entry(Some(entry), caption, active, compact, p));
             self.entry_focus.push(focus);
             // Account for the focus ring even at the clipping boundary.
-            list = list.child(column().flex_none().p(px(3.)).child(button));
+            list = list.child(
+                column()
+                    .w_full()
+                    .min_w_0()
+                    .flex_none()
+                    .p(px(3.))
+                    .child(button),
+            );
         }
         let mut details = column()
             .id("adapter-details")
@@ -211,18 +329,38 @@ impl Render for AdapterView {
             .py(px(4.))
             .pr(px(10.))
             .overflow_y_scroll();
-        let title = self
-            .selected
-            .as_ref()
-            .map(|e| e.name.clone())
-            .unwrap_or_else(|| crate::locale::ui("新建适配器").into());
-        let mut header = row().justify_between().gap(px(6.)).child(
-            label(title, 18., p.ink)
-                .min_w_0()
-                .flex_1()
-                .truncate()
-                .font_weight(FontWeight::SEMIBOLD),
+        let title = self.selected.as_ref().map_or_else(
+            || crate::locale::ui("新建适配器").to_owned(),
+            |entry| {
+                // Both columns share the panel padding. Leave space for the
+                // translated edit/status control, gap, and detail insets.
+                let reserved = if crate::locale::language_code() == "zh" {
+                    156.
+                } else {
+                    196.
+                };
+                crate::panel::fitted_line(
+                    &entry.name,
+                    (w.viewport_size().width - px(rail + reserved)).max(px(32.)),
+                    18.,
+                    FontWeight::SEMIBOLD,
+                    w,
+                )
+            },
         );
+        let mut header = row()
+            .w_full()
+            .min_w_0()
+            .justify_between()
+            .gap(px(6.))
+            .child(
+                label(title, 18., p.ink)
+                    .min_w_0()
+                    .flex_1()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .font_weight(FontWeight::SEMIBOLD),
+            );
         if self.selected.is_some() {
             header = header.child(button(
                 "adapter-toggle",
@@ -269,7 +407,7 @@ impl Render for AdapterView {
             );
         }
         if self.editing {
-            let can_save = !self.busy && (self.creating || self.dirty(c));
+            let can_save = self.confirm.is_none() && !self.busy && (self.creating || self.dirty(c));
             let mut actions = row().flex_row_reverse().gap(px(6.)).flex_wrap().child(
                 button(
                     "save-adapter",
@@ -281,7 +419,7 @@ impl Render for AdapterView {
                             return;
                         }
                         let text = s.editor.read(c).value().to_string();
-                        s.write(Some(text), w, c);
+                        s.write(Change::Save(text), w, c);
                     }),
                 )
                 .when(!can_save, |v| v.opacity(0.55).cursor_default()),
@@ -448,10 +586,9 @@ impl Render for AdapterView {
                     .min_h_0()
                     .gap(px(8.))
                     .child(
-                        scroll_region(&self.list_scroll, list)
+                        fixed_scroll_region(&self.list_scroll, list, px(rail))
                             .id("adapter-list-viewport")
-                            .w(px(rail))
-                            .flex_none(),
+                            .max_w(px(rail)),
                     )
                     .child(
                         scroll_region(&self.detail_scroll, details)
@@ -460,7 +597,27 @@ impl Render for AdapterView {
                     ),
             );
         if !self.message.is_empty() {
-            out = out.child(label(self.message.clone(), 12., p.sub));
+            let saved = self.message == crate::locale::ui("已保存");
+            out = out.child(
+                row()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .gap(px(7.))
+                    .rounded(px(8.))
+                    .bg(rgb(p.field))
+                    .child(icon(
+                        if saved {
+                            "circle-check"
+                        } else {
+                            "circle-alert"
+                        },
+                        if saved { p.success } else { p.attention },
+                        15.,
+                    ))
+                    .child(label(self.message.clone(), 12., p.ink).min_w_0().flex_1()),
+            );
         }
         if let Some(pending) = &self.confirm {
             let caption = match pending {
@@ -476,7 +633,19 @@ impl Render for AdapterView {
                     .rounded(px(12.))
                     .bg(rgb(p.surface))
                     .gap(px(8.))
-                    .child(label(caption, 13., p.ink).min_w_0().flex_1())
+                    .child(
+                        column()
+                            .min_w_0()
+                            .flex_1()
+                            .child(label(caption, 13., p.ink))
+                            .when_some(
+                                match pending {
+                                    Action::Restore(rev) => Some(revision_time(rev)),
+                                    _ => None,
+                                },
+                                |v, time| v.child(label(time, 12., p.sub)),
+                            ),
+                    )
                     .child(button(
                         "cancel-adapter-action",
                         "取消",

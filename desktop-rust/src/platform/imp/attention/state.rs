@@ -35,6 +35,7 @@ pub(super) struct State {
     pub card: Option<Card>,
     pub revision: u64,
     pub tray: crate::store::tray::TrayState,
+    pub idle: TrayIdle,
     pub dark: bool,
     awaiting: Option<i64>,
 }

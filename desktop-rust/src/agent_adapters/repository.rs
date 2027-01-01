@@ -32,6 +32,7 @@ pub(crate) struct Revision {
     pub(crate) recorded_at: DateTime<Utc>,
     pub(crate) document: String,
 }
+pub(super) const REVISION_CHANGED: &str = "适配器历史已变化，请重新选择版本";
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct History {
@@ -305,12 +306,32 @@ impl Repository {
         replace(&dir, &name, original.as_deref(), Some(&content))
     }
     pub(crate) fn save(&self, existing: Option<&Entry>, document: &str) -> Result<String> {
+        self.save_checked(existing, document, None)
+    }
+    pub(super) fn restore(&self, entry: &Entry, revision: &Revision) -> Result<String> {
+        self.save_checked(Some(entry), &revision.document, Some(revision))
+    }
+    fn save_checked(
+        &self,
+        existing: Option<&Entry>,
+        document: &str,
+        revision: Option<&Revision>,
+    ) -> Result<String> {
         let adapter = AgentAdapter::parse(document, &self.home)?;
         ensure!(
             existing.is_none_or(|e| e.id == adapter.id),
             "无法修改已有 Adapter 的 ID"
         );
         let _lock = self.lock()?;
+        // The three-entry history may have rotated since the user compared
+        // this revision. Verify the exact version under the writer lock.
+        if let Some(expected) = revision {
+            ensure!(
+                self.history(&adapter.id)?.contains(expected),
+                "{}",
+                crate::locale::ui(REVISION_CHANGED)
+            );
+        }
         let entries = self.entries(false)?;
         ensure!(
             !entries.iter().any(|e| e.id == adapter.id

@@ -2,13 +2,22 @@ use super::*;
 use crate::shortcuts::{Target, model::Chord};
 use gpui_component::WindowExt as _;
 
+fn shortcut_visible(target: Target, modules: crate::clipboard_mode::Modules) -> bool {
+    match target {
+        Target::Global => modules.clipboard,
+        Target::Workspace(index) => modules.allows(index),
+    }
+}
+
 impl Panel {
     pub(super) fn shortcut_group(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let runtime = self.status.shortcuts.borrow();
+        let modules = self.status.clipboard_mode.modules();
         let mut global = form_card(p);
+        let mut has_workspace = false;
         let mut workspaces = form_card(p);
         for (i, target) in Target::ALL.into_iter().enumerate() {
-            if self.status.clipboard_mode.get() && matches!(i, 1 | 2) {
+            if !shortcut_visible(target, modules) {
                 continue;
             }
             let recording = self.shortcut_recording == Some(target);
@@ -68,19 +77,15 @@ impl Panel {
                 ))
             });
             if i == 0 {
-                let title = if self.status.clipboard_mode.get() {
+                let title = if modules.count() == 1 {
                     "打开剪贴板"
                 } else {
                     "打开主面板"
                 };
                 global = global.child(form_row(p, title, false, actions));
             } else {
-                workspaces = workspaces.child(form_row(
-                    p,
-                    target.name(),
-                    !self.status.clipboard_mode.get() && i > 1,
-                    actions,
-                ));
+                workspaces = workspaces.child(form_row(p, target.name(), has_workspace, actions));
+                has_workspace = true;
             }
         }
         let mut system = form_section(p, "系统范围", global);
@@ -92,7 +97,7 @@ impl Panel {
             } else {
                 panel = panel.child(hint);
             }
-        } else if self.error.is_empty() {
+        } else if modules.clipboard && self.error.is_empty() {
             let note = runtime.note();
             if !note.is_empty() {
                 system = system.child(label(note, 12., p.danger).pl(px(4.)));
@@ -103,12 +108,15 @@ impl Panel {
         column()
             .w_full()
             .gap(px(18.))
-            .child(system)
+            .when(modules.clipboard, |v| v.child(system))
             .child(panel)
             .into_any_element()
     }
 
     fn save_shortcut(&mut self, target: Target, chord: Chord, cx: &mut Context<Self>) {
+        if !shortcut_visible(target, self.status.clipboard_mode.modules()) {
+            return;
+        }
         let result = self
             .status
             .shortcuts
@@ -225,5 +233,32 @@ impl Panel {
         let chord = self.status.shortcuts.borrow().config.global.clone();
         self.save_shortcut(target, chord, cx);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Target, shortcut_visible};
+    use crate::clipboard_mode::Modules;
+
+    #[test]
+    fn every_shortcut_belongs_to_an_enabled_module() {
+        for bits in 0..8 {
+            let modules = Modules {
+                notifications: bits & 1 != 0,
+                library: bits & 2 != 0,
+                clipboard: bits & 4 != 0,
+            };
+            let visible = Target::ALL.map(|t| shortcut_visible(t, modules));
+            assert_eq!(
+                visible,
+                [
+                    modules.clipboard,
+                    modules.notifications,
+                    modules.library,
+                    modules.clipboard
+                ]
+            );
+        }
     }
 }

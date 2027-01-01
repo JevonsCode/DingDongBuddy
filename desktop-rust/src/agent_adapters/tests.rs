@@ -71,6 +71,45 @@ fn twelve_flutter_definitions_and_custom_detection_use_the_selected_paths() -> R
     Ok(())
 }
 #[test]
+fn panel_quarantines_invalid_overrides_without_falling_back_to_native_entries() -> Result<()> {
+    let (_tmp, repo) = repo()?;
+    let dir = repo.profile.join(DIRECTORY);
+    fs::create_dir(&dir)?;
+    fs::create_dir(repo.home.join(".fixture"))?;
+    fs::write(dir.join("gemini.yaml"), "detect: [")?;
+    fs::write(dir.join("first.yaml"), yaml("cursor", "One"))?;
+    fs::write(dir.join("second.yaml"), yaml("cursor", "Two"))?;
+    fs::write(dir.join("mixed.yaml"), yaml("valid-local", "Valid"))?;
+    let native = ["gemini-cli", "cursor", "other"]
+        .map(|id| agent_discovery::Client {
+            id: id.into(),
+            name: id.into(),
+            supported: true,
+            evidence: vec!["native".into()],
+            manual_env: None,
+        })
+        .to_vec();
+    assert!(compose(&repo, native.clone()).is_err());
+    let clients = panel_clients(&repo, native)?;
+    assert!(
+        !clients
+            .iter()
+            .any(|c| matches!(c.id.as_str(), "gemini-cli" | "cursor"))
+    );
+    assert!(
+        clients
+            .iter()
+            .any(|c| c.id == "other" && c.evidence == ["native"])
+    );
+    assert!(
+        clients
+            .iter()
+            .any(|c| c.id == "valid-local" && c.evidence == ["~/.fixture"])
+    );
+    assert!(!repo.profile.join(HISTORY).exists());
+    Ok(())
+}
+#[test]
 fn invalid_or_duplicate_files_are_repairable_and_never_become_a_discovery_rule() -> Result<()> {
     let (_tmp, repo) = repo()?;
     let dir = repo.profile.join(DIRECTORY);
@@ -177,6 +216,48 @@ fn file_snapshots_protect_writers_and_exactly_three_revisions_support_restore() 
             .windows(2)
             .all(|p| p[0].recorded_at <= p[1].recorded_at)
     );
+    Ok(())
+}
+#[test]
+fn restore_checks_revision_identity_under_lock_before_writing() -> Result<()> {
+    let (_tmp, repo) = repo()?;
+    let id = "qa-local";
+    let docs = ["First", "Second", "Current"].map(|name| yaml(id, name));
+    repo.save(None, &docs[0])?;
+    for text in &docs[1..] {
+        repo.save(Some(&get(&repo, id)?), text)?;
+    }
+    let selected = get(&repo, id)?;
+    let history_file = repo
+        .profile
+        .join(HISTORY)
+        .join(repository::history_name(id));
+    let original = repo.history(id)?;
+    let expected = &original[1];
+    let verify_no_write = |replacement: repository::Revision| -> Result<()> {
+        let mut history = original.clone();
+        history[1] = replacement;
+        fs::write(&history_file, repository::encode(history.clone())?)?;
+        assert!(repo.restore(&selected, expected).is_err());
+        assert_eq!(repo.history(id)?, history);
+        assert_eq!(get(&repo, id)?.document, docs[2]);
+        Ok(())
+    };
+    verify_no_write(repository::Revision {
+        document: yaml(id, "Replaced"),
+        ..expected.clone()
+    })?;
+    verify_no_write(repository::Revision {
+        recorded_at: expected.recorded_at + chrono::Duration::seconds(1),
+        ..expected.clone()
+    })?;
+    // A retained revision is safe even when its position changes.
+    fs::write(&history_file, repository::encode(original[1..].to_vec())?)?;
+    repo.restore(&selected, expected)?;
+    assert_eq!(get(&repo, id)?.document, docs[1]);
+    assert_eq!(repo.history(id)?.len(), 3);
+    assert!(repo.restore(&selected, &original[2]).is_err());
+    assert_eq!(get(&repo, id)?.document, docs[1]);
     Ok(())
 }
 #[test]

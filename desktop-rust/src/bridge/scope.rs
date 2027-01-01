@@ -170,28 +170,110 @@ impl Scope {
             })
     }
 }
-pub(super) fn terms(v: &str) -> BTreeSet<String> {
-    let mut result = BTreeSet::new();
-    for term in v
-        .to_lowercase()
+// The request needs a stable set of terms for FTS. A document only needs
+// to prove one match, so borrow its words and stop at the first hit.
+fn words(folded: &str) -> impl Iterator<Item = &str> {
+    folded
         .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
-        .filter(|s| s.chars().count() >= 2)
-    {
-        result.insert(term.to_owned());
-        for part in term.split(['-', '_']).filter(|s| s.chars().count() >= 2) {
-            result.insert(part.to_owned());
-        }
-    }
-    result
+        .flat_map(|word| {
+            std::iter::once(word).chain(
+                word.split(['-', '_'])
+                    .filter(move |part| part.len() < word.len()),
+            )
+        })
+        .filter(|s| s.chars().nth(1).is_some())
+}
+
+pub(super) fn terms(v: &str) -> BTreeSet<String> {
+    words(&v.to_lowercase()).map(str::to_owned).collect()
 }
 pub(super) fn matches_text(v: &str, query: &BTreeSet<String>) -> bool {
     let text = v.to_lowercase();
-    let tokens = terms(&text);
-    query.iter().any(|term| {
-        if term.is_ascii() {
-            tokens.contains(term)
-        } else {
-            text.contains(term)
+    query
+        .iter()
+        .any(|term| !term.is_ascii() && text.contains(term))
+        || (query.iter().any(|term| term.is_ascii())
+            && words(&text).any(|word| word.is_ascii() && query.contains(word)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn streamed_matching_keeps_task_terms_and_unicode_boundaries() {
+        fn original(v: &str) -> BTreeSet<String> {
+            let mut out = BTreeSet::new();
+            for token in v
+                .to_lowercase()
+                .split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_'))
+                .filter(|s| s.chars().count() >= 2)
+            {
+                out.insert(token.to_owned());
+                out.extend(
+                    token
+                        .split(['-', '_'])
+                        .filter(|s| s.chars().count() >= 2)
+                        .map(str::to_owned),
+                );
+            }
+            out
         }
-    })
+        let samples = [
+            "",
+            "x 工 🧩",
+            "X_1",
+            "ab-cd-Z_工具",
+            "ab",
+            "cd",
+            "ab-cd",
+            "ab-c",
+            "ab_1",
+            "aBCDef 服务",
+            "工具箱",
+            "工具",
+            "super-clean_REVIEW",
+            "cleanup",
+            "clean",
+            "view",
+            "clean项目review",
+            "Clean,代码评审!",
+            "代码",
+            "review",
+            "résumé",
+            "RÉSUMÉpass",
+            "Σίγμα ΣΟΣ",
+            "ΣΟ",
+            "ÖΩ",
+            "İSTANBUL",
+            "中--English",
+            "-_",
+            "ßê",
+            "aaa_bbb_Cc",
+            "x----y 012345",
+            "none 工具 abc",
+            "aab cd abcde",
+            "v2.0_beta-1",
+            "a 👋🏻 中文",
+        ];
+        for task in samples {
+            let query = original(task);
+            assert_eq!(terms(task), query);
+            for body in samples {
+                let folded = body.to_lowercase();
+                let tokens = original(&folded);
+                let expected = query.iter().any(|s| {
+                    if s.is_ascii() {
+                        tokens.contains(s)
+                    } else {
+                        folded.contains(s)
+                    }
+                });
+                assert_eq!(
+                    matches_text(body, &query),
+                    expected,
+                    "task {task}, body {body}"
+                );
+            }
+        }
+    }
 }

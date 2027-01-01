@@ -49,11 +49,11 @@ impl Trail {
 
 impl ResourceManager {
     pub(super) fn travel(&mut self, forward: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if self.clipboard_only
+        if self.clipboard_only()
             || self.pending_leave.is_some()
             || self.pending_close
             || self.confirm_delete.is_some()
-            || self.pending_clipboard_only
+            || self.removing(cx)
             || w.has_active_dialog(cx)
         {
             return;
@@ -65,12 +65,21 @@ impl ResourceManager {
     }
 
     pub(super) fn request_exit(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if self.removing(c) {
+            return;
+        }
+        if self.modules.clipboard
+            && let Some(view) = &self.categories
+        {
+            view.update(c, |s, c| s.close_categories(w, c));
+            return;
+        }
         if self.dirty(c) {
             self.trail.cancel();
             self.pending_close = true;
             self.pending_leave = None;
             self.pending_source = None;
-            self.pending_create = false;
+            self.after_leave = AfterLeave::Navigate;
             self.confirm_delete = None;
             c.notify();
         } else {
@@ -113,8 +122,8 @@ impl ResourceManager {
                 el.opacity(0.36)
             }
         };
-        let compact = !self.clipboard_only && self.sidebar_width(w) < 160.;
-        let width = if self.clipboard_only {
+        let compact = !self.clipboard_only() && self.sidebar_width(w) < 160.;
+        let width = if self.clipboard_only() {
             190.
         } else {
             self.sidebar_width(w)
@@ -129,7 +138,7 @@ impl ResourceManager {
             .child(mascot())
             .when(!compact, |v| {
                 v.child(label(
-                    if self.clipboard_only {
+                    if self.clipboard_only() {
                         "剪贴板历史"
                     } else {
                         "资源管理"
@@ -140,14 +149,16 @@ impl ResourceManager {
             });
         let max = w.is_maximized();
         row()
-            .w_full()
+            // The title spans the viewport even when the mounted page
+            // has no intrinsic width (for example an unread inventory).
+            .w(w.viewport_size().width)
             .flex_shrink_0()
             .h(px(44.))
             .pr(px(7.))
             .relative()
             .bg(rgb(p.bg))
             .child(zoomable_title(brand))
-            .when(!self.clipboard_only, |v| {
+            .when(!self.clipboard_only(), |v| {
                 v.child(
                     row()
                         .pl(px(14.))

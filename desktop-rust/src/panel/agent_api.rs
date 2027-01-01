@@ -46,11 +46,10 @@ impl Panel {
                 self.api_center.tab = Tab::Clients;
             }
             Page::Agents if self.manual_connection => {
-                if self.pending_connection.take().is_some() {
-                    self.connect_note.clear();
-                } else {
+                if self.pending_connection.is_none() {
                     self.manual_connection = false;
                 }
+                self.reset_manual_review();
             }
             Page::Agents | Page::AgentApi => {
                 return self
@@ -510,29 +509,32 @@ impl Panel {
             .px(px(18.))
             .pb(px(18.))
             .gap(px(10.))
-            .child(secondary_header(
-                "发现 Agent",
-                row()
-                    .gap(px(6.))
-                    .child(tile(
-                        "rescan",
-                        "refresh",
-                        "重新扫描",
-                        p.sub,
-                        p.bg,
-                        p,
-                        cx.listener(|s, _, _, c| s.scan(c)),
-                    ))
-                    .child(button(
-                        "open-advanced-adapters",
-                        "高级配置",
-                        false,
-                        p,
-                        cx.listener(|s, _, w, c| s.present(Page::AgentAdapters, w, c)),
-                    )),
-                p,
-                |_, w, _| w.remove_window(),
-            ))
+            .child(
+                secondary_header(
+                    "发现 Agent",
+                    row()
+                        .gap(px(6.))
+                        .child(tile(
+                            "rescan",
+                            "refresh",
+                            "重新扫描",
+                            p.sub,
+                            p.bg,
+                            p,
+                            cx.listener(|s, _, _, c| s.scan(c)),
+                        ))
+                        .child(button(
+                            "open-advanced-adapters",
+                            "高级配置",
+                            false,
+                            p,
+                            cx.listener(|s, _, w, c| s.present(Page::AgentAdapters, w, c)),
+                        )),
+                    p,
+                    |_, w, _| w.remove_window(),
+                )
+                .w(w.viewport_size().width - px(36.)),
+            )
             .child(
                 row().child(
                     segment_strip(p)
@@ -543,6 +545,7 @@ impl Panel {
                             p,
                             cx.listener(|s, _, _, c| {
                                 s.manual_connection = false;
+                                s.reset_manual_review();
                                 c.notify();
                             }),
                         ))
@@ -563,10 +566,13 @@ impl Panel {
         {
             body = body.child(div().min_h_0().flex_1().child(view.clone()));
         } else if let Some(clients) = &self.clients {
+            let list_width = w.viewport_size().width - px(36.);
             body = body.child(scroll_region(
                 &self.api_center.directory_scroll,
                 column()
                     .id("agents-found")
+                    .w(list_width)
+                    .min_h_0()
                     .pr(px(10.))
                     .track_scroll(&self.api_center.directory_scroll)
                     .flex_1()
@@ -577,7 +583,18 @@ impl Panel {
                         let client = crate::mcp::config::Client::ALL
                             .into_iter()
                             .find(|client| client.id() == a.id);
+                        let title = fitted_line(
+                            &a.name,
+                            w.viewport_size().width - px(250.),
+                            13.,
+                            FontWeight::SEMIBOLD,
+                            w,
+                        );
+                        let detail =
+                            crate::agent_install::BatchView::detection_summary(&a.evidence);
                         row()
+                            .w(list_width - px(10.))
+                            .min_w_0()
                             .track_focus(&list_focus(
                                 "discovery-focus",
                                 i,
@@ -600,19 +617,20 @@ impl Panel {
                                     .flex_1()
                                     .min_w_0()
                                     .child(
-                                        label(a.name.clone(), 13., p.ink)
+                                        label(title, 13., p.ink)
+                                            .truncate()
                                             .font_weight(FontWeight::SEMIBOLD),
                                     )
-                                    .child(
-                                        label(
-                                            crate::agent_install::BatchView::detection_summary(
-                                                &a.evidence,
-                                            ),
-                                            12.,
-                                            p.sub,
-                                        )
-                                        .truncate(),
-                                    ),
+                                    .child(label(detail.clone(), 12., p.sub).w_full().truncate())
+                                    .id(("manual-client", i))
+                                    .tooltip(crate::agent_install::BatchView::client_tip(
+                                        if detail.is_empty() {
+                                            a.name.clone()
+                                        } else {
+                                            format!("{}\n{detail}", a.name)
+                                        },
+                                        p,
+                                    )),
                             )
                             .when(client.is_none(), |v| {
                                 v.child(label(
@@ -627,7 +645,7 @@ impl Panel {
                                     p.sub,
                                 ))
                             })
-                            .when_some(client, |v, client| {
+                            .when_some(client.filter(|_| self.connecting.is_none()), |v, client| {
                                 v.child(button(
                                     SharedString::from(format!("connect-{}", client.id())),
                                     if cfg!(feature = "preview") {
@@ -639,7 +657,10 @@ impl Panel {
                                     },
                                     false,
                                     p,
-                                    cx.listener(move |s, _, _, c| s.connect_agent(client, c)),
+                                    cx.listener(move |s, _, w, c| {
+                                        w.focus(&s.focus);
+                                        s.connect_agent(client, c)
+                                    }),
                                 ))
                             })
                     })),
@@ -647,30 +668,88 @@ impl Panel {
         } else {
             body = body.child(label("正在检查本机客户端…", 13., p.sub));
         }
-        if self.manual_connection && !self.connect_note.is_empty() {
-            body = body.child(label(self.connect_note.clone(), 11., p.sub));
-            if self.pending_connection.is_some() {
+        if self.manual_connection {
+            if let Some(client) = self.connecting {
                 body = body.child(
                     row()
-                        .gap(px(6.))
-                        .child(button(
-                            "manual-apply",
-                            "确认接入",
-                            true,
-                            p,
-                            cx.listener(|s, _, _, c| s.apply_connection(c)),
-                        ))
-                        .child(button(
-                            "manual-cancel",
-                            "取消",
-                            false,
-                            p,
-                            cx.listener(|s, _, _, c| {
-                                s.pending_connection = None;
-                                s.connect_note.clear();
-                                c.notify();
-                            }),
-                        )),
+                        .flex_none()
+                        .gap(px(8.))
+                        .child(label(client.label(), 13., p.ink).font_weight(FontWeight::SEMIBOLD))
+                        .child(label("处理中…", 13., p.sub)),
+                );
+            } else if let Some(review) = &self.pending_connection {
+                let path = review.directory().display().to_string();
+                let can_apply = review.has_changes() && !cfg!(feature = "preview");
+                let hint = if cfg!(feature = "preview") {
+                    "DEV 版可以查看预计修改的文件。"
+                } else if can_apply {
+                    "确认后将先备份配置，再写入改动。"
+                } else {
+                    ""
+                };
+                let summary = column()
+                    .flex_none()
+                    .rounded(px(12.))
+                    .bg(rgb(p.field))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .gap(px(5.))
+                    .child(
+                        label(review.client().label(), 14., p.ink)
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(
+                        column()
+                            .id("manual-summary")
+                            .max_h(px(118.))
+                            .overflow_y_scroll()
+                            .gap(px(5.))
+                            .child(label(path, 12., p.sub).flex_none())
+                            .child(label(review.summary().to_owned(), 13., p.ink).flex_none()),
+                    );
+                body = body.child(summary).child(
+                    row()
+                        .flex_none()
+                        .gap(px(8.))
+                        .child(label(hint, 12., p.sub).flex_1().min_w_0())
+                        .child(
+                            button(
+                                "manual-cancel",
+                                if can_apply { "取消" } else { "返回" },
+                                false,
+                                p,
+                                cx.listener(|s, _, w, c| {
+                                    w.focus(&s.focus);
+                                    s.reset_manual_review();
+                                    c.notify();
+                                }),
+                            )
+                            .flex_none(),
+                        )
+                        .when(can_apply, |row| {
+                            row.child(
+                                button(
+                                    "manual-apply",
+                                    "确认接入",
+                                    true,
+                                    p,
+                                    cx.listener(|s, _, w, c| {
+                                        w.focus(&s.focus);
+                                        s.apply_connection(c)
+                                    }),
+                                )
+                                .flex_none(),
+                            )
+                        }),
+                );
+            } else if !self.connect_note.is_empty() {
+                body = body.child(
+                    column()
+                        .id("manual-note")
+                        .flex_none()
+                        .max_h(px(110.))
+                        .overflow_y_scroll()
+                        .child(label(self.connect_note.clone(), 12., p.sub).flex_none()),
                 );
             }
         }

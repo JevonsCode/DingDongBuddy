@@ -28,29 +28,22 @@ pub(super) fn matched_summary(
     filter: &crate::store::Filters,
     marked: &[String],
 ) -> anyhow::Result<(usize, usize)> {
-    let (w, b) = query(filter);
-    let tx = db.unchecked_transaction()?;
-    let total: i64 = tx.query_row(
-        &format!("SELECT count(*) FROM list_cards c WHERE {w}"),
-        rusqlite::params_from_iter(b.iter()),
-        |r| r.get(0),
-    )?;
-    let marked_count = if marked.is_empty() {
-        0
+    let (w, mut binds) = query(filter);
+    // Count matches and marked matches in the same snapshot, without running
+    // the text search a second time. Preserve the cheap unmarked count.
+    let selected = if marked.is_empty() {
+        "0"
     } else {
-        let json = serde_json::to_string(marked)?;
-        let marked_sql = format!(
-            "SELECT count(*) FROM list_cards c WHERE {w} AND c.id IN (SELECT value FROM json_each(?))"
-        );
-        let mut args = b;
-        args.push(json.into());
-        tx.query_row(&marked_sql, rusqlite::params_from_iter(args), |r| {
-            r.get::<_, i64>(0)
-        })?
+        // The SELECT placeholder precedes all of the WHERE parameters.
+        binds.insert(0, serde_json::to_string(marked)?.into());
+        "count(*) FILTER (WHERE c.id IN (SELECT value FROM json_each(?)))"
     };
-
-    tx.commit()?;
-    Ok((usize::try_from(total)?, usize::try_from(marked_count)?))
+    let sql = format!("SELECT count(*), {selected} FROM list_cards c WHERE {w}");
+    let (total, selected): (i64, i64) =
+        db.query_row(&sql, rusqlite::params_from_iter(binds), |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    Ok((total.try_into()?, selected.try_into()?))
 }
 
 pub(super) fn visible_ids(
@@ -67,50 +60,6 @@ pub(super) fn visible_ids(
         .collect::<rusqlite::Result<Vec<String>>>()?;
     Ok(ids)
 }
-pub(super) fn get_facts(
-    db: &rusqlite::Connection,
-    id: &str,
-    kind: &str,
-) -> anyhow::Result<(String, String)> {
-    let (activation,scoped,offered,loaded,invoked):(String,bool,i64,i64,i64)=db.prepare_cached(
-        "SELECT p.activation,
-            EXISTS(SELECT 1 FROM resource_scope_labels s WHERE s.id=p.id AND s.dimension='project')
-                OR coalesce(json_array_length(p.policy,'$.groups'),0)>0,
-            coalesce((SELECT sum(count) FROM resource_evidence e WHERE e.resource_id=p.id AND e.event='offered' AND e.ok),0)
-              + coalesce(json_extract(m.document,CASE WHEN ?2='prompt' THEN '$.usageCount' ELSE '$.candidateCount' END),0),
-            coalesce((SELECT sum(count) FROM resource_evidence e WHERE e.resource_id=p.id AND e.event='loaded' AND e.ok),0)
-              + coalesce(json_extract(m.document,'$.usageCount'),0),
-            coalesce((SELECT sum(count) FROM resource_evidence e WHERE e.resource_id=p.id AND e.event='invoked' AND e.ok),0)
-              + coalesce(json_extract(m.document,'$.invocationCount'),0)
-         FROM resource_policy p LEFT JOIN item_meta m ON m.section='library' AND m.id=p.id WHERE p.id=?1")?
-        .query_row((id,kind), |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
-    let scope = crate::locale::ui(if scoped && kind == "skill" {
-        "触发组"
-    } else {
-        match activation.as_str() {
-            "always" => "始终",
-            "manual" => "手动",
-            _ => "按任务",
-        }
-    })
-    .to_owned();
-    let template = match kind {
-        "prompt" => "激活 {offered}",
-        "skill" => "候选 {offered} · 加载 {loaded}",
-        "mcp" => "候选 {offered} · 调用 {invoked}",
-        _ => "候选 {offered} · 加载 {loaded} · 调用 {invoked}",
-    };
-    let usage = crate::locale::message(
-        template,
-        &[
-            ("offered", &offered.to_string()),
-            ("loaded", &loaded.to_string()),
-            ("invoked", &invoked.to_string()),
-        ],
-    );
-
-    Ok((scope, usage))
-}
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, TransactionBehavior};
 
@@ -118,24 +67,15 @@ pub(super) fn remove_selected(
     store: &crate::store::Store,
     review: &super::Removal,
 ) -> Result<usize> {
-    review.verify(store)?;
-    let remove = (|| {
-        for id in review.managed_ids() {
-            let mut doc = crate::bridge::library_api::document::get(&store.db, id)?
-                .ok_or_else(|| anyhow!("所选 Skill 已被移除"))?;
-            doc["enabled"] = serde_json::Value::Bool(false);
-            crate::bridge::library_api::sync_editor_delivery(store, &doc)?;
-        }
-        delete_checked(&store.db, &review.ids, Some(review))
-    })();
-    if remove.is_err() {
-        for id in review.managed_ids() {
-            if let Some(doc) = crate::bridge::library_api::document::get(&store.db, id)? {
-                crate::bridge::library_api::sync_editor_delivery(store, &doc)?;
-            }
-        }
-    }
-    remove
+    let ids = review.managed_ids().map(String::as_str).collect::<Vec<_>>();
+    crate::bridge::library_api::remove_reviewed(
+        store,
+        review.includes_skills(),
+        &ids,
+        || review.verify(store),
+        || delete_checked(&store.db, &review.ids, Some(review)),
+    )?
+    .ok_or_else(|| anyhow!("{}", crate::bridge::library_api::RETAINED))
 }
 #[cfg(test)]
 pub(super) fn delete_marked(db: &Connection, ids: &[String]) -> Result<usize> {
@@ -155,7 +95,7 @@ fn delete_checked(
         review.verify_items(&tx)?;
     }
     let mut stmt = tx.prepare_cached(
-        "DELETE FROM items WHERE section='library' AND id=?1 AND kind IN ('prompt','skill','mcp')",
+        "DELETE FROM items WHERE section='library' AND id=?1 AND kind IN ('prompt','skill','mcp','knowledge')",
     )?;
 
     let mut total = 0usize;

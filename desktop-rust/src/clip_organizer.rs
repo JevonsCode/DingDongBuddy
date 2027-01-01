@@ -1,3 +1,4 @@
+use crate::store::clip_groups::GroupReview;
 use crate::{
     design::*,
     locale::ui,
@@ -9,8 +10,11 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputState};
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
+mod categories;
+mod priority;
+mod reconcile;
 mod view;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -20,31 +24,38 @@ enum Tab {
 }
 
 pub struct RuleInputs {
+    is_new: bool,
     name: Entity<InputState>,
     content: Entity<InputState>,
     source: Entity<InputState>,
     min: Entity<InputState>,
     max: Entity<InputState>,
+    // Keep the actual label shown when the form opened. A language change
+    // in another window must not turn an untouched default into a rename.
+    initial_name: String,
     original: CategoryRule,
     draft: CategoryRule,
 }
 
 #[derive(Clone, PartialEq)]
 enum Confirm {
-    Group(String),
+    Group(Arc<GroupReview>),
     Rule(String),
     DiscardRule,
 }
 
 pub struct ClipOrganizer {
+    language: &'static str,
     list_scroll: ScrollHandle,
     form_scroll: ScrollHandle,
     store: Rc<Store>,
     owner: WeakEntity<Workspace>,
     appearance: Appearance,
     tab: Tab,
+    modal: Option<FocusHandle>,
     groups: Vec<String>,
     rules: Vec<CategoryRule>,
+    rule_revision: u64,
     group_name: Entity<InputState>,
     selected_group: Option<String>,
     clear_group_name: bool,
@@ -55,10 +66,10 @@ pub struct ClipOrganizer {
     notice: String,
 }
 
-pub enum Change {
+enum Change {
     AddGroup(String),
     RenameGroup(String, String),
-    DeleteGroup(String),
+    DeleteGroup(Arc<GroupReview>),
     MoveGroup(String, isize),
     Rules(Vec<CategoryRule>),
 }
@@ -89,14 +100,17 @@ impl ClipOrganizer {
         )
         .detach();
         let mut this = Self {
+            language: crate::locale::language_code(),
             list_scroll: Default::default(),
             form_scroll: Default::default(),
             store,
             owner,
             appearance,
             tab: Tab::Groups,
+            modal: None,
             groups: Vec::new(),
             rules: Vec::new(),
+            rule_revision: 0,
             group_name,
             selected_group: None,
             clear_group_name: false,
@@ -209,6 +223,39 @@ impl ClipOrganizer {
         true
     }
 
+    // An edit in the popup should not discard an open rule or rename draft.
+    pub(crate) fn refresh_groups(&mut self, cx: &mut Context<Self>) {
+        if !self.busy {
+            if matches!(self.confirm, Some(Confirm::Group(_))) {
+                self.confirm = None;
+            }
+            // Inputs keep their own original values. Refresh the list behind
+            // them so Cancel returns to the latest order.
+            self.reload(cx);
+        }
+    }
+
+    fn review_delete(&mut self, name: String, cx: &mut Context<Self>) {
+        self.busy = true;
+        let dir = self.store.dir.clone();
+        cx.notify();
+        cx.spawn(async move |weak, c| {
+            let result = c
+                .background_executor()
+                .spawn(async move { Store::reader(&dir)?.review_clip_group(&name) })
+                .await;
+            let _ = weak.update(c, |s, c| {
+                s.busy = false;
+                match result {
+                    Ok(snapshot) => s.confirm = Some(Confirm::Group(Arc::new(snapshot))),
+                    Err(e) => s.notice = e.to_string(),
+                }
+                c.notify();
+            });
+        })
+        .detach();
+    }
+
     fn reload(&mut self, cx: &mut Context<Self>) {
         match self.store.groups(Section::Clipboard).and_then(|groups| {
             Ok((
@@ -219,7 +266,7 @@ impl ClipOrganizer {
         }) {
             Ok((groups, rules, limited)) => {
                 self.groups = groups;
-                self.rules = rules;
+                self.install_rules(rules);
                 self.limited = limited;
             }
             Err(e) => self.notice = e.to_string(),
@@ -255,6 +302,7 @@ impl ClipOrganizer {
     }
 
     fn edit_rule(&mut self, rule: Option<CategoryRule>, w: &mut Window, cx: &mut Context<Self>) {
+        let is_new = rule.is_none();
         let draft = if let Some(r) = rule {
             r
         } else {
@@ -279,7 +327,9 @@ impl ClipOrganizer {
             }
         };
         let inputs = RuleInputs {
-            name: Self::input(&draft.name, "名称", w, cx),
+            is_new,
+            initial_name: draft.display_name().to_owned(),
+            name: Self::input(draft.display_name(), "名称", w, cx),
             content: Self::input(&draft.content_pattern, "内容", w, cx),
             source: Self::input(&draft.source_pattern, "来源", w, cx),
             min: Self::input(
@@ -346,7 +396,7 @@ impl ClipOrganizer {
                     match &op {
                         Change::AddGroup(name) => store.create_clip_group(name),
                         Change::RenameGroup(old, new) => store.rename_clip_group(old, new),
-                        Change::DeleteGroup(name) => store.delete_clip_group(name),
+                        Change::DeleteGroup(review) => store.delete_reviewed_group(review),
                         Change::MoveGroup(name, delta) => store.move_clip_group(name, *delta),
                         Change::Rules(new) => store.replace_clip_rules(&expected, new),
                     }
@@ -363,11 +413,13 @@ impl ClipOrganizer {
                         s.notice.clear();
                         s.reload(c);
                         let _ = s.owner.update(c, |w, c| {
-                            w.reload(c);
-                            w.refresh_manager(c);
+                            w.groups_changed(c);
                         });
                     }
                     Err(e) => {
+                        // A notification may have arrived while the write was
+                        // pending. Keep the inputs, but resync before retrying.
+                        s.reload(c);
                         let message = e.to_string();
                         s.notice = crate::locale::search_term(&message)
                             .map(str::to_owned)
@@ -385,7 +437,10 @@ impl ClipOrganizer {
             return;
         };
         let mut draft = editor.draft.clone();
-        draft.name = editor.name.read(cx).value().trim().to_owned();
+        let name = editor.name.read(cx).value().trim().to_owned();
+        if name != editor.initial_name {
+            draft.name = name;
+        }
         draft.content_pattern = editor.content.read(cx).value().trim().to_owned();
         draft.source_pattern = editor.source.read(cx).value().trim().to_owned();
         let length = |field: &Entity<InputState>| -> anyhow::Result<Option<u32>> {
@@ -412,13 +467,7 @@ impl ClipOrganizer {
                 return;
             }
         }
-        let mut rules = self.rules.clone();
-        if let Some(pos) = rules.iter().position(|r| r.id == draft.id) {
-            rules[pos] = draft;
-        } else {
-            rules.push(draft);
-        }
-        self.run(Change::Rules(rules), cx);
+        self.commit_draft(draft, cx);
     }
 
     fn move_rule(&mut self, index: usize, delta: isize, cx: &mut Context<Self>) {
@@ -442,7 +491,7 @@ impl RuleInputs {
     fn changed(&self, cx: &App) -> bool {
         let original = &self.original;
         original != &self.draft
-            || self.name.read(cx).value().as_ref() != original.name
+            || self.name.read(cx).value().as_ref() != self.initial_name
             || self.source.read(cx).value().as_ref() != original.source_pattern
             || self.content.read(cx).value().as_ref() != original.content_pattern
             || self.min.read(cx).value().as_ref()

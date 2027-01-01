@@ -32,8 +32,26 @@ impl Panel {
             })
     }
 
-    fn edit_kind(&mut self, kind: &'static str, w: &mut Window, c: &mut Context<Self>) {
+    // The type picker preserves each editor. Returning to the first type
+    // should only look clean if the other editors still have no input.
+    pub(in crate::panel) fn hidden_resource_draft(&self, form: &Form, cx: &App) -> bool {
+        (form.kind != "mcp" && form.mcp.as_ref().is_some_and(|v| v.has_input(cx)))
+            || (form.kind != "skill" && form.skill.as_ref().is_some_and(|v| v.has_input(cx)))
+            || (form.kind != "prompt"
+                && self
+                    .prompt_options
+                    .as_ref()
+                    .is_some_and(|v| v.read(cx).has_input(cx)))
+    }
+
+    pub(crate) fn edit_kind(&mut self, kind: &'static str, w: &mut Window, c: &mut Context<Self>) {
+        if !matches!(self.page, Page::New) || !matches!(kind, "prompt" | "skill" | "mcp") {
+            return;
+        }
         let Some(form) = &mut self.form else { return };
+        if form.kind == kind {
+            return;
+        }
         if kind == "skill" && form.skill.is_none() {
             form.skill = Some(SkillForm::new(
                 &form.title.read(c).value(),
@@ -45,7 +63,7 @@ impl Panel {
             ));
         }
         if kind == "mcp" && form.mcp.is_none() {
-            form.mcp = Some(McpForm::new("", false, w, c));
+            form.mcp = Some(McpForm::empty(super::mcp::Mode::Stdio, w, c));
         }
         form.kind = kind.into();
         form.extra.tab = EditorTab::Content;
@@ -140,13 +158,23 @@ impl Panel {
         }
         match form.kind.as_str() {
             "mcp" => content.children(form.mcp.iter().map(|f| f.render(p, c))),
-            "skill" => content.children(
-                form.skill
-                    .iter()
-                    .map(|s| s.render(&form.title.read(c).value(), p, c)),
-            ),
+            "skill" => content
+                .children(
+                    form.skill
+                        .iter()
+                        .map(|s| s.render(&form.title.read(c).value(), p, c)),
+                )
+                .children(self.delivery_view(form, p, c)),
             _ => content.children(self.prompt_options.iter().cloned()),
         }
+    }
+
+    pub(in crate::panel) fn inline_editor_error(&self) -> bool {
+        self.embedded_editor
+            && !self.error.is_empty()
+            && self.editor_can_save()
+            && !self.error.contains('\n')
+            && self.error.chars().count() <= 80
     }
 
     fn editor_footer(&self, p: Palette, c: &mut Context<Self>) -> Div {
@@ -167,7 +195,14 @@ impl Panel {
                     c.listener(|s, _, w, c| s.review_removal(w, c)),
                 ))
             })
-            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(self.inline_editor_error(), |v| {
+                        v.child(crate::resource_manager::widgets::error(&self.error, p))
+                    }),
+            )
             .child(button(
                 "reset-edited-resource",
                 "重置",
@@ -227,7 +262,15 @@ impl Panel {
                 .justify_center()
                 .gap(px(14.))
                 .child(icon("folder-sync", p.accent, 30.))
-                .child(label("正在获取完整 Skill 文件夹…", 14., p.ink))
+                .child(label(
+                    if f.extra.delivering {
+                        "正在保存投递设置…"
+                    } else {
+                        "正在获取完整 Skill 文件夹…"
+                    },
+                    14.,
+                    p.ink,
+                ))
                 .into_any_element();
         }
         let compact = !self.embedded_editor && w.viewport_size().height < px(530.);

@@ -2,6 +2,38 @@ use super::*;
 
 impl Render for ClipOrganizer {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let language = crate::locale::language_code();
+        if self.language != language {
+            self.language = language;
+            self.group_name
+                .update(cx, |v, c| v.set_placeholder(ui("新分组名称"), w, c));
+            if let Some(editor) = &mut self.editor {
+                for (input, hint) in [
+                    (&editor.name, "名称"),
+                    (&editor.content, "内容"),
+                    (&editor.source, "来源"),
+                    (&editor.min, "最小"),
+                    (&editor.max, "最大"),
+                ] {
+                    input.update(cx, |v, c| v.set_placeholder(ui(hint), w, c));
+                }
+                let next = editor.original.display_name();
+                if next != editor.initial_name
+                    && self.confirm.is_none()
+                    && self.notice.is_empty()
+                    && !self.busy
+                {
+                    editor.name.update(cx, |v, c| {
+                        if v.value().as_ref() == editor.initial_name
+                            && v.marked_text_range(w, c).is_none()
+                        {
+                            v.set_value(next.to_owned(), w, c);
+                            editor.initial_name = next.to_owned();
+                        }
+                    });
+                }
+            }
+        }
         if self.clear_group_name {
             self.clear_group_name = false;
             self.group_name
@@ -14,7 +46,7 @@ impl Render for ClipOrganizer {
             .px(px(18.))
             .pb(px(18.))
             .gap(px(12.));
-        if self.busy || !self.notice.is_empty() {
+        if self.editor.is_none() && (self.busy || !self.notice.is_empty()) {
             page = page.child(label(
                 if self.busy {
                     ui("正在保存…").into()
@@ -26,7 +58,11 @@ impl Render for ClipOrganizer {
             ));
         }
         if let Some(input) = &self.editor {
-            return page.child(self.rule_form(input, p, cx));
+            return self.category_frame(page.child(self.rule_form(input, p, cx)), p, w, cx);
+        }
+        if self.modal.is_some() {
+            let page = page.child(self.rules_view(p, w, cx));
+            return self.category_frame(page, p, w, cx);
         }
         let mut tabs = segment_strip(p);
         for (tab, title) in [(Tab::Groups, "存档分组"), (Tab::Rules, "自动分类规则")] {
@@ -49,6 +85,7 @@ impl Render for ClipOrganizer {
             Tab::Groups => page.child(self.groups_view(p, w, cx)),
             Tab::Rules => page.child(self.rules_view(p, w, cx)),
         }
+        .into_any_element()
     }
 }
 
@@ -159,89 +196,76 @@ impl ClipOrganizer {
                 ))
                 .into_any_element();
         }
+        let revision = self.rule_revision;
         let mut card = form_card(p);
         for ix in 0..count {
-            let (key, name, status) = if groups {
+            let (key, name) = if groups {
                 let name = self.groups[ix].clone();
-                (Confirm::Group(name.clone()), name, None)
+                (name.clone(), name)
             } else {
                 let rule = &self.rules[ix];
-                let name = rule.display_name();
-                let title = if name == rule.name {
-                    name.to_owned()
-                } else {
-                    crate::locale::search_term(name).unwrap_or(name).to_string()
-                };
-                (Confirm::Rule(rule.id.clone()), title, Some(rule.enabled))
+                (rule.id.clone(), rule.display_name().to_owned())
             };
-            let confirm = self.confirm.as_ref() == Some(&key);
-            let line = row()
-                .w_full()
-                .min_h(px(48.))
-                .gap(px(5.))
-                .child(icon(
-                    if groups { "folder" } else { "list-filter" },
-                    p.sub,
-                    16.,
-                ))
-                .child(
-                    label(name, 14., p.ink)
-                        .ml(px(4.))
-                        .flex_1()
-                        .min_w_0()
-                        .truncate(),
-                )
-                .when_some(status, |v, on| {
-                    v.child(
-                        label(
-                            if on { "已启用" } else { "已停用" },
-                            12.,
-                            if on { p.success } else { p.sub },
-                        )
-                        .mr(px(3.)),
+            let warning = match &self.confirm {
+                Some(Confirm::Group(review)) if groups && review.name() == key => {
+                    Some(crate::clip_group_menu::group_warning(review.count()))
+                }
+                Some(Confirm::Rule(id)) if !groups && id == &key => {
+                    Some(ui("仅删除分类规则，剪贴板记录会保留。").to_owned())
+                }
+                _ => None,
+            };
+            let line = if groups {
+                row()
+                    .w_full()
+                    .min_h(px(48.))
+                    .gap(px(5.))
+                    .child(icon("folder", p.sub, 16.))
+                    .child(
+                        label(name, 14., p.ink)
+                            .ml(px(4.))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
                     )
-                });
+            } else {
+                self.rule_line(ix, warning.is_some(), p, cx)
+            };
             let mut item = column()
                 .w_full()
                 .px(px(14.))
                 .when(ix > 0, |v| v.border_t_1().border_color(rgb(p.border)));
-            if confirm {
-                item = item.child(line).child(
-                    column()
-                        .gap(px(10.))
-                        .pb(px(12.))
-                        .child(label(
-                            if groups {
-                                "仅属于此分组的存档也会删除。"
-                            } else {
-                                "删除这条分类规则？"
-                            },
-                            13.,
-                            p.danger,
-                        ))
-                        .child(
-                            row()
-                                .justify_end()
-                                .gap(px(6.))
-                                .child(button(
-                                    "stop-delete",
-                                    "取消",
-                                    false,
-                                    p,
-                                    cx.listener(|s, _, _, c| {
-                                        s.confirm = None;
-                                        c.notify()
-                                    }),
-                                ))
-                                .child(button(
-                                    "confirm-delete",
-                                    "确认删除",
-                                    true,
-                                    p.destructive(),
-                                    cx.listener(|s, _, _, c| s.delete_confirmed(c)),
-                                )),
-                        ),
+            if let Some(text) = warning {
+                let cancel = button(
+                    "stop-delete",
+                    "取消",
+                    false,
+                    p,
+                    cx.listener(|s, _, _, c| {
+                        s.confirm = None;
+                        c.notify()
+                    }),
                 );
+                let delete = button(
+                    "confirm-delete",
+                    "确认删除",
+                    true,
+                    p.destructive(),
+                    cx.listener(|s, _, _, c| s.delete_confirmed(c)),
+                );
+                // Keep the last row visible and leave Cancel under the trash
+                // icon so a double click cannot confirm a destructive action.
+                if self.modal.is_some() && !groups {
+                    item = item.child(line.child(delete).child(cancel));
+                } else {
+                    item = item.child(line).child(
+                        column()
+                            .gap(px(10.))
+                            .pb(px(12.))
+                            .child(label(text, 13., p.danger))
+                            .child(row().justify_end().gap(px(6.)).child(cancel).child(delete)),
+                    );
+                }
             } else {
                 let mut line = line.child(tile(
                     ("organizer-edit", ix),
@@ -251,7 +275,7 @@ impl ClipOrganizer {
                     p.surface,
                     p,
                     cx.listener(move |s, _, w, c| {
-                        if !s.allow_switch(c) {
+                        if (!groups && revision != s.rule_revision) || !s.allow_switch(c) {
                             return;
                         }
                         if groups {
@@ -274,7 +298,7 @@ impl ClipOrganizer {
                             p.surface,
                             p,
                             cx.listener(move |s, _, _, c| {
-                                if !s.allow_switch(c) {
+                                if (!groups && revision != s.rule_revision) || !s.allow_switch(c) {
                                     return;
                                 }
                                 if groups {
@@ -305,20 +329,24 @@ impl ClipOrganizer {
                     p.surface,
                     p,
                     cx.listener(move |s, _, _, c| {
-                        if s.allow_switch(c) {
-                            s.confirm = Some(key.clone());
-                            c.notify();
+                        if (groups || revision == s.rule_revision) && s.allow_switch(c) {
+                            if groups {
+                                s.review_delete(key.clone(), c)
+                            } else {
+                                s.confirm = Some(Confirm::Rule(key.clone()));
+                                c.notify();
+                            }
                         }
                     }),
                 )));
             }
-            card = card.child(crate::panel::focus_group(
-                item,
-                ("organizer-focus", ix),
-                &self.list_scroll,
-                w,
-                cx,
-            ));
+            let item =
+                crate::panel::focus_group(item, ("organizer-focus", ix), &self.list_scroll, w, cx);
+            card = if groups {
+                card.child(item)
+            } else {
+                card.child(self.rule_drop(item, ix, p, cx))
+            };
         }
         scroll_region(
             &self.list_scroll,
@@ -332,6 +360,7 @@ impl ClipOrganizer {
                 .flex_1()
                 .pr(px(10.))
                 .track_scroll(&self.list_scroll)
+                .on_drag_move(cx.listener(Self::scroll_drag))
                 .overflow_y_scroll()
                 .child(card),
         )
@@ -343,7 +372,7 @@ impl ClipOrganizer {
             return;
         }
         match self.confirm.take() {
-            Some(Confirm::Group(name)) => self.run(Change::DeleteGroup(name), cx),
+            Some(Confirm::Group(review)) => self.run(Change::DeleteGroup(review), cx),
             Some(Confirm::Rule(id)) => {
                 let mut rules = self.rules.clone();
                 rules.retain(|r| r.id != id);
@@ -366,7 +395,7 @@ impl ClipOrganizer {
             column()
                 .w_full()
                 .flex_none()
-                .gap(px(11.))
+                .gap(px(9.))
                 .child(field("分类名称", &editor.name))
                 .child(field("内容正则表达式", &editor.content))
                 .child(field("来源正则表达式", &editor.source))
@@ -453,36 +482,56 @@ impl ClipOrganizer {
                 }),
             );
         controls = controls.child(switches);
+        // Keep the action targets stable when reporting a conflict. The last
+        // pair of switches should not move out of view just to display a notice.
+        let footer = row().w_full().min_w_0().gap(px(8.)).justify_end();
         let footer = if self.confirm == Some(Confirm::DiscardRule) {
-            column()
-                .gap(px(8.))
-                .child(label("放弃未保存的更改？", 14., p.ink))
-                .child(
-                    row()
-                        .justify_end()
-                        .gap(px(8.))
-                        .child(button(
-                            "abandon-rule",
-                            "放弃更改",
-                            false,
-                            p.destructive(),
-                            cx.listener(|s, _, _, c| s.cancel_rule(c)),
-                        ))
-                        .child(button(
-                            "continue-rule",
-                            "继续编辑",
-                            true,
-                            p,
-                            cx.listener(|s, _, _, c| {
-                                s.confirm = None;
-                                c.notify()
-                            }),
-                        )),
-                )
+            footer
+                .child(label("放弃未保存的更改？", 14., p.ink).flex_1().min_w_0())
+                .child(button(
+                    "abandon-rule",
+                    "放弃更改",
+                    false,
+                    p.destructive(),
+                    cx.listener(|s, _, _, c| s.cancel_rule(c)),
+                ))
+                .child(button(
+                    "continue-rule",
+                    "继续编辑",
+                    true,
+                    p,
+                    cx.listener(|s, _, w, c| {
+                        s.confirm = None;
+                        if let Some(input) = &s.editor {
+                            input.name.update(c, |f, c| f.focus(w, c));
+                        }
+                        c.notify()
+                    }),
+                ))
         } else {
-            row()
-                .justify_end()
-                .gap(px(8.))
+            footer
+                .when(self.busy || !self.notice.is_empty(), |v| {
+                    let message = if self.busy {
+                        ui("正在保存…").to_owned()
+                    } else {
+                        self.notice.clone()
+                    };
+                    v.child(
+                        label(
+                            message.clone(),
+                            12.,
+                            if self.busy { p.sub } else { p.danger },
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .line_clamp(2)
+                        .text_ellipsis()
+                        .id("rule-editor-status")
+                        .tooltip(move |w, c| {
+                            gpui_component::tooltip::Tooltip::new(message.clone()).build(w, c)
+                        }),
+                    )
+                })
                 .child(button(
                     "cancel-rule",
                     "取消",

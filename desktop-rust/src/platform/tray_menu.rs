@@ -26,7 +26,7 @@ impl Monitoring {
             });
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", windows, test))]
     pub(crate) fn session(&self) -> impl Fn() -> bool + Send + 'static + use<> {
         let state = self.0.clone();
         let start = state.load(Ordering::Acquire);
@@ -36,11 +36,14 @@ impl Monitoring {
 
 #[cfg(test)]
 pub(super) fn entries(monitoring: bool) -> Vec<(usize, &'static str, Event)> {
-    mode_entries(monitoring, false)
+    mode_entries(monitoring, Default::default())
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
-pub(super) fn mode_entries(monitoring: bool, only: bool) -> Vec<(usize, &'static str, Event)> {
+pub(super) fn mode_entries(
+    monitoring: bool,
+    modules: crate::clipboard_mode::Modules,
+) -> Vec<(usize, &'static str, Event)> {
     let status_label = if monitoring {
         "暂停剪贴板监听（监听中）"
     } else {
@@ -54,7 +57,7 @@ pub(super) fn mode_entries(monitoring: bool, only: bool) -> Vec<(usize, &'static
         (6, status_label, Event::SetMonitoring(!monitoring)),
         (
             7,
-            if only {
+            if !modules.library && !modules.notifications {
                 "剪贴板历史"
             } else {
                 "资源管理"
@@ -63,7 +66,12 @@ pub(super) fn mode_entries(monitoring: bool, only: bool) -> Vec<(usize, &'static
         ),
         (2, "设置", Event::Settings),
     ];
-    if !only {
+    items.retain(|(id, _, _)| match *id {
+        4 | 6 => modules.clipboard,
+        1 | 5 | 7 => modules.count() != 0,
+        _ => true,
+    });
+    if modules.notifications {
         let label = match crate::locale::language_code() {
             "zh" => "待我处理",
             "es" => "Pendientes",
@@ -123,15 +131,39 @@ mod tests {
     }
 
     #[test]
+    fn disabled_destinations_are_absent_and_settings_is_always_reachable() {
+        for bits in 0..8 {
+            let m = crate::clipboard_mode::Modules {
+                notifications: bits & 1 != 0,
+                library: bits & 2 != 0,
+                clipboard: bits & 4 != 0,
+            };
+            let action = |id| selection(mode_entries(true, m), id);
+            assert!(matches!(action(2), Some(Event::Settings)));
+            assert!(matches!(action(3), Some(Event::Quit)));
+            assert_eq!(action(9).is_some(), m.notifications);
+            assert_eq!(action(4).is_some(), m.clipboard);
+            assert_eq!(action(6).is_some(), m.clipboard);
+            assert_eq!(action(7).is_some(), bits != 0);
+        }
+    }
+
+    #[test]
     fn test_entries_destinations() {
-        let clipboard_only = mode_entries(false, true);
+        let clipboard_only = mode_entries(false, crate::clipboard_mode::Modules::legacy(true));
         assert_eq!(clipboard_only[4].1, "剪贴板历史");
         assert!(matches!(
             selection(clipboard_only, 7),
             Some(Event::ResourceManager)
         ));
         assert_eq!(entries(false)[5].1, "资源管理");
-        assert!(selection(mode_entries(false, true), 9).is_none());
+        assert!(
+            selection(
+                mode_entries(false, crate::clipboard_mode::Modules::legacy(true)),
+                9
+            )
+            .is_none()
+        );
         assert!(matches!(
             selection(entries(false), 9),
             Some(Event::PendingRequests)

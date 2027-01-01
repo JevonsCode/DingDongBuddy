@@ -4,57 +4,20 @@ use base64::Engine;
 use std::path::Path;
 
 use serde_json::{Value, json};
-use std::{fs, io::Write};
-pub(crate) fn install(executable: &Path, profile: &Path, project: &Path) -> anyhow::Result<String> {
-    setup(executable, profile, project, true)
-}
-pub(crate) fn preview(executable: &Path, profile: &Path, project: &Path) -> anyhow::Result<String> {
-    setup(executable, profile, project, false)
-}
-fn setup(executable: &Path, profile: &Path, project: &Path, write: bool) -> anyhow::Result<String> {
-    let project = project.canonicalize().map_err(anyhow::Error::msg)?;
-    let dir = project.join(".claude");
-    super::reject_link(&dir).map_err(anyhow::Error::msg)?;
-    if write {
-        fs::create_dir_all(&dir)?;
-        super::reject_link(&dir).map_err(anyhow::Error::msg)?;
-    }
-
-    let target = dir.join("settings.local.json");
-    let shared = dir.join("settings.json");
-    super::reject_link(&target).map_err(anyhow::Error::msg)?;
-    super::reject_link(&shared).map_err(anyhow::Error::msg)?;
-
-    let _lock = if write {
-        let lock_path = std::env::temp_dir().join(format!(
-            "dingdong-claude-status-{}.lock",
-            crate::bridge::content_version(&target.to_string_lossy())
-        ));
-        let lock_file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(anyhow::Error::msg)?;
-        lock_file.lock().map_err(anyhow::Error::msg)?;
-        Some(lock_file)
-    } else {
-        None
-    };
-
-    let raw = super::read_bounded(&target, 1_048_576).map_err(anyhow::Error::msg)?;
-    let mut local = obj(raw.as_deref())?;
-
+pub(crate) fn proposal(
+    executable: &Path,
+    profile: &Path,
+    raw: Option<&[u8]>,
+    shared: Option<&[u8]>,
+) -> Result<(&'static str, Option<String>)> {
+    let mut local = obj(raw)?;
+    let shared_doc = obj(shared)?;
     let display = display_command(executable, profile)?;
     let hook = json!({
         "type": "command",
         "command": executable,
         "args": ["--claude-receipt-hook", "--profile", profile]
     });
-
-    let raw_shared = super::read_bounded(&shared, 1_048_576).map_err(anyhow::Error::msg)?;
-    let shared_doc = obj(raw_shared.as_deref())?;
 
     let status = local
         .get("statusLine")
@@ -63,41 +26,21 @@ fn setup(executable: &Path, profile: &Path, project: &Path, write: bool) -> anyh
         && (status.get("type").and_then(|t| t.as_str()) != Some("command")
             || status.get("command").and_then(|c| c.as_str()) != Some(&display))
     {
-        return Ok("项目已有其他状态栏，保留原设置".into());
+        return Ok(("项目已有其他状态栏，保留原设置", None));
     }
 
     if local.get("disableAllHooks") == Some(&serde_json::Value::Bool(true))
         || shared_doc.get("disableAllHooks") == Some(&serde_json::Value::Bool(true))
     {
-        return Ok("项目已禁用会话钩子，保留原设置".into());
+        return Ok(("项目已禁用会话钩子，保留原设置", None));
     }
     if !settings(&mut local, &display, &hook)? {
-        return Ok("项目状态栏已一致".into());
+        return Ok(("项目状态栏已一致", None));
     }
 
-    if !write {
-        return Ok("预计更新 .claude/settings.local.json 的项目状态栏与会话钩子".into());
-    }
-    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-    if raw.is_some() {
-        fs::set_permissions(tmp.path(), fs::metadata(&target)?.permissions())?;
-    }
-    serde_json::to_writer_pretty(&mut tmp, &local)?;
-    tmp.write_all(b"\n")?;
-    tmp.flush()?;
-    tmp.as_file().sync_all()?;
-    for p in [&dir, &target, &shared] {
-        super::reject_link(p).map_err(anyhow::Error::msg)?;
-    }
-    let same = super::read_bounded(&target, 1_048_576).map_err(anyhow::Error::msg)? == raw
-        && super::read_bounded(&shared, 1_048_576).map_err(anyhow::Error::msg)? == raw_shared;
-    anyhow::ensure!(same, "配置被其他进程修改");
-    if raw.is_some() {
-        tmp.persist(&target)?;
-    } else {
-        tmp.persist_noclobber(&target)?;
-    }
-    Ok("项目状态栏已连接".into())
+    let mut text = serde_json::to_string_pretty(&local)?;
+    text.push('\n');
+    Ok(("项目状态栏与会话钩子", Some(text)))
 }
 fn obj(raw: Option<&[u8]>) -> anyhow::Result<serde_json::Value> {
     let raw = match raw {
@@ -213,6 +156,16 @@ fn display_command(executable: &Path, profile: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_install::ManualConnection;
+    use std::fs;
+
+    fn install(exe: &Path, profile: &Path, project: &Path) -> Result<String> {
+        let preview =
+            ManualConnection::preview(exe, profile, project, super::super::Client::Claude)?;
+        let note = preview.summary().to_owned();
+        preview.apply(false)?;
+        Ok(note)
+    }
 
     #[test]
     fn native_project_entry_is_idempotent() -> Result<()> {
@@ -229,7 +182,7 @@ mod tests {
         )?;
         let exe = project.join("叮咚's.exe");
         let profile = project.join("临时 profile");
-        assert_eq!(install(&exe, &profile, project)?, "项目状态栏已连接");
+        assert!(install(&exe, &profile, project)?.contains("项目状态栏与会话钩子"));
         let bytes = fs::read(&file)?;
         let v: Value = serde_json::from_slice(&bytes)?;
         assert_eq!(v["permissions"]["allow"][0], "Read");
@@ -245,7 +198,7 @@ mod tests {
                 json!({"type":"command","command":exe,"args":["--claude-receipt-hook","--profile",profile]})
             );
         }
-        assert_eq!(install(&exe, &profile, project)?, "项目状态栏已一致");
+        assert!(install(&exe, &profile, project)?.contains("项目状态栏已一致"));
         assert_eq!(fs::read(&file)?, bytes);
         Ok(())
     }
@@ -262,17 +215,11 @@ mod tests {
         let local = dir.join("settings.local.json");
         let foreign = br#"{"statusLine":{"type":"command","command":"mine"}}"#;
         fs::write(&shared, foreign)?;
-        assert_eq!(
-            install(&exe, &profile, project)?,
-            "项目已有其他状态栏，保留原设置"
-        );
+        assert!(install(&exe, &profile, project)?.contains("项目已有其他状态栏，保留原设置"));
         assert!(!local.exists());
         assert_eq!(fs::read(&shared)?, foreign);
         fs::rename(&shared, &local)?;
-        assert_eq!(
-            install(&exe, &profile, project)?,
-            "项目已有其他状态栏，保留原设置"
-        );
+        assert!(install(&exe, &profile, project)?.contains("项目已有其他状态栏，保留原设置"));
         assert_eq!(fs::read(&local)?, foreign);
         fs::write(&local, "{invalid")?;
         assert!(install(&exe, &profile, project).is_err());

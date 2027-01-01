@@ -256,11 +256,11 @@ pub(crate) fn run(profile: &std::path::Path, hook: bool) -> Result<()> {
     let db_path = profile.join("claude-receipts.sqlite3");
     if profile.join("dingdong.sqlite3").is_file()
         && crate::store::Store::reader(profile)
-            .map(|store| crate::clipboard_mode::enabled(&store))
+            .map(|store| !crate::clipboard_mode::Modules::load(&store).library)
             .unwrap_or(true)
     {
         if !hook {
-            print!("DingDong · 仅剪贴板模式");
+            print!("DingDong · 内容管理已关闭");
         }
         return Ok(());
     }

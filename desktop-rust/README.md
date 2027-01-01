@@ -12,7 +12,7 @@ cargo test --locked --release --workspace --features preview
 cargo clippy --locked --release --workspace --features preview --all-targets -- -D warnings
 ```
 
-Windows 体验版首次启动时打开「动态」，在这里可以连接 Agent、跳过引导或进入仅剪贴板模式。已有资料沿用保存的默认页面。窗口切换器使用 `DEV` 标识预览版。资料默认位于 `%LOCALAPPDATA%\DingDong GPUI Preview\Rust-R10`，也可以用 `--profile <目录>` 指定。用 `--demo` 在体验资料中生成示例内容。设置中的“从目录导入”读取旧版的 clipboard-history.sqlite、Clipboard Images 和 resource-library.json，合并历史、独立归档及资源。也可以运行 `dingdong.exe --profile 目标目录 --import-legacy 旧目录`。重复导入会保留在新版中做过的编辑和删除。
+Windows 体验版首次启动时打开「动态」，在这里可以连接 Agent、跳过引导或进入仅剪贴板模式。已有资料沿用保存的默认页面。窗口切换器使用 `DEV` 标识预览版。资料默认位于 `%LOCALAPPDATA%\DingDong GPUI Preview\Rust-R11`，也可以用 `--profile <目录>` 指定。用 `--demo` 在体验资料中生成示例内容。设置中的“从目录导入”读取旧版的 clipboard-history.sqlite、Clipboard Images 和 resource-library.json，合并历史、独立归档及资源。也可以运行 `dingdong.exe --profile 目标目录 --import-legacy 旧目录`。重复导入会保留在新版中做过的编辑和删除。
 
 ## Windows R10 Preview 18
 

@@ -111,7 +111,7 @@ impl Workspace {
             .update(cx, |s, c| s.publish(other, failures, c));
     }
     pub(super) fn header(&self, p: Palette, w: &Window, c: &mut Context<Self>) -> impl IntoElement {
-        let only = self.status.clipboard_mode.get();
+        let modules = self.status.clipboard_mode.modules();
         let issues = self.header_issues.read(c).count();
         let connected = self.status.devices.read(c).connected_count();
         let update = self.status.release.read(c).available();
@@ -154,7 +154,7 @@ impl Workspace {
                             let _ = keys.update(c, |s, c| s.show_shortcuts(w, c));
                         },
                     ))
-                    .when(!only, |m| {
+                    .when(modules.notifications, |m| {
                         m.item(PopupMenuItem::new(crate::locale::ui("试听")).on_click(
                             move |_, _, c| {
                                 let _ = sound.update(c, |s, c| s.preview_brand(c));
@@ -204,7 +204,7 @@ impl Workspace {
                                     } else if active {
                                         "展开筛选"
                                     } else {
-                                        "筛选 · Ctrl+R"
+                                        keyboard::key_hint("筛选 · ⌘R", "筛选 · Ctrl+R")
                                     },
                                     if active { p.accent } else { p.sub },
                                     if active { p.selection } else { p.surface },
@@ -241,18 +241,21 @@ impl Workspace {
                 !searching && self.tab != 0 && self.current_prompt().is_none(),
                 |r| r.child(self.actions_button(p, c)),
             )
-            .when(only, |r| {
-                r.child(tile(
-                    "clipboard-history",
-                    "manage",
-                    "剪贴板历史",
-                    p.sub,
-                    p.field,
-                    p,
-                    c.listener(|s, _, w, c| s.present(Page::Manager, w, c)),
-                ))
-            })
-            .when(!only && issues > 0, |r| {
+            .when(
+                modules == crate::clipboard_mode::Modules::legacy(true),
+                |r| {
+                    r.child(tile(
+                        "clipboard-history",
+                        "manage",
+                        "剪贴板历史",
+                        p.sub,
+                        p.field,
+                        p,
+                        c.listener(|s, _, w, c| s.present(Page::Manager, w, c)),
+                    ))
+                },
+            )
+            .when(modules.library && issues > 0, |r| {
                 r.child(header_button(
                     "popup-issues",
                     "warning",

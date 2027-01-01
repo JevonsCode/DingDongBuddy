@@ -185,6 +185,27 @@ fn notifications_expose_correlation_fields_to_mcp_callers() {
         );
     }
 }
+
+pub(super) fn visible_tools(profile: &Path) -> Vec<Value> {
+    let mut available = tools();
+    // The first MCP handshake can predate desktop setup. Once a profile
+    // exists, re-read it on every list; stale clients are gated at HTTP too.
+    if profile.join("dingdong.sqlite3").is_file() {
+        let Ok(store) = crate::store::Store::reader(profile) else {
+            return vec![];
+        };
+        let modules = super::Modules::load(&store);
+        available.retain(|tool| match tool["name"].as_str() {
+            Some("dingdong_bridge") => modules.library || modules.notifications,
+            Some(
+                "dingdong_load_skill" | "dingdong_read_skill_file" | "dingdong_confirm_mcp_use",
+            ) => modules.library,
+            _ => modules.notifications,
+        });
+    }
+    available
+}
+
 pub(crate) fn request(
     profile: &Path,
     method: &str,
@@ -323,7 +344,7 @@ pub(crate) fn run(profile: &Path, args: &[std::ffi::OsString]) -> Result<()> {
                 )
             }
             Some("ping") => Ok(json!({})),
-            Some("tools/list") => Ok(json!({"tools":tools()})),
+            Some("tools/list") => Ok(json!({"tools":visible_tools(profile)})),
             Some("tools/call") => {
                 let (failed, body) = match call(profile, &req["params"], &context) {
                     Ok((status, value)) => (status >= 400, value),
@@ -332,14 +353,19 @@ pub(crate) fn run(profile: &Path, args: &[std::ffi::OsString]) -> Result<()> {
                         json!({"status":"error","message":"本地 DingDong 资源无法加载，或工具参数无效"}),
                     ),
                 };
-                Ok(json!({"isError":failed,"content":[{"type":"text","text":body.to_string()}]}))
+                // MCP text content is JSON embedded in a JSON-RPC string.
+                // Keep one encoded string and move it through both envelopes.
+                let mut result = json!({"isError":failed,"content":[{"type":"text"}]});
+                result["content"][0]["text"] = Value::String(body.to_string());
+                Ok(result)
             }
             _ => Err(json!({"code":-32601,"message":"Method not found"})),
         };
-        let response = match result {
-            Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
-            Err(error) => json!({"jsonrpc":"2.0","id":id,"error":error}),
-        };
+        let mut response = json!({"jsonrpc":"2.0","id":id});
+        match result {
+            Ok(value) => response["result"] = value,
+            Err(error) => response["error"] = error,
+        }
         serde_json::to_writer(&mut output, &response)?;
         output.write_all(b"\n")?;
         output.flush()?;

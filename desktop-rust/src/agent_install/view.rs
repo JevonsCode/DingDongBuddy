@@ -32,6 +32,7 @@ fn brief_evidence(text: &str) -> String {
 }
 
 struct ClientRow {
+    paths: Vec<PathBuf>,
     id: String,
     name: String,
     status: &'static str,
@@ -89,6 +90,7 @@ fn status(
         )
     };
     ClientRow {
+        paths: install.files.into_keys().collect(),
         id: client.id,
         name: client.name,
         status,
@@ -107,6 +109,8 @@ pub(crate) fn detected_update(profile: &Path) -> Result<bool> {
         .any(|client| status(&catalog, client, &exe, profile).status == "可更新"))
 }
 pub(crate) struct BatchView {
+    panel_focus: FocusHandle,
+    applying: bool,
     clients_scroll: ScrollHandle,
     preview_scroll: ScrollHandle,
     dir: PathBuf,
@@ -120,9 +124,24 @@ pub(crate) struct BatchView {
     plan: Option<Plan>,
     home: PathBuf,
     notice: String,
-    clients: Vec<agent_discovery::Client>,
+    clients: Option<Vec<agent_discovery::Client>>,
 }
 impl BatchView {
+    pub(crate) fn client_tip(
+        text: String,
+        p: Palette,
+    ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+        move |w, c| {
+            let text = text.clone();
+            let width = (w.viewport_size().width - px(72.)).min(px(390.));
+            Tooltip::element(move |_, _| label(text.clone(), 13., p.ink).max_w(width)).build(w, c)
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.busy || self.applying
+    }
+
     pub(crate) fn active_scroll(&self) -> &ScrollHandle {
         if self.plan.is_some() {
             &self.preview_scroll
@@ -144,8 +163,10 @@ impl BatchView {
             .join(" · ")
     }
 
-    pub(crate) fn new(dir: PathBuf, appearance: Appearance) -> Self {
+    pub(crate) fn new(dir: PathBuf, appearance: Appearance, panel_focus: FocusHandle) -> Self {
         Self {
+            panel_focus,
+            applying: false,
             dir,
             appearance,
             clients_scroll: Default::default(),
@@ -159,15 +180,28 @@ impl BatchView {
             plan: None,
             home: Default::default(),
             notice: String::new(),
-            clients: vec![],
+            clients: None,
         }
+    }
+    pub(crate) fn begin_scan(&mut self, cx: &mut Context<Self>) {
+        self.scan_epoch += 1;
+        self.clients = None;
+        self.busy = true;
+        self.plan = None;
+        self.notice.clear();
+        cx.notify();
     }
     pub(crate) fn scanned(
         &mut self,
         clients: Vec<agent_discovery::Client>,
         cx: &mut Context<Self>,
     ) {
-        self.clients = clients.clone();
+        self.clients = Some(clients.clone());
+        // Discovery may finish while files are being written. Refresh status
+        // only after apply, using the most recent successful discovery.
+        if self.applying {
+            return;
+        }
         self.scan_epoch += 1;
         let epoch = self.scan_epoch;
         let dir = self.dir.clone();
@@ -180,11 +214,26 @@ impl BatchView {
                 .spawn(async move {
                     let catalog = Catalog::load(&dir)?;
                     let exe = std::env::current_exe()?;
-                    let rows = clients
+                    let mut rows = clients
                         .into_iter()
                         .filter(|v| v.supported && !v.evidence.is_empty())
                         .map(|v| status(&catalog, v, &exe, &dir))
                         .collect::<Vec<_>>();
+                    for (id, definition) in &catalog.targets {
+                        if let Some(error) = definition["configurationError"].as_str()
+                            && !rows.iter().any(|row| &row.id == id)
+                        {
+                            rows.push(ClientRow {
+                                paths: vec![],
+                                id: id.clone(),
+                                name: id.clone(),
+                                status: "配置冲突",
+                                evidence: error.to_owned(),
+                                installable: false,
+                                removable: false,
+                            });
+                        }
+                    }
                     Ok((catalog.home, rows))
                 })
                 .await;
@@ -209,7 +258,10 @@ impl BatchView {
                         s.rows = rows;
                         s.home = home;
                     }
-                    Err(e) => s.notice = e.to_string(),
+                    Err(e) => {
+                        s.failed_scan(c);
+                        s.notice = e.to_string();
+                    }
                 }
                 c.notify();
             });
@@ -217,7 +269,7 @@ impl BatchView {
         .detach();
     }
     fn preview(&mut self, ids: Vec<String>, operation: Operation, cx: &mut Context<Self>) {
-        if self.busy || ids.is_empty() {
+        if self.is_busy() || ids.is_empty() {
             return;
         }
         self.busy = true;
@@ -248,7 +300,20 @@ impl BatchView {
                 }
                 s.busy = false;
                 match result {
-                    Ok(plan) => s.plan = Some(plan),
+                    Ok(mut plan) => {
+                        // Reuse the paths already resolved by discovery. No
+                        // extra file reads or edits for unselected clients.
+                        for row in &s.rows {
+                            for path in &row.paths {
+                                if let Some(change) = plan.files.get_mut(path)
+                                    && !change.owners.contains_key(&row.id)
+                                {
+                                    change.other_clients.insert(row.id.clone());
+                                }
+                            }
+                        }
+                        s.plan = Some(plan);
+                    }
                     Err(e) => s.notice = e.to_string(),
                 }
                 c.notify();
@@ -257,12 +322,12 @@ impl BatchView {
         .detach();
     }
     fn apply(&mut self, cx: &mut Context<Self>) {
-        if self.busy || cfg!(feature = "preview") {
+        if self.is_busy() || cfg!(feature = "preview") {
             return;
         }
         let Some(plan) = self.plan.take() else { return };
         let dir = self.dir.clone();
-        self.busy = true;
+        self.applying = true;
         cx.notify();
         cx.spawn(async move |v, c| {
             let result = c
@@ -278,8 +343,12 @@ impl BatchView {
                     Ok(None) => crate::locale::ui("配置已一致").into(),
                     Err(e) => e.to_string(),
                 };
-                s.busy = false;
-                s.scanned(s.clients.clone(), c);
+                s.applying = false;
+                if let Some(clients) = s.clients.take() {
+                    s.scanned(clients, c);
+                } else {
+                    c.notify();
+                }
             });
         })
         .detach();
@@ -291,6 +360,7 @@ impl BatchView {
         self.initial = false;
         self.busy = false;
         self.rows.clear();
+        self.clients = None;
         self.selected.clear();
         self.plan = None;
         cx.notify();
@@ -305,7 +375,7 @@ impl BatchView {
     }
 
     fn toggle(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.is_busy() {
             return;
         }
         if !self.selected.remove(id) {
@@ -335,20 +405,115 @@ impl Render for BatchView {
             frame = frame.child(label(self.notice.clone(), 12., p.sub));
         }
         if let Some(plan) = &self.plan {
-            body = body.p(px(14.)).gap(px(8.)).child(
-                label(
-                    if self.operation == Operation::Install {
-                        "预览接入改动"
-                    } else {
-                        "预览移除改动"
-                    },
-                    16.,
-                    p.ink,
-                )
-                .font_weight(FontWeight::SEMIBOLD),
+            frame = frame.child(
+                column()
+                    .flex_none()
+                    .px(px(4.))
+                    .gap(px(4.))
+                    .child(
+                        label(
+                            if self.operation == Operation::Install {
+                                "预览接入改动"
+                            } else {
+                                "预览移除改动"
+                            },
+                            16.,
+                            p.ink,
+                        )
+                        .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(label(
+                        if cfg!(feature = "preview") {
+                            "DEV 版可以查看预计修改的文件。"
+                        } else {
+                            "确认后将先备份配置，再写入改动。"
+                        },
+                        12.,
+                        p.sub,
+                    )),
             );
-            for line in plan.summarize(&self.home) {
-                body = body.child(label(line, 12., p.sub));
+            body = body.pl(px(14.)).pr(px(24.)).pb(px(8.));
+            for (i, (owners, changes)) in plan.groups().into_iter().enumerate() {
+                let mut group = column()
+                    .w_full()
+                    .flex_none()
+                    .py(px(10.))
+                    .gap(px(6.))
+                    .when(i > 0, |v| v.border_t_1().border_color(rgb(p.divider)));
+                for (j, (id, name)) in owners.iter().enumerate() {
+                    let short_id = crate::panel::fitted_line(
+                        id,
+                        w.viewport_size().width - px(100.),
+                        12.,
+                        FontWeight::NORMAL,
+                        w,
+                    );
+                    let title = crate::panel::fitted_line(
+                        name,
+                        w.viewport_size().width - px(100.),
+                        14.,
+                        FontWeight::SEMIBOLD,
+                        w,
+                    );
+                    group = group.child(
+                        row()
+                            .flex_wrap()
+                            .gap_x(px(8.))
+                            .child(
+                                label(title, 14., p.ink)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                            .when(name != id, |v| {
+                                v.child(label(short_id, 12., p.sub).min_w_0().truncate())
+                            })
+                            .id(SharedString::from(format!("agent-owner-{i}-{j}")))
+                            .tooltip(Self::client_tip(format!("{name}\n{id}"), p)),
+                    );
+                }
+                for change in changes {
+                    let components = change
+                        .components
+                        .iter()
+                        .map(|k| crate::locale::ui(k))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    let color = if change.after.is_none() {
+                        p.danger
+                    } else {
+                        p.accent
+                    };
+                    group = group.child(
+                        row()
+                            .gap(px(10.))
+                            .child(label(change.action(), 12., color).flex_none())
+                            .child(
+                                column()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(label(change.display_path(&self.home), 13., p.ink))
+                                    .child(label(components, 12., p.sub))
+                                    .when(!change.other_clients.is_empty(), |col| {
+                                        let names = change
+                                            .other_clients
+                                            .iter()
+                                            .map(String::as_str)
+                                            .collect::<Vec<_>>()
+                                            .join(" · ");
+                                        col.child(label(
+                                            crate::locale::message(
+                                                "共用此文件　{names}",
+                                                &[("names", &names)],
+                                            ),
+                                            12.,
+                                            p.ink,
+                                        ))
+                                    }),
+                            ),
+                    );
+                }
+                body = body.child(group);
             }
             for error in &plan.problems {
                 body = body.child(label(error.clone(), 12., p.danger));
@@ -371,7 +536,8 @@ impl Render for BatchView {
                             "返回",
                             false,
                             p,
-                            cx.listener(|s, _, _, c| {
+                            cx.listener(|s, _, w, c| {
+                                w.focus(&s.panel_focus);
                                 s.back(c);
                             }),
                         ))
@@ -385,7 +551,10 @@ impl Render for BatchView {
                                 },
                                 true,
                                 p,
-                                cx.listener(|s, _, _, c| s.apply(c)),
+                                cx.listener(|s, _, w, c| {
+                                    w.focus(&s.panel_focus);
+                                    s.apply(c)
+                                }),
                             ))
                         }),
                 )
@@ -400,7 +569,7 @@ impl Render for BatchView {
                     .gap(px(8.))
                     .child(icon("plug", p.dim, 24.))
                     .child(label(
-                        if self.busy || self.initial && self.notice.is_empty() {
+                        if self.is_busy() || self.initial && self.notice.is_empty() {
                             "正在检查本机客户端…"
                         } else {
                             "未发现可接入的客户端"
@@ -414,13 +583,21 @@ impl Render for BatchView {
             let id = r.id.clone();
             let remove_id = id.clone();
             let selected = self.selected.contains(&id);
-            let can_pick = r.installable && !self.busy;
+            let can_pick = r.installable && !self.is_busy();
             let status_color = match r.status {
                 "配置冲突" => p.danger,
                 "已接入" => p.success,
                 "可更新" => p.accent,
                 _ => p.sub,
             };
+            let title = crate::panel::fitted_line(
+                &r.name,
+                w.viewport_size().width - px(if r.removable { 305. } else { 230. }),
+                14.,
+                FontWeight::SEMIBOLD,
+                w,
+            );
+            let shortened = title != r.name;
             let pick = row()
                 .flex_1()
                 .min_w_0()
@@ -444,26 +621,39 @@ impl Render for BatchView {
                         .flex_1()
                         .min_w_0()
                         .gap(px(2.))
-                        .child(label(r.name.clone(), 14., p.ink).font_weight(FontWeight::SEMIBOLD))
+                        .child(
+                            label(title, 14., p.ink)
+                                .w_full()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .id(("client-name", i))
+                                .when(shortened, |v| {
+                                    v.tooltip(Self::client_tip(r.name.clone(), p))
+                                }),
+                        )
                         .when(!r.evidence.is_empty(), |v| {
                             let detail = r.evidence.clone();
-                            if r.status == "配置冲突" {
-                                v.child(label(detail, 12., p.sub))
-                            } else {
-                                v.child(
-                                    label(brief_evidence(&detail), 12., p.sub)
-                                        .w_full()
-                                        .truncate()
-                                        .id(("client-evidence", i))
-                                        .tooltip(move |w, c| {
-                                            let detail = detail.clone();
-                                            Tooltip::element(move |_, _| detail.clone()).build(w, c)
-                                        }),
+                            let summary = if r.status == "配置冲突" {
+                                crate::panel::fitted_line(
+                                    &detail,
+                                    w.viewport_size().width - px(235.),
+                                    12.,
+                                    FontWeight::NORMAL,
+                                    w,
                                 )
-                            }
+                            } else {
+                                brief_evidence(&detail)
+                            };
+                            v.child(
+                                label(summary, 12., p.sub)
+                                    .w_full()
+                                    .truncate()
+                                    .id(("client-evidence", i))
+                                    .tooltip(Self::client_tip(detail, p)),
+                            )
                         }),
                 )
-                .child(label(r.status, 12., status_color));
+                .child(label(r.status, 12., status_color).flex_none());
             let mut item = row()
                 .track_focus(&crate::panel::list_focus(
                     "client-focus",
@@ -492,7 +682,8 @@ impl Render for BatchView {
                     "移除…",
                     false,
                     p.destructive(),
-                    cx.listener(move |s, _, _, c| {
+                    cx.listener(move |s, _, w, c| {
+                        w.focus(&s.panel_focus);
                         s.preview(vec![remove_id.clone()], Operation::Remove, c)
                     }),
                 ));
@@ -501,7 +692,7 @@ impl Render for BatchView {
         }
         let installable = self.rows.iter().filter(|r| r.installable).count();
         let selected = self.selected.len();
-        let can_preview = !self.busy && selected > 0;
+        let can_preview = !self.is_busy() && selected > 0;
         frame
             .child(scroll_region(self.active_scroll(), body))
             .when(installable > 0, |v| {
@@ -520,7 +711,7 @@ impl Render for BatchView {
                             false,
                             p,
                             cx.listener(move |s, _, _, c| {
-                                if s.busy {
+                                if s.is_busy() {
                                     return;
                                 }
                                 s.selected.clear();
@@ -544,8 +735,9 @@ impl Render for BatchView {
                                 ),
                                 can_preview,
                                 p,
-                                cx.listener(move |s, _, _, c| {
+                                cx.listener(move |s, _, w, c| {
                                     if can_preview {
+                                        w.focus(&s.panel_focus);
                                         s.preview(
                                             s.selected.iter().cloned().collect(),
                                             Operation::Install,

@@ -1,13 +1,9 @@
 use super::{ImagePreview, Key, local};
 use crate::clipboard;
 use anyhow::{Result, ensure};
-use gpui::RenderImage;
 use image::{DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader};
 use rusqlite::{Connection, params};
-use std::{
-    io::{BufRead, Cursor, Seek},
-    sync::Arc,
-};
+use std::io::{BufRead, Cursor, Seek};
 
 const EDGE: u32 = 60;
 const MAX_THUMB_BYTES: usize = 128 * 1024;
@@ -134,12 +130,7 @@ fn decode(source: impl BufRead + Seek, result: &mut ImagePreview) -> Result<()> 
     // screenshots looking like a one-pixel stripe on some Windows backends.
     let side = w.min(h);
     let cropped = original.view((w - side) / 2, (h - side) / 2, side, side);
-    let mut scaled = image::imageops::thumbnail(&*cropped, side.min(EDGE), side.min(EDGE));
-    // Match GPUI's PNG loader exactly, including straight alpha. Avoid
-    // encoding PNG on the worker and a second deferred decode for each row.
-    for pixel in scaled.pixels_mut() {
-        pixel.0.swap(0, 2);
-    }
-    result.image = Some(Arc::new(RenderImage::new(vec![image::Frame::new(scaled)])));
+    let scaled = image::imageops::thumbnail(&*cropped, side.min(EDGE), side.min(EDGE));
+    result.image = Some(crate::design::clipboard_image(scaled));
     Ok(())
 }

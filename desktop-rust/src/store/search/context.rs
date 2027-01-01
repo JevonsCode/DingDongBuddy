@@ -25,16 +25,8 @@ impl Store {
         if needle.is_empty() || needle.len() > 256 {
             return Ok(Some(found));
         }
-        // Do not load private/configuration fields into the result, including
-        // after a resource has been reclassified under the same id.
-        let mut stmt = self.db.prepare_cached(
-            "SELECT i.body, m.tags FROM items i
-             LEFT JOIN item_meta m ON i.section=m.section AND i.id=m.id
-             JOIN list_cards c ON c.section=i.section AND c.id=i.id AND c.kind=i.kind
-             WHERE i.section=?1 AND i.id=?2 AND i.updated=?3 AND i.kind=?4
-               AND i.kind NOT IN ('mcp','sensitive','image','file')
-               AND length(CAST(i.body AS BLOB))<=?5",
-        )?;
+        let mut pending = Vec::new();
+        let hit = |value: &str| value.to_lowercase().contains(&needle);
         for (index, item) in rows.iter().enumerate() {
             if cancelled() {
                 return Ok(None);
@@ -53,7 +45,6 @@ impl Store {
             ) {
                 continue;
             }
-            let hit = |value: &str| value.to_lowercase().contains(&needle);
             if hit(&item.title) {
                 continue;
             }
@@ -66,22 +57,43 @@ impl Store {
                 }
                 continue;
             }
-            if item.section != Section::Library && hit(&item.summary()) {
+            // Skill descriptions can replace the body preview. The visible
+            // prompt and clipboard projections already explain a prefix hit.
+            if (item.section != Section::Library || item.kind == "prompt") && hit(&item.summary()) {
                 continue;
             }
-            let mut matches = stmt.query(rusqlite::params![
+            pending.push((
+                index,
                 item.section.key(),
-                item.id,
+                &item.id,
                 item.updated,
-                item.kind,
-                MAX_BODY_BYTES as i64
-            ])?;
-            let Some(row) = matches.next()? else { continue };
+                &item.kind,
+            ));
+        }
+        if pending.is_empty() {
+            return Ok(Some(found));
+        }
+        // One indexed lookup per key in a single statement, streaming bodies
+        // without retaining them. Preserve mixed history/archive keys, page
+        // offsets, and reject records reclassified under the same id.
+        let mut stmt = self.db.prepare_cached(
+            "SELECT json_extract(k.value,'$[0]'),m.tags,i.body
+             FROM json_each(?1) k
+             CROSS JOIN items i ON i.section=json_extract(k.value,'$[1]') AND i.id=json_extract(k.value,'$[2]')
+             JOIN list_cards c ON c.section=i.section AND c.id=i.id AND c.kind=i.kind
+             LEFT JOIN item_meta m ON i.section=m.section AND i.id=m.id
+             WHERE i.updated=json_extract(k.value,'$[3]') AND i.kind=json_extract(k.value,'$[4]')
+               AND i.kind NOT IN ('mcp','sensitive','image','file')
+               AND length(CAST(i.body AS BLOB))<=?2",
+        )?;
+        let mut matches = stmt.query((serde_json::to_string(&pending)?, MAX_BODY_BYTES as i64))?;
+        while let Some(row) = matches.next()? {
             if cancelled() {
                 return Ok(None);
             }
-            if let Some(raw) = row.get::<_, Option<String>>(1)? {
-                let Ok(tags) = serde_json::from_str::<Vec<String>>(&raw) else {
+            let index = usize::try_from(row.get::<_, i64>(0)?)?;
+            if let Some(raw) = row.get_ref(1)?.as_str_or_null()? {
+                let Ok(tags) = serde_json::from_str::<Vec<String>>(raw) else {
                     continue;
                 };
                 if tags
@@ -97,7 +109,7 @@ impl Store {
                     continue;
                 }
             }
-            let text = row.get_ref(0)?.as_str()?;
+            let text = row.get_ref(2)?.as_str()?;
             if let Some(line) = excerpt(text, &needle) {
                 found.insert(index, line);
             }
@@ -132,6 +144,47 @@ mod tests {
         assert!(line.len() <= MAX_LINE_BYTES + 6);
         assert_eq!(excerpt("短句查找", "查找").as_deref(), Some("短句查找"));
         assert_eq!(excerpt("找不到", "未命中"), None);
+    }
+
+    #[test]
+    fn sparse_page_offsets_and_repeated_ids_survive_batched_context() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path(), false)?;
+        for (section, kind) in [("clip", "text"), ("archive", "text"), ("library", "prompt")] {
+            store.db.execute(
+                "INSERT INTO items(section,id,kind,title,body,groups,source,updated)
+                 VALUES(?1,'same',?2,'title',?3,'[]','local',9)",
+                rusqlite::params![
+                    section,
+                    kind,
+                    format!("{} Aurora-{section}", "前言".repeat(400))
+                ],
+            )?;
+        }
+        super::super::refresh(&store.db)?;
+        let mut rows = Vec::new();
+        for section in [Section::Library, Section::Archive, Section::Clipboard] {
+            rows.extend(store.list(section, "", "", 50)?);
+        }
+        assert_eq!(rows.len(), 3);
+        rows.insert(1, rows[0].clone());
+        rows[1].updated += 1;
+        rows.push(rows[0].clone());
+        let results = store.result_context(&rows, "Aurora", || false)?.unwrap();
+        assert_eq!(results.keys().copied().collect::<Vec<_>>(), [0, 2, 3, 4]);
+        for (index, line) in results {
+            assert!(line.contains(&format!("Aurora-{}", rows[index].section.key())));
+        }
+        let mut calls = 0;
+        assert!(
+            store
+                .result_context(&rows, "Aurora", || {
+                    calls += 1;
+                    calls == rows.len() + 3
+                })?
+                .is_none()
+        );
+        Ok(())
     }
 
     #[test]

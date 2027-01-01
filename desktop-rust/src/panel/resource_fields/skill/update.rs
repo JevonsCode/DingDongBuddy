@@ -58,10 +58,7 @@ impl Panel {
                     skill.busy = false;
                     match result {
                         Err(e) => s.error = e.to_string(),
-                        Ok(_) if create => {
-                            s.changed(c);
-                            s.exit_editor(true, w, c);
-                        }
+                        Ok(done) if create => s.finish_resource_save(done.id, w, c),
                         Ok(done) => {
                             let Page::Edit(item) = &mut s.page else {
                                 return;

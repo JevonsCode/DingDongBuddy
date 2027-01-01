@@ -1,5 +1,12 @@
 use super::{Destination, codex::codex_openable, local_directory};
+use crate::locale::ui;
+#[cfg(any(target_os = "macos", test))]
+mod bundled;
+#[cfg(target_os = "macos")]
+mod macos;
 use anyhow::{Context, Result, ensure};
+#[cfg(target_os = "macos")]
+use macos::{open_folder, protocol};
 use std::ffi::OsStr;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
@@ -67,7 +74,7 @@ fn wide(s: &OsStr) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-fn open_shell(value: &OsStr) -> anyhow::Result<()> {
+fn shell_open(value: &OsStr) -> bool {
     let wide_value = wide(value);
     let wide_open: Vec<u16> = OsStr::new("open")
         .encode_wide()
@@ -85,21 +92,35 @@ fn open_shell(value: &OsStr) -> anyhow::Result<()> {
         )
     };
 
-    if result as isize > 32 {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("Windows 未能打开目标"))
-    }
+    result as isize > 32
 }
 
-#[cfg(not(windows))]
-fn protocol(_scheme: &str) -> bool {
+#[cfg(windows)]
+fn open_folder(path: &Path) -> bool {
+    shell_open(path.as_os_str())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn protocol(_: &str) -> bool {
+    false
+}
+#[cfg(not(any(windows, target_os = "macos")))]
+fn open_folder(_: &Path) -> bool {
     false
 }
 
-#[cfg(not(windows))]
-fn open_shell(_value: &OsStr) -> anyhow::Result<()> {
-    Err(anyhow::anyhow!("Windows 未能打开目标"))
+fn open_client(value: &OsStr) -> Result<()> {
+    #[cfg(windows)]
+    let sent = shell_open(value);
+    #[cfg(target_os = "macos")]
+    let sent = value.to_str().is_some_and(macos::open_client);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let sent = {
+        let _ = value;
+        false
+    };
+    ensure!(sent, ui("无法打开会话客户端"));
+    Ok(())
 }
 
 pub(crate) fn executable(name: &str) -> Option<PathBuf> {
@@ -116,7 +137,7 @@ pub(crate) fn executable(name: &str) -> Option<PathBuf> {
         name.to_string()
     };
 
-    let path_var = env::var_os("PATH")?;
+    let path_var = env::var_os("PATH").unwrap_or_default();
     for dir in env::split_paths(&path_var) {
         if dir.as_os_str().is_empty() {
             continue;
@@ -125,9 +146,17 @@ pub(crate) fn executable(name: &str) -> Option<PathBuf> {
             continue;
         }
         let candidate = dir.join(&file_name);
+        #[cfg(target_os = "macos")]
+        if !bundled::executable(&candidate) {
+            continue;
+        }
         if candidate.is_file() {
             return Some(candidate);
         }
+    }
+    #[cfg(target_os = "macos")]
+    if name == "codex" {
+        return macos::bundled_codex();
     }
     None
 }
@@ -202,9 +231,20 @@ pub(super) fn open_uri_with(
     inspect: impl FnOnce(&str) -> anyhow::Result<bool>,
     open: impl FnOnce(&OsStr) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    ensure!(registered(scheme), "本机未注册此客户端协议，可打开项目目录");
+    ensure!(
+        matches!(scheme, "codex" | "claude" | "cursor")
+            && url
+                .split_once("://")
+                .is_some_and(|(prefix, path)| prefix == scheme && !path.is_empty())
+            && !url.chars().any(char::is_control)
+            && registered(scheme),
+        ui("本机未注册此客户端协议，可打开项目目录")
+    );
     if let Some(id) = codex_id {
-        ensure!(inspect(id)?, "此 Codex 线程无法恢复，可打开项目目录");
+        ensure!(
+            inspect(id).context(ui("无法确认此 Codex 会话"))?,
+            ui("此 Codex 线程无法恢复，可打开项目目录")
+        );
     }
     open(OsStr::new(url))
 }
@@ -214,7 +254,12 @@ pub(super) fn available(destination: &Destination) -> bool {
     match destination {
         Destination::Uri {
             scheme, codex_id, ..
-        } => protocol(scheme) && (codex_id.is_none() || executable("codex").is_some()),
+        } => {
+            protocol(scheme)
+                && (cfg!(target_os = "macos")
+                    || codex_id.is_none()
+                    || executable("codex").is_some())
+        }
         Destination::Cli { program, .. } => executable(program).is_some(),
     }
 }
@@ -232,7 +277,7 @@ pub(crate) fn run(destination: &Destination) -> Result<()> {
                 codex_id.as_deref(),
                 protocol,
                 codex_openable,
-                open_shell,
+                open_client,
             )?;
         }
         Destination::Cli {
@@ -242,29 +287,42 @@ pub(crate) fn run(destination: &Destination) -> Result<()> {
             codex_id,
         } => {
             if let Some(id) = codex_id {
-                ensure!(codex_openable(id)?, "此 Codex 线程无法恢复，可打开项目目录");
+                ensure!(
+                    codex_openable(id).context(ui("无法确认此 Codex 会话"))?,
+                    ui("此 Codex 线程无法恢复，可打开项目目录")
+                );
             }
-            ensure!(directory.is_dir(), "项目目录不存在");
-            let path = executable(program)
-                .context("未发现可直接启动的客户端程序，请先安装客户端，或打开项目目录")?;
+            ensure!(directory.is_dir(), ui("项目目录不存在"));
+            let path = executable(program).context(ui(
+                "未发现可直接启动的客户端程序，请先安装客户端，或打开项目目录",
+            ))?;
             #[cfg(windows)]
-            spawn_console(&path, args, directory)?;
+            spawn_console(&path, args, directory).context(ui("无法启动会话终端"))?;
             #[cfg(not(windows))]
             std::process::Command::new(path)
                 .args(args)
                 .current_dir(directory)
                 .spawn()
-                .map_err(|_| anyhow::anyhow!("启动客户端失败"))?;
+                .context(ui("无法启动会话终端"))?;
         }
     }
     Ok(())
 }
 
-pub(crate) fn open_project(path: &Path) -> Result<()> {
-    ensure!(
-        local_directory(path.to_str().unwrap_or("")).is_some(),
-        "项目目录不存在"
-    );
-    open_shell(path.as_os_str())?;
+pub(super) fn open_project_with(path: &Path, open: impl FnOnce(&Path) -> bool) -> Result<()> {
+    let directory = path
+        .to_str()
+        .and_then(local_directory)
+        .context(ui("项目目录不存在"))?;
+    let failure = if cfg!(target_os = "macos") {
+        ui("无法在访达中打开项目目录")
+    } else {
+        ui("无法打开项目目录")
+    };
+    ensure!(open(&directory), failure);
     Ok(())
+}
+
+pub(crate) fn open_project(path: &Path) -> Result<()> {
+    open_project_with(path, open_folder)
 }

@@ -98,9 +98,19 @@ pub(crate) fn shell_image(path: &str) -> bool {
         })
 }
 
+// CF_HTML is UTF-8. The allocation may extend past the text's terminator.
+// Keep the terminator itself when storing the format and discard allocator padding.
+pub(crate) fn html_buffer(bytes: &[u8]) -> &[u8] {
+    match bytes.iter().position(|&byte| byte == 0) {
+        Some(end) => &bytes[..=end],
+        None => bytes,
+    }
+}
+
 // Retain a Windows clipboard fragment including its original byte offsets. Old macOS records
 // may instead contain bare UTF-8 HTML, which a Windows paste target needs inside CF_HTML.
 pub fn windows_html(bytes: &[u8]) -> Result<Vec<u8>> {
+    let bytes = html_buffer(bytes);
     let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
     let html = std::str::from_utf8(bytes).context("HTML 不是有效的 UTF-8")?;
     if html
@@ -129,6 +139,7 @@ pub fn windows_html(bytes: &[u8]) -> Result<Vec<u8>> {
     out.push(0);
     Ok(out)
 }
+#[cfg(test)]
 pub fn utf16_bytes(text: &str) -> Vec<u8> {
     text.encode_utf16()
         .chain([0])
@@ -136,15 +147,24 @@ pub fn utf16_bytes(text: &str) -> Vec<u8> {
         .collect()
 }
 pub fn read_utf16(bytes: &[u8]) -> Option<String> {
-    let mut units = Vec::new();
-    for pair in bytes.as_chunks::<2>().0 {
-        let ch = u16::from_le_bytes(*pair);
-        if ch == 0 {
-            return Some(String::from_utf16_lossy(&units));
-        }
-        units.push(ch);
-    }
-    None
+    // Count the output bytes while locating the terminator. Each half of a
+    // surrogate pair accounts for two bytes. An unpaired half may need one more.
+    let pairs = bytes.as_chunks::<2>().0;
+    let mut capacity = 0;
+    let end = pairs.iter().position(|pair| {
+        let unit = u16::from_le_bytes(*pair);
+        capacity += match unit {
+            0 => return true,
+            1..=0x7f => 1,
+            0x80..=0x7ff | 0xd800..=0xdfff => 2,
+            _ => 3,
+        };
+        false
+    })?;
+    let mut out = String::with_capacity(capacity);
+    let units = pairs[..end].iter().map(|pair| u16::from_le_bytes(*pair));
+    out.extend(char::decode_utf16(units).map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER)));
+    Some(out)
 }
 pub fn files_bytes(paths: &[String]) -> Option<Vec<u8>> {
     if paths.is_empty() || paths.iter().any(|p| p.is_empty() || p.contains('\0')) {
@@ -154,27 +174,31 @@ pub fn files_bytes(paths: &[String]) -> Option<Vec<u8>> {
     bytes[..4].copy_from_slice(&20u32.to_le_bytes());
     bytes[16..20].copy_from_slice(&1u32.to_le_bytes());
     for path in paths {
-        bytes.extend(utf16_bytes(path));
+        bytes.extend(path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
     }
     bytes.extend([0, 0]);
     Some(bytes)
 }
 pub fn image_preview(format: &str, bytes: &[u8], side: u32) -> Result<Vec<u8>> {
-    fn resize(dec: impl ImageDecoder, side: u32) -> Result<Vec<u8>> {
+    let image = decode_preview(format, bytes, side)?;
+    let mut buf = Cursor::new(Vec::new());
+    image.write_to(&mut buf, ImageFormat::Png)?;
+    Ok(buf.into_inner())
+}
+
+pub(crate) fn decode_preview(format: &str, bytes: &[u8], side: u32) -> Result<DynamicImage> {
+    fn resize(dec: impl ImageDecoder, side: u32) -> Result<DynamicImage> {
         let (w, h) = dec.dimensions();
         anyhow::ensure!(
             w > 0 && h > 0 && dec.total_bytes() <= 96 * 1024 * 1024,
             "图片尺寸过大"
         );
         let image = DynamicImage::from_decoder(dec)?;
-        let image = if w > side || h > side {
+        Ok(if w > side || h > side {
             image.thumbnail(side, side)
         } else {
             image
-        };
-        let mut buf = Cursor::new(Vec::new());
-        image.write_to(&mut buf, ImageFormat::Png)?;
-        Ok(buf.into_inner())
+        })
     }
     if matches!(format, DIB | DIBV5) {
         return resize(
@@ -193,18 +217,30 @@ fn restore_payload(
     item: &crate::store::Item,
     plain: bool,
 ) -> Result<Payload> {
-    use rusqlite::OptionalExtension;
+    read_payload(store.db.unchecked_transaction()?, store, item, plain)
+}
+
+fn record_payload(
+    store: &crate::store::Store,
+    item: &crate::store::Item,
+    plain: bool,
+) -> Result<Payload> {
     let tx = store.db.unchecked_transaction()?;
-    let body: String = tx
-        .prepare_cached(
-            "SELECT body FROM items WHERE section=?1 AND id=?2 AND kind=?3 AND updated=?4",
-        )?
-        .query_row(
-            rusqlite::params![item.section.key(), item.id, item.kind, item.updated],
-            |row| row.get(0),
-        )
-        .optional()?
-        .context(crate::locale::ui("条目已变化，请重新选择"))?;
+    crate::store::clipboard_edit::check_card(&tx, item)?;
+    anyhow::ensure!(
+        item.kind != "sensitive" && crate::store::clip_rules::KINDS.contains(&item.kind.as_str()),
+        "敏感内容已隐藏"
+    );
+    read_payload(tx, store, item, plain)
+}
+
+fn read_payload(
+    tx: rusqlite::Transaction<'_>,
+    store: &crate::store::Store,
+    item: &crate::store::Item,
+    plain: bool,
+) -> Result<Payload> {
+    let body = store.card_body(item)?;
     let mcp = item.kind == "mcp";
     let formats = if plain || mcp {
         vec![]
@@ -231,6 +267,27 @@ pub fn restore(
 ) -> Result<()> {
     let want_formats = cfg!(windows) || (cfg!(target_os = "macos") && item.kind == "image");
     let payload = restore_payload(store, item, plain || !want_formats)?;
+    write_payload(payload, plain, win, cx)
+}
+
+pub(crate) fn copy_record(
+    store: &crate::store::Store,
+    item: &crate::store::Item,
+    win: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> Result<()> {
+    let payload = record_payload(store, item, !cfg!(windows) && item.kind != "image")?;
+    write_payload(payload, false, win, cx)
+}
+
+fn write_payload(
+    payload: Payload,
+    plain: bool,
+    win: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = plain;
     #[cfg(windows)]
     {
         let _ = cx;
@@ -240,7 +297,7 @@ pub fn restore(
     {
         let _ = (win, cx);
         anyhow::ensure!(
-            plain || item.kind != "image" || !payload.formats.is_empty(),
+            plain || payload.kind != "image" || !payload.formats.is_empty(),
             "Image unavailable"
         );
         crate::macos_clipboard::write(&payload.body, &payload.formats)
@@ -275,6 +332,33 @@ pub fn write_text(win: &mut gpui::Window, cx: &mut gpui::App, text: &str) -> any
 mod tests {
     use super::*;
     #[test]
+    fn manager_copy_reads_formats_only_for_a_current_visible_card() -> Result<()> {
+        use crate::store::{Filters, Section, Store, refresh_search};
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path(), false)?;
+        let tx = store.db.unchecked_transaction()?;
+        tx.execute_batch(
+            "INSERT INTO items VALUES('clip','a','text','Title','Full','[]','QA',2,0,1,1);
+            INSERT INTO clipboard_formats VALUES('clip','a','HTML Format',x'4142');
+            INSERT INTO items VALUES('clip','b','sensitive','Hidden','Secret','[]','QA',1,0,1,1);",
+        )?;
+        refresh_search(&tx)?;
+        tx.commit()?;
+        let page = store.page(Section::Clipboard, &Filters::default(), None, 50)?;
+        let row = page.rows.iter().find(|i| i.id == "a").unwrap();
+        let hidden = page.rows.iter().find(|i| i.id == "b").unwrap();
+        let payload = record_payload(&store, row, false)?;
+        assert_eq!(payload.body, "Full");
+        assert_eq!(payload.formats.len(), 1);
+        assert!(record_payload(&store, hidden, false).is_err());
+        store
+            .db
+            .execute("UPDATE items SET body='Replaced' WHERE id='a'", [])?;
+        assert!(record_payload(&store, row, false).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn html_offsets_are_utf8_byte_offsets() {
         let html = "含 <b>中🌍</b> 文\r\n";
         let payload = windows_html(html.as_bytes()).unwrap();
@@ -294,6 +378,10 @@ mod tests {
         assert_eq!(&payload[at("StartHTML:")..at("StartHTML:") + 6], b"<html>");
         assert_eq!(&payload[at("EndHTML:")..], &[0]);
         assert_eq!(windows_html(&payload).unwrap(), payload);
+        let mut padded = payload.clone();
+        padded.extend([0xff, 0, 0x88, 0]);
+        assert_eq!(windows_html(&padded).unwrap(), payload);
+        assert!(windows_html(&[255, 0, 0]).is_err());
         assert!(windows_html(&[255]).is_err());
     }
     #[test]
@@ -301,6 +389,12 @@ mod tests {
         assert_eq!(read_utf16(&utf16_bytes("中🌍")).as_deref(), Some("中🌍"));
         assert_eq!(read_utf16(&[65, 0]), None);
         assert_eq!(read_utf16(&[65, 0, 0, 0, 127]).as_deref(), Some("A"));
+        assert_eq!(
+            read_utf16(&[0, 216, 65, 0, 0, 220, 0, 0]).as_deref(),
+            Some("�A�")
+        );
+        assert_eq!(read_utf16(&[0, 0, 127]).as_deref(), Some(""));
+        assert_eq!(read_utf16(&[65, 0, 0]), None);
         let paths = [r"C:\导出\一.txt".to_string(), r"D:\a b.txt".to_string()];
         let d = files_bytes(&paths).unwrap();
         assert_eq!(d[0], 20);

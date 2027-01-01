@@ -89,6 +89,57 @@ pub(super) fn identity(url: &Url) -> Result<String> {
         p.folder.join("/")
     ))
 }
+/// Imported metadata is untrusted. Accept only simple GitHub URLs that
+/// the update dialog can show in full and the installer can consume verbatim.
+/// Check raw segments before URL parsing can collapse dot segments.
+pub(crate) fn historical_source(raw: &str) -> Option<&str> {
+    let path = raw
+        .strip_prefix("https://github.com/")
+        .or_else(|| raw.strip_prefix("https://raw.githubusercontent.com/"))?;
+    if raw.len() > 192
+        || path.split('/').any(|part| {
+            part.is_empty()
+                || part.len() > 64
+                || part.starts_with('.')
+                || part.ends_with('.')
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+                || ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "sk-"]
+                    .iter()
+                    .any(|prefix| part.starts_with(prefix))
+        })
+    {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    identity(&url).ok()?;
+    Some(raw)
+}
+
+/// Check repository identity inside the restore transaction. Do not resolve
+/// any paths or contact any servers while looking for duplicate sources.
+pub(crate) fn verify_history_source(db: &rusqlite::Connection, id: &str, raw: &str) -> Result<()> {
+    let key = identity(&Url::parse(
+        historical_source(raw).context("无效的 Skill 更新地址")?,
+    )?)?;
+    let mut stmt = db.prepare_cached("SELECT json_extract(m.document,'$.updateURL') FROM items i JOIN item_meta m USING(section,id)
+        WHERE i.section='library' AND i.kind='skill' AND i.id<>?1 AND json_type(m.document,'$.updateURL')='text'")?;
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        let candidate = row.get_ref(0)?.as_str()?;
+        ensure!(
+            Url::parse(candidate.trim())
+                .ok()
+                .and_then(|u| identity(&u).ok())
+                .as_ref()
+                != Some(&key),
+            "此更新地址已关联其他 Skill，未恢复。"
+        );
+    }
+    Ok(())
+}
+
 fn git_segment(name: &str) -> Result<()> {
     crate::skill_packages::valid_relative(name)?;
     ensure!(
@@ -227,6 +278,34 @@ pub(super) fn download(source: &Url, stage: &Path) -> Result<()> {
         );
         Ok(bytes)
     })
+}
+#[test]
+fn imported_updates_require_a_visible_unambiguous_github_location() {
+    for candidate in [
+        "https://github.com/org/repo",
+        "https://github.com/org/repo/tree/v2.0/path",
+        "https://github.com/org/repo/blob/main/pkg/SKILL.md",
+        "https://raw.githubusercontent.com/org/repo/main/pkg/SKILL.md",
+    ] {
+        assert_eq!(historical_source(candidate), Some(candidate));
+    }
+    for candidate in [
+        "file:///qa/skill",
+        "https://example.invalid/org/repo",
+        "http://github.com/org/repo",
+        "https://github.com:443/org/repo",
+        "https://github.com/org//repo",
+        "https://guest@github.com/org/repo",
+        "https://github.com/org/repo/tree/main/../other",
+        "https://github.com/org/repo/tree/main/%2F",
+        "https://github.com/org/repo?query",
+        "https://github.com/org/repo#fragment",
+        "https://github.com/org/repo/tree/main/ghp_example",
+        "https://github.com/org/repo/tree/main/.git",
+        "https://github.com/org/repo/blob/main/unrelated.txt",
+    ] {
+        assert_eq!(historical_source(candidate), None);
+    }
 }
 #[cfg(test)]
 mod tests {

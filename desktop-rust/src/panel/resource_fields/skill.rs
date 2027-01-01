@@ -1,7 +1,9 @@
 mod document;
 mod update;
 use super::super::Panel;
-use crate::design::{Palette, column, icon, label, row, segment, segment_strip};
+use crate::design::{
+    CODE_FONT, Palette, column, icon, label, row, segment, segment_strip, wrapped_field,
+};
 use anyhow::Result;
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -41,11 +43,12 @@ impl Panel {
 }
 
 pub(in crate::panel) struct SkillForm {
-    body: Entity<InputState>,
+    pub(super) body: Entity<InputState>,
+    initial_body: SharedString,
     source: Entity<InputState>,
     pub(in crate::panel) online: bool,
     pub(in crate::panel) installed: bool,
-    managed: bool,
+    pub(super) managed: bool,
     pub(in crate::panel) busy: bool,
     updated: bool,
 }
@@ -79,8 +82,15 @@ impl SkillForm {
         } else {
             body.to_owned()
         };
+        let initial_body = if body.is_empty() {
+            SharedString::from(text.clone())
+        } else {
+            SharedString::default()
+        };
+        let body = c.new(|c| InputState::new(w, c).multi_line(true).default_value(text));
         let form = Self {
-            body: c.new(|c| InputState::new(w, c).multi_line(true).default_value(text)),
+            initial_body,
+            body,
             source: c.new(|c| {
                 InputState::new(w, c)
                     .placeholder("https://github.com/owner/repo/tree/main/skills/name")
@@ -101,6 +111,10 @@ impl SkillForm {
             .detach();
         }
         form
+    }
+    pub(super) fn has_input(&self, c: &App) -> bool {
+        self.source.read(c).text().len() > 0
+            || self.body.read(c).text() != self.initial_body.as_ref()
     }
     pub(in crate::panel) fn signature(&self, c: &App) -> SharedString {
         json!([
@@ -214,10 +228,11 @@ impl SkillForm {
                         row()
                             .gap(px(10.))
                             .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(Input::new(&self.source).disabled(self.installed)),
+                                div().min_w_0().flex_1().child(
+                                    Input::new(&self.source)
+                                        .font_family(CODE_FONT)
+                                        .disabled(self.installed),
+                                ),
                             )
                             .child(action(
                                 "open-skill-source",
@@ -268,15 +283,14 @@ impl SkillForm {
                             ))
                             .child(label(heading, 13., p.ink).font_weight(FontWeight::SEMIBOLD)),
                     )
-                    .child(
-                        Input::new(&self.body)
+                    .child(wrapped_field(&self.body, |input| {
+                        input
+                            .font_family(CODE_FONT)
                             .disabled(locked)
-                            .flex_shrink_0()
-                            .w_full()
                             .h(px(if self.installed { 300. } else { 348. }))
                             .text_size(px(14.))
-                            .bg(rgb(if locked { p.bg } else { p.surface })),
-                    ),
+                            .bg(rgb(if locked { p.bg } else { p.surface }))
+                    })),
             );
         }
         layout.into_any_element()

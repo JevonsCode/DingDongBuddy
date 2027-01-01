@@ -39,6 +39,10 @@ pub(super) fn remove_with(
     choice: &Choice,
 ) -> Result<Option<PathBuf>> {
     let tx = rusqlite::Transaction::new_unchecked(&store.db, TransactionBehavior::Immediate)?;
+    ensure!(
+        crate::clipboard_mode::Modules::read(&tx)?.library,
+        "内容管理已关闭"
+    );
     let still_matches = if choice.conflict == Conflict::Local {
         library_pair_exists(&tx, choice)?
     } else {

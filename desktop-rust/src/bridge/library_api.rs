@@ -1,3 +1,4 @@
+pub(crate) mod bundled;
 pub(crate) mod crud;
 mod delivery;
 mod delivery_disk;
@@ -21,11 +22,16 @@ use crate::{
 };
 use anyhow::Result;
 pub(crate) use document::insert_resource;
+pub(crate) use github::{historical_source, verify_history_source};
 pub(crate) use install::cache_snapshot;
-pub(crate) use native_delivery::sync as sync_editor_delivery;
+pub(crate) use native_delivery::{
+    COLLISION, RETAINED, occupied as skill_destination_occupied, pending as delivery_pending,
+    remove_reviewed, retry_pending, revision_pending, sync as sync_editor_delivery, toggle_skill,
+};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 pub(crate) use triggers::{editor_groups, strict_paths as exact_editor_roots};
+#[cfg(test)]
 pub(crate) fn remove_editor_resource(store: &Store, id: &str) -> Result<()> {
     let (code, result) = crud::delete(store, id)?;
     anyhow::ensure!(
@@ -34,6 +40,9 @@ pub(crate) fn remove_editor_resource(store: &Store, id: &str) -> Result<()> {
         result["message"].as_str().unwrap_or("资源已删除或无法移除")
     );
     Ok(())
+}
+pub(crate) fn supports_skill_hooks(body: &str, agent: &str) -> bool {
+    agent == "codex" && scan::online_name(body).as_deref().ok() == Some("impeccable")
 }
 fn allowed(db: &Connection, id: &str, q: &Value) -> Result<bool> {
     let raw=db.prepare_cached("SELECT p.policy FROM resource_policy p JOIN items i ON i.section='library' AND i.id=p.id WHERE p.id=?1 AND i.enabled=1")?.query_row([id],|r|r.get::<_,String>(0)).optional()?;
@@ -96,14 +105,15 @@ pub(super) fn route(
             triggers::route(store, verb, Some(&decode(id)), false, input)
         }
         ("POST", ["library", id, "scope"]) => triggers::bind(store, &decode(id), input),
-        ("GET", ["library", id]) => crud::detail(store, &decode(id), q),
+        ("GET", ["library", id]) => crud::detail(store, &decode(id), q, notify),
         ("PATCH", ["library", id]) => crud::update(store, &decode(id), input),
         ("DELETE", ["library", id]) => crud::delete(store, &decode(id)),
         _ => return Ok(None),
     }?;
     if (200..300).contains(&result.0)
-        && ((verb != "GET" && result.1["status"] != "unchanged" && result.1["inserted"] != 0)
-            || (verb == "GET" && q["trackUsage"] == "true"))
+        && verb != "GET"
+        && result.1["status"] != "unchanged"
+        && result.1["inserted"] != 0
     {
         let _ = notify.try_send(Event::ContentChanged);
     }

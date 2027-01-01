@@ -1,12 +1,13 @@
 mod data;
+pub(crate) use data::ClipRecord;
 mod fields;
 mod ordering;
 mod records;
 use super::*;
-use crate::store::{clip_rules::CategoryRule, clipboard_edit::EditField};
-use data::{Action, ClipboardKey};
-use std::collections::{BTreeSet, VecDeque};
-type ClipKeys = BTreeSet<ClipboardKey>;
+use crate::paged_list::ClipboardKey;
+use crate::store::{clip_groups::GroupView, clip_rules::CategoryRule, clipboard_edit::EditField};
+use data::{Action, Marked};
+use std::collections::BTreeSet;
 enum Dialog {
     Delete,
     Archive,
@@ -22,29 +23,30 @@ pub(super) struct ClipboardWorkspace {
     sources_scroll: ScrollHandle,
     groups_scroll: ScrollHandle,
     focus: FocusHandle,
-    active: Option<usize>,
+    active: Option<(usize, ClipboardKey)>,
+    row_hints: widgets::RowHints,
     search: String,
     category: String,
     rule_id: String,
     picked: BTreeSet<String>,
+    computer: crate::workspace::computer_filter::ComputerFilter,
     sources: Vec<String>,
     source_input: Entity<InputState>,
     source_open: bool,
     source_query: String,
     groups: Vec<String>,
-    rules: Vec<CategoryRule>,
+    pub(super) rules: Vec<CategoryRule>,
     custom_rules: bool,
     copies_first: bool,
-    allow_save_prompt: bool,
-    marked: ClipKeys,
+    pub(super) allow_save_prompt: bool,
+    marked: Marked,
     epoch: u64,
     sel_task: Option<Task<()>>,
-    prune: bool,
+    selection_revision: u64,
     busy: bool,
     dialog: Option<Dialog>,
     group_picks: BTreeSet<String>,
     group_input: Entity<InputState>,
-    cache: VecDeque<(ClipboardKey, i64, String)>,
     notice: String,
 }
 impl ClipboardWorkspace {
@@ -55,7 +57,7 @@ impl ClipboardWorkspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let list = cx.new(|_| PagedList::new(store.dir.clone(), Section::Clipboard));
+        let list = cx.new(|_| PagedList::clipboard_manager(store.dir.clone()));
         let input = cx.new(|c| InputState::new(w, c).placeholder(crate::locale::ui("搜索剪贴板")));
         let groups_input =
             cx.new(|c| InputState::new(w, c).placeholder(crate::locale::ui("新分组名称")));
@@ -77,17 +79,31 @@ impl ClipboardWorkspace {
         })
         .detach();
         cx.observe(&list, |s, l, c| {
-            if !l.read(c).loading && std::mem::take(&mut s.prune) && !s.marked.is_empty() {
-                s.query_selection(true, c);
-            }
-            if s.active.is_some_and(|i| i >= l.read(c).len) {
-                s.active = None;
+            let list = l.read(c);
+            if !list.loading && s.selection_revision != list.revision() {
+                s.selection_revision = list.revision();
+                s.sel_task = None;
+                if let Some((_, key)) = s.active.take()
+                    && let Some(index) = list
+                        .clipboard_pages()
+                        .and_then(|pages| pages.position(&key))
+                {
+                    s.active = Some((index, key));
+                }
+                let before = s.marked.len();
+                s.marked.retain(|key, stamp| {
+                    list.clipboard_pages().and_then(|pages| pages.stamp(key)) == Some(*stamp)
+                });
+                if s.marked.len() != before && !s.busy && s.dialog.is_some() {
+                    s.cancel_stale();
+                }
             }
             c.notify();
         })
         .detach();
         let mut s = Self {
             language: "",
+            category: GroupView::Manager.load(&store),
             store,
             owner,
             appearance,
@@ -98,10 +114,11 @@ impl ClipboardWorkspace {
             groups_scroll: Default::default(),
             focus: cx.focus_handle(),
             active: None,
+            row_hints: Default::default(),
             search: String::new(),
-            category: String::new(),
             rule_id: String::new(),
             picked: BTreeSet::new(),
+            computer: Default::default(),
             sources: vec![],
             source_input: sources_input,
             source_open: false,
@@ -111,17 +128,33 @@ impl ClipboardWorkspace {
             custom_rules: false,
             copies_first: false,
             allow_save_prompt: true,
-            marked: BTreeSet::new(),
+            marked: Marked::new(),
             epoch: 0,
             sel_task: None,
-            prune: false,
+            selection_revision: 0,
             busy: false,
             dialog: None,
             group_picks: BTreeSet::new(),
             group_input: groups_input,
-            cache: VecDeque::new(),
             notice: String::new(),
         };
+        // The manager can be created from inside a Workspace update.
+        // Resolve its shared devices after that borrow is released.
+        cx.defer_in(w, |s, _, c| {
+            let Some(owner) = s.owner.upgrade() else {
+                return;
+            };
+            let devices = owner.read(c).status.devices.clone();
+            if s.computer.sync(devices.read(c)) {
+                s.reload(false, c);
+            }
+            c.observe(&devices, |s, m, c| {
+                if s.computer.sync(m.read(c)) {
+                    s.reload(false, c);
+                }
+            })
+            .detach();
+        });
         s.reload(false, cx);
         s
     }
@@ -130,6 +163,7 @@ impl ClipboardWorkspace {
             text: self.search.clone(),
             category: self.category.clone(),
             sources: self.picked.iter().cloned().collect(),
+            computer: self.computer.selected.clone(),
             copies_first: self.copies_first,
             rule_id: self.rule_id.clone(),
             ..Default::default()
@@ -142,15 +176,40 @@ impl ClipboardWorkspace {
     }
     pub(super) fn reload(&mut self, typing: bool, c: &mut Context<Self>) {
         if !typing {
-            self.allow_save_prompt = !crate::clipboard_mode::enabled(&self.store);
+            let modules = Modules::load(&self.store);
+            if !modules.clipboard {
+                return;
+            }
+            self.allow_save_prompt = modules.library;
             match self.store.clip_rules() {
-                Ok(rules) => self.rules = rules,
+                Ok(rules) => {
+                    if !rules
+                        .iter()
+                        .any(|rule| rule.enabled && rule.id == self.rule_id)
+                    {
+                        self.rule_id.clear();
+                    }
+                    self.rules = rules;
+                }
                 Err(e) => self.notice = e.to_string(),
             }
             self.custom_rules = self.store.setting(crate::store::clip_rules::KEY).is_some();
             match self.store.groups(Section::Clipboard) {
-                Ok(groups) => self.groups = groups,
+                Ok(groups) => {
+                    GroupView::Manager.reconcile(&self.store, &mut self.category, &groups);
+                    if !self.busy
+                        && matches!(self.dialog, Some(Dialog::Archive))
+                        && self.group_picks.iter().any(|name| !groups.contains(name))
+                    {
+                        self.cancel_stale();
+                    }
+                    self.group_picks.retain(|name| groups.contains(name));
+                    self.groups = groups;
+                }
                 Err(e) => self.notice = e.to_string(),
+            }
+            if let Err(error) = self.computer.refresh(&self.store, &self.category) {
+                self.notice = error.to_string();
             }
             let mut source_names = self.store.sources().unwrap_or_default();
             if !self.category.is_empty() {
@@ -162,11 +221,9 @@ impl ClipboardWorkspace {
             source_names.sort_by_key(|n| n.to_lowercase());
             source_names.dedup();
             self.sources = source_names;
-            self.cache.clear();
         }
         self.epoch = self.epoch.wrapping_add(1);
         self.sel_task = None;
-        self.prune = !self.marked.is_empty();
         let filter = self.filters();
         self.list
             .update(c, |s, c| s.reset(Section::Clipboard, filter, typing, c));
@@ -175,45 +232,73 @@ impl ClipboardWorkspace {
     fn open(&self, page: Page, w: &mut Window, c: &mut Context<Self>) {
         let _ = self.owner.update(c, |s, c| s.present(page, w, c));
     }
+    fn selection_ready(&self, c: &App) -> bool {
+        let list = self.list.read(c);
+        !self.busy && self.selection_revision == list.revision() && list.clipboard_pages().is_some()
+    }
+    fn cancel_stale(&mut self) {
+        self.dialog = None;
+        self.marked.clear();
+        self.notice = data::CHANGED.into();
+    }
     fn toggle(&mut self, key: &ClipboardKey, c: &mut Context<Self>) {
-        if self.busy {
+        if !self.selection_ready(c) {
             return;
         }
         self.epoch = self.epoch.wrapping_add(1);
         self.sel_task = None;
-        if !self.marked.insert(key.clone()) {
-            self.marked.remove(key);
+        if self.notice == data::CHANGED {
+            self.notice.clear();
+        }
+        if self.marked.remove(key).is_none()
+            && let Some(stamp) = self
+                .list
+                .read(c)
+                .clipboard_pages()
+                .and_then(|pages| pages.stamp(key))
+        {
+            self.marked.insert(key.clone(), stamp);
         }
         c.notify();
     }
-    fn query_selection(&mut self, prune: bool, c: &mut Context<Self>) {
-        if self.busy || self.list.read(c).loading {
+    fn select_loaded(&mut self, c: &mut Context<Self>) {
+        if !self.selection_ready(c) {
             return;
         }
-        let limit = self.list.read(c).len;
-        if !prune && limit > 0 && self.marked.len() == limit {
-            self.marked.clear();
-            self.epoch += 1;
-            self.sel_task = None;
-            c.notify();
+        let list = self.list.read(c);
+        if self.marked.len() == list.len {
+            self.clear_selection(c);
             return;
         }
-        let selected = prune.then(|| self.marked.clone());
-        let filter = self.filters();
-        let dir = self.store.dir.clone();
+        let Some(pages) = list.clipboard_pages().cloned() else {
+            return;
+        };
+        let revision = self.selection_revision;
+        self.epoch = self.epoch.wrapping_add(1);
         let epoch = self.epoch;
+        // Never run a second "first N" query: a newer copy can have taken the
+        // place of the last displayed record between rendering and this click.
         self.sel_task = Some(c.spawn(async move |view, c| {
-            let result = c
+            let keys = c
                 .background_executor()
                 .spawn(async move {
-                    data::loaded_keys(&Store::reader(&dir)?, &filter, limit, selected.as_ref())
+                    pages
+                        .entries()
+                        .map(|(key, stamp)| (key.clone(), *stamp))
+                        .collect::<Marked>()
                 })
                 .await;
             let _ = view.update(c, |s, c| {
                 if s.epoch == epoch {
-                    match result {
-                        Ok(keys) => s.marked = keys,
-                        Err(e) => s.notice = e.to_string(),
+                    s.sel_task = None;
+                    if s.selection_revision == revision
+                        && s.selection_ready(c)
+                        && s.dialog.is_none()
+                    {
+                        if s.notice == data::CHANGED {
+                            s.notice.clear();
+                        }
+                        s.marked = keys;
                     }
                     c.notify();
                 }
@@ -221,30 +306,35 @@ impl ClipboardWorkspace {
         }));
     }
     fn modal(&mut self, dialog: Dialog, w: &mut Window, c: &mut Context<Self>) {
-        if self.busy || self.marked.is_empty() {
+        if !self.selection_ready(c) || self.sel_task.is_some() || self.marked.is_empty() {
             return;
         }
+        self.notice.clear();
+        self.groups_scroll.set_offset(Default::default());
         self.dialog = Some(dialog);
+        // The toolbar button disappears while the confirmation is open. Keep
+        // keyboard routing on the focus handle shared by both views.
+        w.focus(&self.focus);
         self.group_picks.clear();
         self.group_input.update(c, |s, c| s.set_value("", w, c));
         c.notify();
     }
     fn mutate(&mut self, c: &mut Context<Self>) {
-        if self.busy || self.dialog.is_none() {
+        if !self.selection_ready(c)
+            || self.sel_task.is_some()
+            || self.dialog.is_none()
+            || self.marked.is_empty()
+        {
             return;
         }
         let groups = if matches!(self.dialog, Some(Dialog::Archive)) {
-            let mut picks = self.group_picks.clone();
             let value = self.group_input.read(c).value().trim().to_owned();
-            if !value.is_empty() {
-                picks.insert(value);
-            }
-            if picks.is_empty() {
+            if value.is_empty() && self.group_picks.is_empty() {
                 self.notice = "请选择归档分组".into();
                 c.notify();
                 return;
             }
-            Some(picks.into_iter().collect::<Vec<_>>())
+            Some((self.group_picks.clone(), value))
         } else {
             None
         };
@@ -263,7 +353,10 @@ impl ClipboardWorkspace {
                         &keys,
                         groups
                             .as_ref()
-                            .map_or(Action::Delete, |g| Action::ArchiveTo(g)),
+                            .map_or(Action::Delete, |(existing, new_name)| Action::ArchiveTo {
+                                existing,
+                                new_name,
+                            }),
                     )
                 })
                 .await;
@@ -273,6 +366,11 @@ impl ClipboardWorkspace {
                     Ok(()) => {
                         s.dialog = None;
                         s.marked.clear();
+                        s.reload(false, c);
+                        let _ = s.owner.update(c, |o, c| o.reload(c));
+                    }
+                    Err(e) if e.is::<data::Changed>() => {
+                        s.cancel_stale();
                         s.reload(false, c);
                         let _ = s.owner.update(c, |o, c| o.reload(c));
                     }
@@ -292,6 +390,10 @@ impl ClipboardWorkspace {
         }
     }
 
+    pub(super) fn can_open_categories(&self) -> bool {
+        self.dialog.is_none() && !self.busy
+    }
+
     pub(super) fn handle_escape(&mut self, c: &mut Context<Self>) -> bool {
         if self.dialog.is_some() {
             if !self.busy {
@@ -300,7 +402,7 @@ impl ClipboardWorkspace {
             }
         } else if self.source_open {
             self.source_open = false;
-        } else if !self.marked.is_empty() {
+        } else if !self.marked.is_empty() || self.sel_task.is_some() {
             self.clear_selection(c);
             return true;
         } else {
@@ -318,49 +420,39 @@ impl ClipboardWorkspace {
         }
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, c: &mut Context<Self>) {
-        let n = self.list.read(c).len;
-        if self.dialog.is_some() || n == 0 {
+        let list = self.list.read(c);
+        let n = list.len;
+        let Some(pages) = list.clipboard_pages() else {
+            return;
+        };
+        if self.dialog.is_some() || n == 0 || list.revision() != self.selection_revision {
             return;
         }
         let key = e.keystroke.key.as_str();
         if e.keystroke.modifiers.control && key == "a" {
-            self.query_selection(false, c);
+            self.select_loaded(c);
             c.stop_propagation();
             return;
         }
-        let current = self.active.unwrap_or(0);
+        let active = self.active.as_ref().map(|(i, _)| *i);
+        let current = active.unwrap_or(0);
         match key {
             "up" | "down" | "home" | "end" | "pageup" | "pagedown" => {
-                let Some(next) = widgets::list_target(&self.scroll, key, self.active, n) else {
+                let Some(next) = widgets::list_target(&self.scroll, key, active, n) else {
                     return;
                 };
-                self.active = Some(next);
+                self.active = pages.key_at(next).cloned().map(|key| (next, key));
                 self.scroll.scroll_to_item(next, ScrollStrategy::Center);
             }
-            "enter" | "space" | " " => {
+            // A focused child button owns its own Enter and Space activation.
+            "enter" | "space" | " " if self.focus.is_focused(w) => {
                 if let Some(item) = self.list.read(c).get(current).cloned() {
-                    self.open(Page::Detail(item), w, c);
+                    self.open(Page::ClipRecord(item), w, c);
                 }
             }
             _ => return,
         }
         c.stop_propagation();
         c.notify();
-    }
-    fn row_data(&mut self, item: &Item) -> String {
-        let key = ClipboardKey::from_item(item);
-        if let Some((_, _, label)) = self
-            .cache
-            .iter()
-            .find(|(k, u, _)| k == &key && *u == item.updated)
-        {
-            return label.clone();
-        }
-        let category = data::rule_for(&self.store.db, item, &self.rules, self.custom_rules)
-            .unwrap_or_else(|_| "未分类".into());
-        let category = fields::rule_label(&category).to_owned();
-        self.cache.push_front((key, item.updated, category.clone()));
-        self.cache.truncate(48);
-        category
     }
 }

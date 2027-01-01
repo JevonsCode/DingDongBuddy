@@ -18,7 +18,9 @@ impl ResourceManager {
                 .spawn(async { super::inventory::local() })
                 .await;
             let _ = v.update(c, |s, c| {
-                s.inventory = Some(result);
+                if s.modules.library {
+                    s.inventory = Some(result);
+                }
                 s.inventory_busy = false;
                 c.notify();
             });
@@ -187,16 +189,22 @@ impl ResourceManager {
                         .child(widgets::action(
                             "manager-plugin-back",
                             "arrow-left",
-                            "返回插件",
+                            if self.destination == Destination::Resources {
+                                "返回资源列表"
+                            } else {
+                                "返回插件"
+                            },
                             false,
                             p,
                             cx.listener(|s, _, w, c| {
                                 w.focus(&s.manager_focus);
-                            if s.dirty(c) {
-                                s.pending_leave = Some(Destination::Plugins);
-                            } else {
-                                s.clear_plugin();
-                            }
+                                if s.destination == Destination::Resources {
+                                    s.back(c);
+                                } else if s.dirty(c) {
+                                    s.pending_leave = Some(Destination::Plugins);
+                                } else {
+                                    s.clear_plugin();
+                                }
                                 c.notify();
                             }),
                         ))
@@ -230,6 +238,11 @@ impl ResourceManager {
                     )),
             )
             .child(label("管理 DingDong 自身的可选扩展功能。", 13., p.sub));
+        if !self.modules.clipboard {
+            return view
+                .child(label("剪贴板已关闭", 13., p.sub))
+                .into_any_element();
+        }
         let mut list = column()
             .id("manager-plugin-list")
             .track_scroll(&self.plugins_scroll)
@@ -277,6 +290,10 @@ impl ResourceManager {
             .into_any_element()
     }
     fn open_plugin(&mut self, title: &'static str, w: &mut Window, c: &mut Context<Self>) {
+        let modules = Modules::load(&self.store);
+        if !modules.library || !modules.clipboard {
+            return;
+        }
         let Some(owner) = self.owner.upgrade() else {
             return;
         };

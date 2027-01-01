@@ -29,14 +29,15 @@ impl SelectionPlugin {
     pub(crate) fn new(store: Rc<Store>, appearance: Appearance, c: &mut Context<Self>) -> Self {
         let settings = Config::read(&store);
         let (sender, recv) = async_channel::bounded(1);
-        let (monitor, error) = if settings.enabled {
-            match Monitor::start(sender.clone()) {
-                Ok(m) => (Some(m), String::new()),
-                Err(e) => (None, e.to_string()),
-            }
-        } else {
-            (None, String::new())
-        };
+        let (monitor, error) =
+            if settings.enabled && crate::clipboard_mode::Modules::load(&store).plugins() {
+                match Monitor::start(sender.clone()) {
+                    Ok(m) => (Some(m), String::new()),
+                    Err(e) => (None, e.to_string()),
+                }
+            } else {
+                (None, String::new())
+            };
         c.spawn(async move |v, c| {
             while let Ok(event) = recv.recv().await {
                 if v.update(c, |s, c| s.receive(event, c)).is_err() {
@@ -54,6 +55,21 @@ impl SelectionPlugin {
             popup: None,
             error,
         }
+    }
+    pub(crate) fn modules_changed(&mut self, enabled: bool, c: &mut Context<Self>) {
+        if !enabled {
+            self.monitor = None;
+            self.hide(true, c);
+        } else if self.settings.enabled && self.monitor.is_none() {
+            match Monitor::start(self.sender.clone()) {
+                Ok(m) => {
+                    self.monitor = Some(m);
+                    self.error.clear();
+                }
+                Err(e) => self.error = e.to_string(),
+            }
+        }
+        c.notify();
     }
     fn receive(&mut self, ev: Event, c: &mut Context<Self>) {
         let Some(m) = &self.monitor else {
@@ -80,6 +96,10 @@ impl SelectionPlugin {
         }
     }
     fn configure(&mut self, next: Config, c: &mut Context<Self>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            crate::clipboard_mode::Modules::load(&self.store).plugins(),
+            "Module disabled"
+        );
         let next = next.validate()?;
         let pending = if next.enabled && self.monitor.is_none() {
             Some(Monitor::start(self.sender.clone())?)

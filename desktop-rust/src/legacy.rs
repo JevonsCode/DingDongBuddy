@@ -41,7 +41,11 @@ pub struct Imported {
     pub clip_warnings: Vec<String>,
     pub archives: usize,
     pub resources: usize,
+    pub bundle_history: usize,
+    pub bundle_history_note: Option<&'static str>,
     pub skill_packages: usize,
+    pub skill_versions: usize,
+    pub deferred_skill_histories: usize,
     pub skill_warnings: Vec<String>,
     pub unavailable_skills: usize,
     pub activities: usize,
@@ -64,6 +68,12 @@ impl fmt::Display for Imported {
             "已导入 {} 条历史、{} 条归档和 {} 项资源，跳过 {} 条已有记录。",
             self.history, self.archives, self.resources, self.skipped
         )?;
+        if self.bundle_history > 0 {
+            write!(f, " 另导入 {} 条资源导入记录。", self.bundle_history)?;
+        }
+        if let Some(note) = self.bundle_history_note {
+            write!(f, " {note}")?;
+        }
         if self.token_days > 0 {
             write!(f, " 已导入 {} 条 Token 用量统计。", self.token_days)?;
         }
@@ -121,6 +131,16 @@ impl fmt::Display for Imported {
         if self.skill_packages > 0 {
             write!(f, " 已导入 {} 个完整 Skill 包。", self.skill_packages)?;
         }
+        if self.skill_versions > 0 {
+            write!(f, " 已迁移 {} 个 Skill 版本。", self.skill_versions)?;
+        }
+        if self.deferred_skill_histories > 0 {
+            write!(
+                f,
+                " {} 份 Skill 历史待检查，修复后可补导。",
+                self.deferred_skill_histories
+            )?;
+        }
         if self.unavailable_skills > 0 {
             write!(
                 f,
@@ -152,6 +172,9 @@ fn import_with_options(
     ensure!(
         clips.is_file()
             || library.is_file()
+            || folder
+                .join(crate::resource_transfer::HISTORY_FILE)
+                .is_file()
             || feed.is_file()
             || folder.join("trigger-groups.json").is_file()
             || upgrade
@@ -280,6 +303,8 @@ fn import_with_options(
         [],
     )?;
     clip_organization::read(&tx, folder, &mut report)?;
+    (report.bundle_history, report.bundle_history_note) =
+        crate::resource_transfer::import_history(&tx, folder)?;
     if let Some(source) = upgrade {
         if source.preferences().is_some() {
             tx.execute(
@@ -705,7 +730,7 @@ impl<'de> Visitor<'de> for Resources<'_, '_> {
                     continue;
                 }
             }
-            match managed_skills::attach(
+            let package = managed_skills::attach(
                 self.tx,
                 self.profile,
                 self.selected,
@@ -714,8 +739,38 @@ impl<'de> Visitor<'de> for Resources<'_, '_> {
                 inserted,
                 &mut flat_packages,
             )
-            .map_err(A::Error::custom)?
+            .map_err(A::Error::custom)?;
+            if self.upgrading
+                && resource["type"] == "skill"
+                && matches!(
+                    package,
+                    managed_skills::PackageImport::Already
+                        | managed_skills::PackageImport::Imported
+                        | managed_skills::PackageImport::Unmanaged
+                )
             {
+                let recovered = if matches!(package, managed_skills::PackageImport::Unmanaged) {
+                    crate::skill_store::text::recover(
+                        self.tx,
+                        self.profile,
+                        self.selected,
+                        resource["id"].as_str().unwrap_or_default(),
+                        resource["content"].as_str().unwrap_or_default(),
+                    )
+                } else {
+                    managed_skills::recover_versions(
+                        self.tx,
+                        self.profile,
+                        self.selected,
+                        &resource,
+                    )
+                };
+                match recovered.map_err(A::Error::custom)? {
+                    Some(n) => self.report.skill_versions += n,
+                    None => self.report.deferred_skill_histories += 1,
+                }
+            }
+            match package {
                 managed_skills::PackageImport::Imported => {
                     self.report.skill_packages += 1;
                 }

@@ -151,9 +151,10 @@ fn desired(store: &Store, doc: &Value, id: &str) -> Result<BTreeMap<String, Targ
     }
     Ok(targets)
 }
-fn prior(db: &Connection, id: &str) -> Result<BTreeMap<String, Target>> {
-    let mut stmt=db.prepare_cached("SELECT key,target FROM api_skill_targets WHERE resource_id=? AND (owned IS NOT NULL OR operation IS NOT NULL OR json_extract(observed,'$.status')<>'absent')")?;
-    let mut rows = stmt.query([id])?;
+fn prior(db: &Connection, id: &str, revision: bool) -> Result<BTreeMap<String, Target>> {
+    let mut stmt=db.prepare_cached("SELECT key,target FROM api_skill_targets WHERE resource_id=?1 AND (owned IS NOT NULL OR operation IS NOT NULL OR json_extract(observed,'$.status') IS NOT 'absent')
+          AND (?2=0 OR json_extract(operation,'$.desiredState') IS NOT 'absent')")?;
+    let mut rows = stmt.query(params![id, revision])?;
     let mut out = BTreeMap::new();
     while let Some(r) = rows.next()? {
         out.insert(r.get(0)?, serde_json::from_str(r.get_ref(1)?.as_str()?)?);
@@ -203,6 +204,17 @@ fn apply_target(
             anyhow::bail!("{why}");
         }
         if other.as_ref().is_some_and(|row| row.0 != id) {
+            // An explicitly rejected attempt never owned the other resource's
+            // directory. Cancelling it must not inspect or change those files.
+            if !wanted
+                && old.is_none()
+                && previously_observed
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .is_some_and(|o| o["status"] == "ownershipConflict")
+            {
+                return Ok(("absent".into(), None));
+            }
             return Ok(("ownershipConflict".into(), old.clone()));
         }
         let root = delivery_disk::ensure_tree(&t.base, &t.relative, wanted)?;
@@ -325,15 +337,160 @@ pub(super) fn sync_affected(store: &Store, ids: &[String]) -> Result<()> {
 }
 pub(crate) fn sync(store: &Store, doc: &Value) -> Result<()> {
     let id = doc["id"].as_str().context("Missing resource ID")?;
+    sync_by_id(store, id, Reconcile::Configured)
+}
+
+enum Reconcile {
+    Configured,
+    Revision,
+    Withdraw,
+}
+
+/// The library version is committed. Report incomplete delivery separately,
+/// including work queued before this revision.
+pub(crate) fn revision_pending(store: &Store, id: &str) -> bool {
+    sync_revision(store, id).is_err() || pending(&store.db, id).unwrap_or(true)
+}
+
+pub(super) fn sync_revision(store: &Store, id: &str) -> Result<()> {
+    sync_by_id(store, id, Reconcile::Revision)
+}
+
+pub(crate) fn retry_pending(store: &Store, id: &str) -> bool {
+    sync_by_id(store, id, Reconcile::Configured).is_err() || pending(&store.db, id).unwrap_or(true)
+}
+
+fn sync_by_id(store: &Store, id: &str, action: Reconcile) -> Result<()> {
+    if !store.db.query_row("SELECT EXISTS(SELECT 1 FROM api_skill_targets WHERE resource_id=?1)
+        OR EXISTS(SELECT 1 FROM resource_policy p, json_each(p.policy,'$.modes') m WHERE p.id=?1 AND m.value IN ('nativeUser','nativeProject'))",
+        [id], |r| r.get::<_,bool>(0))? {
+        return Ok(());
+    }
+    let _guard = delivery_lock(store)?;
+    reconcile_locked(store, id, action)
+}
+
+pub(crate) const RETAINED: &str = "删除前请检查原生副本。文件有改动或暂时无法访问，已保留资源。";
+
+/// Keep the receipt until withdrawal and database deletion agree. If a
+/// sibling fails, put earlier verified installations back using current intent.
+pub(crate) fn remove_after_withdrawal<T>(
+    store: &Store,
+    ids: &[&str],
+    remove: impl FnOnce() -> Result<T>,
+) -> Result<Option<T>> {
+    remove_reviewed(store, !ids.is_empty(), ids, || Ok(()), remove)
+}
+
+/// A Skill that had no receipt at confirmation can acquire one while we
+/// wait. Verify under the delivery lock, before touching any directory.
+pub(crate) fn remove_reviewed<T>(
+    store: &Store,
+    has_skills: bool,
+    ids: &[&str],
+    verify: impl FnOnce() -> Result<()>,
+    remove: impl FnOnce() -> Result<T>,
+) -> Result<Option<T>> {
+    let _guard = if has_skills || !ids.is_empty() {
+        let (lock, pins) = delivery_lock_file(store)?;
+        let started = std::time::Instant::now();
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock)
+                    if started.elapsed() < std::time::Duration::from_secs(3) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(30))
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    anyhow::bail!("原生安装正忙，未删除资源，请稍后重试。")
+                }
+                Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
+        Some((lock, pins))
+    } else {
+        None
+    };
+    verify()?;
+    let mut touched = Vec::new();
+    let result = (|| {
+        for &id in ids {
+            touched.push(id);
+            reconcile_locked(store, id, Reconcile::Withdraw)?;
+            if store.db.query_row("SELECT EXISTS(SELECT 1 FROM api_skill_targets WHERE resource_id=? AND owned IS NOT NULL)",[id],|r|r.get::<_,bool>(0))? {
+                return Ok(None);
+            }
+        }
+        remove().map(Some)
+    })();
+    if !matches!(&result, Ok(Some(_))) {
+        for id in touched {
+            if reconcile_locked(store, id, Reconcile::Configured).is_err() {
+                // Attempt every restoration and preserve the original failure.
+                eprintln!("部分原生 Skill 恢复未完成，请检查资源管理中的安装状态");
+            }
+        }
+    }
+    result
+}
+
+fn delivery_lock(store: &Store) -> Result<(fs::File, Vec<fs::File>)> {
+    // UI switches and HTTP requests commit independently. Serialize the
+    // filesystem phase and read the latest committed intent after waiting.
+    let (lock, pins) = delivery_lock_file(store)?;
+    lock.lock()?;
+    Ok((lock, pins))
+}
+fn delivery_lock_file(store: &Store) -> Result<(fs::File, Vec<fs::File>)> {
+    let pins = skill_packages::pin_selected_directory(&store.dir)?;
+    const NAME: &str = "native-delivery.lock";
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(store.dir.join(NAME))
+    {
+        Ok(_) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.into()),
+    }
+    let lock = skill_packages::open_selected_child(&store.dir, NAME)?;
+    Ok((lock, pins))
+}
+
+fn reconcile_locked(store: &Store, id: &str, action: Reconcile) -> Result<()> {
+    let Some(mut doc) = super::document::get(&store.db, id)?.filter(|d| d["type"] == "skill")
+    else {
+        return Ok(());
+    };
+    if matches!(action, Reconcile::Withdraw) {
+        doc["enabled"] = json!(false);
+    }
+    let doc = &doc;
     let desired = desired(store, doc, id)?;
     let enabled = doc["enabled"].as_bool().unwrap_or(true);
+    // A version change must not implicitly retry an earlier withdrawal.
+    // Check the latest intent under the same lock as the filesystem work.
+    if matches!(action, Reconcile::Revision) && (!enabled || desired.is_empty()) {
+        return Ok(());
+    }
     let active: BTreeSet<_> = desired.keys().filter(|_| enabled).cloned().collect();
     let destinations: BTreeSet<_> = desired
         .values()
         .filter(|_| enabled)
         .map(Target::destination)
         .collect();
-    let mut all = prior(&store.db, id)?;
+    let revision = matches!(action, Reconcile::Revision);
+    let mut all = prior(&store.db, id, revision)?;
+    if revision {
+        // Retire an old name on a still-selected route, but do not touch a
+        // project or Agent removed from scope before this review.
+        let routes = desired
+            .values()
+            .map(|t| (&t.agent, &t.workspace))
+            .collect::<BTreeSet<_>>();
+        all.retain(|_, t| routes.contains(&(&t.agent, &t.workspace)));
+    }
     all.extend(desired);
     if all.is_empty() {
         return Ok(());
@@ -341,6 +498,8 @@ pub(crate) fn sync(store: &Store, doc: &Value) -> Result<()> {
     let snapshot = if active.is_empty() {
         None
     } else {
+        // apply_target journals a safe verification error on each wanted
+        // destination. Raw filesystem errors may contain private source paths.
         make_snapshot(store, doc, id).ok()
     };
     // Publish current destinations first; retiring a shared target must retain the new owner's verified copy.
@@ -365,3 +524,97 @@ pub(crate) fn sync(store: &Store, doc: &Value) -> Result<()> {
     resources::project(&store.db, id)?;
     Ok(())
 }
+const PENDING: &str = "设置已保存，部分投递未完成，请检查后重试";
+pub(crate) const COLLISION: &str = "已有同名 Skill 使用此安装目录，请先停用其中一个";
+
+pub(super) fn collision() -> (u16, Value) {
+    (
+        409,
+        json!({"status":"error","code":"skill_destination_conflict","message":"Another Skill already uses this installation directory."}),
+    )
+}
+
+/// A receipt stays authoritative even if a different Skill has identical bytes.
+/// Also check desired destinations that have not acquired their receipt yet.
+pub(crate) fn occupied(store: &Store, doc: &Value) -> Result<bool> {
+    if doc["type"] != "skill" || doc["enabled"] == false {
+        return Ok(false);
+    }
+    let id = doc["id"].as_str().context("Missing resource ID")?;
+    let targets = desired(store, doc, id)?;
+    let Some(first) = targets.values().next() else {
+        return Ok(false);
+    };
+    let paths = targets
+        .values()
+        .filter(|t| t.issue.is_none())
+        .map(Target::destination)
+        .collect::<BTreeSet<_>>();
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    let mut owner = store.db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM api_skill_targets WHERE destination=?1 AND resource_id<>?2 AND owned IS NOT NULL)")?;
+    for path in &paths {
+        if owner.query_row([path, id], |r| r.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+    }
+    let name = &first.slug;
+    // Old documents may use a title-derived folder when their frontmatter
+    // is incomplete. Check both projections before opening a peer's body.
+    let mut q = store.db.prepare_cached(
+        "SELECT p.id,p.skill_name,i.title FROM resource_policy p INDEXED BY resource_native_routes
+         CROSS JOIN items i ON i.section='library' AND i.id=p.id
+         WHERE json_extract(p.policy,'$.modes')<>'{}' AND p.id<>?1 AND i.enabled=1 AND i.kind='skill'
+         AND EXISTS (SELECT 1 FROM json_each(p.policy,'$.modes') WHERE value IN ('nativeProject','nativeUser'))")?;
+    let mut rows = q.query([id])?;
+    while let Some(row) = rows.next()? {
+        if row.get_ref(1)?.as_str()? != name && resources::slug(row.get_ref(2)?.as_str()?) != *name
+        {
+            continue;
+        }
+        let other = row.get_ref(0)?.as_str()?;
+        if let Some(peer) = super::document::get(&store.db, other)?
+            && desired(store, &peer, other)?
+                .values()
+                .any(|t| t.issue.is_none() && paths.contains(&t.destination()))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Run on a background executor; no filesystem deployment inside a DB transaction.
+pub(crate) fn toggle_skill(dir: &Path, item: &crate::store::Item) -> Result<()> {
+    let store = Store::open(dir, false)?;
+    let tx =
+        rusqlite::Transaction::new_unchecked(&store.db, rusqlite::TransactionBehavior::Immediate)?;
+    ensure!(
+        item.section == crate::store::Section::Library
+            && item.kind == "skill"
+            && store.matches_card(item)?,
+        "条目已变化，请重新选择"
+    );
+    let mut doc = super::document::get(&tx, &item.id)?.context("该资源已被移除")?;
+    doc["enabled"] = json!(!item.enabled);
+    ensure!(!occupied(&store, &doc)?, "{COLLISION}");
+    store.flip(item.section, &item.id)?;
+    tx.commit()?;
+    let notice = if item.enabled {
+        "已停用，原生副本可能仍可用。请检查安装目录后重试。"
+    } else {
+        PENDING
+    };
+    sync(&store, &doc).context(notice)?;
+    ensure!(!pending(&store.db, &item.id).context(notice)?, "{notice}");
+    Ok(())
+}
+
+pub(crate) fn pending(db: &Connection, id: &str) -> Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM api_skill_targets WHERE resource_id=? AND operation IS NOT NULL)",[id],|r|r.get(0))?)
+}
+
+#[cfg(test)]
+mod tests;

@@ -207,6 +207,74 @@ mod tests {
     }
 
     #[test]
+    fn reminder_drag_commits_only_order_and_reorders_pending_badges() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let s = Store::open(dir.path(), false)?;
+        s.set_attention_only(false)?;
+        s.change_reminder(
+            &json!({"id":"review","name":"Review","color":"purple","sound":"muted"}),
+        )?;
+        send(&s, "completion", "a", "done")?;
+        send(&s, "review", "b", "check")?;
+        send(&s, "attention", "c", "waiting")?;
+        let ids = ["completion", "attention", "review"].map(String::from);
+        s.move_reminder(&ids, 1, 1)?;
+        assert_eq!(s.setting("reminderProfileOrder"), None);
+        let other = Store::open(dir.path(), false)?;
+        other.change_reminder(
+            &json!({"id":"review","name":"Revised","color":"blue","enabled":false}),
+        )?;
+        s.move_reminder(&ids, 2, 0)?;
+        let (_, tray) = other.tray_state()?;
+        assert_eq!(
+            tray.badges
+                .iter()
+                .map(|b| b.id.as_str())
+                .collect::<Vec<_>>(),
+            ["review", "completion", "attention"]
+        );
+        assert_eq!(tray.badges[0].rgb, 0x8c5bd6);
+        let moved = ["review", "completion", "attention"].map(String::from);
+        assert!(other.move_reminder(&ids, 0, 1).is_err());
+        let entry = &other.reminder_profiles()?[0];
+        assert_eq!(entry["name"], "Revised");
+        assert_eq!(entry["enabled"], false);
+        assert_eq!(entry["color"], "blue");
+        s.move_reminder(&moved, 0, 1)?;
+        drop(other);
+        drop(s);
+        let reopened = Store::open(dir.path(), false)?;
+        let profiles = reopened.reminder_profiles()?;
+        assert_eq!(
+            profiles
+                .iter()
+                .map(|d| d["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["completion", "review", "attention"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reminder_drag_rejects_stale_or_invalid_targets_after_a_consumption() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let s = Store::open(dir.path(), false)?;
+        let ids = ["completion", "attention"].map(String::from);
+        s.change_reminder(
+            &json!({"id":"once","name":"One-shot","temporary":true,"sound":"muted"}),
+        )?;
+        assert!(s.move_reminder(&ids, 1, 0).is_err());
+        let before = ["completion", "attention", "once"].map(String::from);
+        send(&s, "once", "test", "once")?;
+        assert!(s.move_reminder(&before, 1, 0).is_err());
+        assert!(s.move_reminder(&ids, 1, 2).is_err());
+        assert!(s.move_reminder(&ids, usize::MAX, 0).is_err());
+        assert_eq!(s.setting("reminderProfileOrder"), None);
+        assert_eq!(s.reminder_profiles()?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn badges_use_profile_order_and_the_delivered_color_after_consumption() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let s = Store::open(dir.path(), false)?;

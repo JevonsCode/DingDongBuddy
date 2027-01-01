@@ -2,11 +2,15 @@ use super::*;
 use crate::resource_transfer::{TransferAction, TransferEvent, TransferView};
 impl ResourceManager {
     pub(crate) fn create_first_resource(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.clipboard_only {
+        if self.categories.is_some() || self.removing(cx) || self.confirm_delete.is_some() {
+            return;
+        }
+        self.sync_mode(w, cx);
+        if !self.modules.library {
             return;
         }
         if self.dirty(cx) {
-            self.pending_create = true;
+            self.after_leave = AfterLeave::Create;
             self.pending_leave = Some(Destination::Resources);
             cx.notify();
             return;
@@ -47,12 +51,49 @@ impl ResourceManager {
                 c,
             );
             panel.embed_editor();
+            if item.is_none() {
+                panel.edit_kind(self.kind, w, c);
+            }
             panel
         });
         cx.observe(&panel, |_, _, c| c.notify()).detach();
+        cx.subscribe_in(&panel, w, |s, ed, ev: &crate::panel::EditorSaved, w, c| {
+            if s.editor.as_ref() != Some(ed) {
+                return;
+            }
+            if let Ok((card, body)) = Self::local_resource(&s.store, &ev.0, true)
+                && ed.update(c, |p, c| {
+                    p.reopen_saved(
+                        Item {
+                            body,
+                            ..card.clone()
+                        },
+                        w,
+                        c,
+                    )
+                })
+            {
+                s.select(Some(card));
+                s.baseline = ed.read(c).editor_signature(c);
+                s.editor_saved = true;
+                s.notice.clear();
+            } else {
+                // The transaction committed. Never leave a New form that would
+                // allocate a second id on retry.
+                s.clear_detail();
+                s.focus_list_on_render = true;
+                s.notice = crate::locale::ui("已保存，无法刷新编辑器，请重新打开资源。").to_owned();
+            }
+            c.notify();
+        })
+        .detach();
         cx.subscribe(
             &panel,
             |s, editor, _: &crate::panel::EditorHistoryRestored, c| {
+                if s.editor.as_ref() != Some(&editor) {
+                    return;
+                }
+                s.editor_saved = false;
                 if let Some(baseline) = s.baseline.as_mut() {
                     editor.read(c).rebase_restored(baseline, c);
                 }
@@ -60,14 +101,22 @@ impl ResourceManager {
             },
         )
         .detach();
-        cx.subscribe(&panel, |s, _, ev: &crate::panel::EditorSourceSynced, c| {
+        cx.subscribe(&panel, |s, ed, ev: &crate::panel::EditorSourceSynced, c| {
+            if s.editor.as_ref() != Some(&ed) {
+                return;
+            }
+            s.editor_saved = false;
             if let Some(base) = s.baseline.as_mut() {
                 ev.apply(base)
             }
             c.notify();
         })
         .detach();
-        cx.subscribe(&panel, |s, _, ev: &crate::panel::EditorGroupRemoved, c| {
+        cx.subscribe(&panel, |s, ed, ev: &crate::panel::EditorGroupRemoved, c| {
+            if s.editor.as_ref() != Some(&ed) {
+                return;
+            }
+            s.editor_saved = false;
             if let Some(base) = &mut s.baseline {
                 base.remove_group(&ev.0);
             }
@@ -75,11 +124,25 @@ impl ResourceManager {
         })
         .detach();
         cx.subscribe(&panel, |s, ed, _: &crate::panel::EditorReset, c| {
+            if s.editor.as_ref() != Some(&ed) {
+                return;
+            }
+            // A partial Skill delivery can still commit a renamed resource.
+            if let Some(current) = s.selected.as_ref()
+                && let Ok(card) = s.local_card(&current.id)
+                && card.kind == current.kind
+            {
+                s.select(Some(card));
+            }
             s.baseline = ed.read(c).editor_signature(c);
+            s.editor_saved = false;
             c.notify();
         })
         .detach();
-        cx.subscribe(&panel, |s, _, ev: &EditorExit, c| {
+        cx.subscribe(&panel, |s, ed, ev: &EditorExit, c| {
+            if s.editor.as_ref() != Some(&ed) {
+                return;
+            }
             if ev.saved {
                 s.clear_detail();
                 s.refresh(c);
@@ -92,6 +155,7 @@ impl ResourceManager {
         self.new_skill = false;
         self.skill_package = false;
         self.select(item);
+        self.editor_saved = false;
         self.baseline = panel.read(cx).editor_signature(cx);
         self.editor = Some(panel);
         self.notice.clear();
@@ -103,49 +167,145 @@ impl ResourceManager {
             return;
         }
         self.clear_detail();
+        // Opening a read-only detail unmounts the focused list. Keep Escape
+        // and page navigation on the manager until an input takes focus.
+        w.focus(&self.manager_focus);
         self.select(Some(item));
         cx.notify();
     }
-    pub(super) fn start_transfer(&mut self, action: TransferAction, cx: &mut Context<Self>) {
-        let action = match action {
-            TransferAction::Export(None) if self.marked.len() > 0 => {
-                TransferAction::Export(Some(self.marked.ordered()))
-            }
-            TransferAction::Export(None) => {
-                match catalog::visible_ids(&self.store.db, &self.filters()) {
-                    Ok(ids) => TransferAction::Export(Some(ids)),
-                    Err(e) => {
-                        self.notice = e.to_string();
-                        cx.notify();
-                        return;
+    pub(super) fn start_export(&mut self, cx: &mut Context<Self>) {
+        if !self.on_library_list() || self.confirm_delete.is_some() || self.removing(cx) {
+            return;
+        }
+        if self.marked.len() > 0 {
+            self.start_transfer(TransferAction::Export(self.marked.ordered()), cx);
+            return;
+        }
+        // Resolve the exact filtered set off the UI thread. A missing or stale
+        // selection must never become an unrestricted export.
+        let filter = self.filters();
+        let dir = self.store.dir.clone();
+        self.start_transfer(TransferAction::PreparingExport, cx);
+        let Some(pending) = self.transfer.as_ref().map(|v| v.downgrade()) else {
+            return;
+        };
+        cx.spawn(async move |this, c| {
+            let result = c
+                .background_executor()
+                .spawn(async move { catalog::visible_ids(&Store::reader(&dir)?.db, &filter) })
+                .await;
+            let _ = this.update(c, |s, c| {
+                let Some(view) = pending.upgrade() else {
+                    return;
+                };
+                if s.transfer.as_ref() != Some(&view) {
+                    return;
+                }
+                if !s.modules.library || (s.resync_mode && !Modules::load(&s.store).library) {
+                    s.transfer = None;
+                    c.notify();
+                    return;
+                }
+                match result {
+                    Ok(ids) => view.update(c, |v, c| v.export_selection(ids, c)),
+                    Err(err) => {
+                        s.transfer = None;
+                        s.notice = err.to_string();
+                        s.focus_list_on_render = true;
                     }
                 }
+                c.notify();
+            });
+        })
+        .detach();
+    }
+    pub(super) fn start_transfer(&mut self, action: TransferAction, cx: &mut Context<Self>) {
+        if !self.on_library_list() || self.confirm_delete.is_some() || self.removing(cx) {
+            return;
+        }
+        let view = cx.new(|_| {
+            TransferView::new(
+                self.store.dir.clone(),
+                self.appearance.clone(),
+                action,
+                self.manager_focus.clone(),
+            )
+        });
+        self.notice.clear();
+        self.export_feedback = None;
+        cx.subscribe(&view, |s, sender, event: &TransferEvent, c| {
+            if let TransferEvent::ImportNotice(message) = event {
+                // Escape or sidebar navigation can detach the view while
+                // its confirmed transaction is still in flight.
+                if s.transfer.as_ref() != Some(&sender) {
+                    s.notice = crate::locale::ui(message).to_owned();
+                    c.notify();
+                }
+                return;
             }
-            other => other,
-        };
-        let view =
-            cx.new(|_| TransferView::new(self.store.dir.clone(), self.appearance.clone(), action));
-        cx.subscribe(&view, |s, _, event: &TransferEvent, c| {
-            let TransferEvent::Done { changed } = event;
-            s.transfer = None;
+            if matches!(event, TransferEvent::Done | TransferEvent::Exported(_)) {
+                if s.transfer.as_ref() != Some(&sender) {
+                    return;
+                }
+                if let TransferEvent::Exported(n) = event {
+                    let clear = c.spawn(async move |this, c| {
+                        c.background_executor()
+                            .timer(std::time::Duration::from_millis(2200))
+                            .await;
+                        let _ = this.update(c, |s, c| {
+                            s.export_feedback = None;
+                            c.notify();
+                        });
+                    });
+                    s.export_feedback = Some((*n, clear));
+                }
+                s.transfer = None;
+                s.focus_list_on_render = true;
+            }
             s.inbox_count = crate::resource_transfer::inbox::count(&s.store).unwrap_or_default();
-            if *changed {
-                s.facts.clear();
+            if matches!(event, TransferEvent::Imported) {
                 s.refresh(c);
                 let _ = s.owner.update(c, |o, c| o.reload(c));
             }
             c.notify();
         })
         .detach();
-        self.transfer = Some(view);
+        self.focus_list_on_render = true;
+        self.transfer = Some(view.clone());
+        view.update(cx, |v, c| v.open_picker(c));
         cx.notify();
     }
+    pub(super) fn ensure_clipboard(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.clip.is_some() {
+            return;
+        }
+        let clip = cx.new(|c| {
+            ClipboardWorkspace::new(
+                self.store.clone(),
+                self.owner.clone(),
+                self.appearance.clone(),
+                w,
+                c,
+            )
+        });
+        cx.subscribe_in(&clip, w, |s, _, _: &ManageCategories, w, c| {
+            s.request_categories(w, c)
+        })
+        .detach();
+        self.clip = Some(clip);
+    }
     pub(crate) fn navigate(&mut self, d: Destination, w: &mut Window, cx: &mut Context<Self>) {
-        if d == self.destination || (self.clipboard_only && d != Destination::Clipboard) {
+        if self.categories.is_some() || self.removing(cx) || self.confirm_delete.is_some() {
+            return;
+        }
+        if self.resync_mode {
+            self.sync_mode(w, cx);
+        }
+        if d == self.destination || !d.available(self.modules) {
             return;
         }
         if self.dirty(cx) {
-            self.pending_create = false;
+            self.after_leave = AfterLeave::Navigate;
             self.pending_leave = Some(d);
             cx.notify();
             return;
@@ -157,7 +317,7 @@ impl ResourceManager {
             self.issue_cleanup = None;
             self.cleanup_receipt = None;
         }
-        if !self.clipboard_only {
+        if !self.clipboard_only() && self.destination.available(self.modules) {
             self.trail.visit(self.destination, d);
         }
         self.destination = d;
@@ -175,7 +335,6 @@ impl ResourceManager {
                         )
                     });
                     cx.subscribe(&view, |s, _, _: &crate::library_folder::Changed, c| {
-                        s.facts.clear();
                         s.load(false, c);
                         let _ = s.owner.update(c, |owner, c| owner.reload(c));
                     })
@@ -263,15 +422,7 @@ impl ResourceManager {
                 }
             }
             Destination::Clipboard if self.clip.is_none() => {
-                self.clip = Some(cx.new(|c| {
-                    ClipboardWorkspace::new(
-                        self.store.clone(),
-                        self.owner.clone(),
-                        self.appearance.clone(),
-                        w,
-                        c,
-                    )
-                }));
+                self.ensure_clipboard(w, cx);
             }
             Destination::Issues => self.refresh_issues(cx),
             Destination::Resources => {
@@ -285,8 +436,14 @@ impl ResourceManager {
     pub(super) fn screen(&mut self, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.appearance.colors(w);
         match self.destination {
+            Destination::Resources if self.show_inventory => self.plugins_screen(p, cx),
             Destination::Resources => {
                 if let Some(t) = &self.transfer {
+                    // The library list is unmounted here. Keep keyboard
+                    // events on the manager until a transfer input takes focus.
+                    if std::mem::take(&mut self.focus_list_on_render) {
+                        w.focus(&self.manager_focus);
+                    }
                     return t.clone().into_any_element();
                 }
                 if self.selected.is_some() || self.editor.is_some() || self.new_skill {
@@ -298,6 +455,17 @@ impl ResourceManager {
                             .map(|i| i.title.clone())
                             .unwrap_or_else(|| crate::locale::ui("新建资源").to_owned())
                     };
+                    let dirty = self.dirty(cx);
+                    // A second save can conflict even without a local edit.
+                    if self.editor_saved
+                        && (dirty
+                            || self
+                                .editor
+                                .as_ref()
+                                .is_some_and(|ed| ed.read(cx).editor_has_error()))
+                    {
+                        self.editor_saved = false;
+                    }
                     let mut breadcrumb = row()
                         .w_full()
                         .min_w_0()
@@ -324,13 +492,22 @@ impl ResourceManager {
                                 .line_clamp(1)
                                 .text_ellipsis(),
                         )
-                        .when(self.dirty(cx), |v| {
+                        .when(dirty, |v| {
                             v.child(
                                 row()
                                     .gap(px(5.))
                                     .flex_shrink_0()
                                     .child(div().size(px(6.)).rounded_full().bg(rgb(p.accent)))
                                     .child(label("未保存", 12., p.sub)),
+                            )
+                        })
+                        .when(!self.skill_package && self.editor_saved, |v| {
+                            v.child(
+                                row()
+                                    .flex_shrink_0()
+                                    .gap(px(4.))
+                                    .child(icon("check", p.success, 14.))
+                                    .child(label("已保存", 12., p.sub)),
                             )
                         });
                     if let Some(item) = &self.selected {
@@ -445,6 +622,15 @@ impl ResourceManager {
                         .py(px(20.))
                         .gap(px(12.))
                         .child(breadcrumb)
+                        .when(!self.skill_package, |v| {
+                            if let Some(item) = &self.selected
+                                && let Some(stats) = self.info.usage
+                            {
+                                v.child(usage::detail(&item.kind, stats, p))
+                            } else {
+                                v
+                            }
+                        })
                         .child(div().flex_1().min_h_0().child(detail))
                         .into_any_element();
                 }

@@ -10,6 +10,69 @@ fn catalog(home: &Path) -> Catalog {
     }
 }
 #[test]
+fn preview_lists_shared_edits_once_with_both_clients_and_normalized_paths() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let home = t.path();
+    let exe = home.join("DingDong.exe");
+    let mut catalog = catalog(home);
+    for id in ["alpha", "beta"] {
+        catalog.targets.insert(id.into(),json!({"name":format!("Client {id}"),"mcp":{"file":"~/.fixture/mcp.json","format":"mcpServers-json"}}));
+    }
+    let mut plan = Plan::default();
+    for id in ["alpha", "beta"] {
+        catalog.plan(id, Operation::Install, &exe, home, &mut plan)?;
+    }
+    let groups = plan.groups();
+    assert_eq!(groups.len(), 1);
+    let (owners, changes) = groups.into_iter().next().unwrap();
+    assert_eq!(
+        owners.values().collect::<Vec<_>>(),
+        ["Client alpha", "Client beta"]
+    );
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].display_path(home), "~/.fixture/mcp.json");
+    assert_eq!(changes[0].action(), "预计创建");
+    assert!(!home.join(".fixture").exists());
+    Ok(())
+}
+#[test]
+fn unchanged_components_do_not_take_credit_for_another_clients_edits() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let path = t.path().join("settings.json");
+    fs::write(&path, "\u{feff}{}")?;
+    let mut plan = Plan::default();
+    for id in ["before", "owner", "after"] {
+        plan.mutate((id, id), path.clone(), "MCP", |raw| {
+            assert!(!raw.starts_with('\u{feff}'));
+            Ok(if id == "owner" {
+                "{\"on\":true}".into()
+            } else {
+                raw.to_owned()
+            })
+        })?;
+    }
+    plan.mutate(("permissions", "permissions"), path, "工具权限", |raw| {
+        Ok(raw.to_owned())
+    })?;
+    let change = plan.changed().next().unwrap();
+    assert_eq!(change.owners.keys().collect::<Vec<_>>(), ["owner"]);
+    assert_eq!(change.action(), "预计更新");
+    Ok(())
+}
+#[test]
+fn removal_preserves_unmanaged_empty_sections_verbatim() -> Result<()> {
+    for (format, key) in [("opencode-json", "mcp"), ("mcpServers-json", "mcpServers")] {
+        let original = format!("{{\n // keep this empty\n \"{key}\": {{}}\n}}");
+        assert_eq!(
+            edits::mcp(&original, format, "app", "profile", true)?,
+            original
+        );
+    }
+    let original = r#"{"permissions":{"allow":[]}}"#;
+    assert_eq!(edits::permissions(original, true)?, original);
+    Ok(())
+}
+#[test]
 fn selected_clients_preview_apply_and_remove_only_owned_components() -> Result<()> {
     let t = tempfile::tempdir()?;
     let home = t.path();
@@ -50,10 +113,7 @@ fn selected_clients_preview_apply_and_remove_only_owned_components() -> Result<(
         &profile,
         &mut again,
     )?;
-    assert_eq!(
-        again.summarize(home).collect::<Vec<_>>(),
-        Vec::<String>::new()
-    );
+    assert!(again.groups().is_empty());
     let mut remove = Plan::default();
     agent.plan(
         "claude-code",

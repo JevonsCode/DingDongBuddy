@@ -2,6 +2,9 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{cmp::Ordering, time::Duration};
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod windows_update;
+const REPO: &str = "https://github.com/JevonsCode/DingDongBuddy/releases";
 
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const BETA: &str = "dingdong.updates.allowBeta";
@@ -98,6 +101,23 @@ impl Feed {
             .unwrap_or(&self.stable)
     }
 }
+pub(crate) fn cached(text: &str) -> Option<Feed> {
+    if text.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let feed: Feed = serde_json::from_str(text).ok()?;
+    for raw in [
+        Some(&feed.website),
+        Some(&feed.stable.page),
+        feed.beta.as_ref().map(|v| &v.page),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        web_link(&Value::String(raw.clone())).ok()?;
+    }
+    Some(feed)
+}
 fn web_link(value: &Value) -> Result<String> {
     let raw = value.as_str().context("版本元数据缺少页面链接")?;
     let url = url::Url::parse(raw)?;
@@ -146,7 +166,76 @@ pub(crate) fn decode(raw: &Value, language: &str) -> Result<Feed> {
         website: web_link(&raw["website"])?,
     })
 }
-pub(crate) fn fetch(language: &str) -> Result<Feed> {
+fn release_number(raw: &str) -> Option<semver::Version> {
+    if raw.len() > 64 {
+        return None;
+    }
+    let version = semver::Version::parse(raw).ok()?;
+    if !version.build.is_empty() {
+        return None;
+    }
+    if !version.pre.is_empty() {
+        let n = version.pre.as_str().strip_prefix("beta.")?;
+        if !n.bytes().all(|c| c.is_ascii_digit()) || n.parse::<u32>().ok()? == 0 {
+            return None;
+        }
+    }
+    Some(version)
+}
+
+// The stable channel is published separately. Only consult GitHub for an
+// explicitly enabled beta channel; never interpret links in release notes.
+fn atom_beta(raw: &str) -> Result<Option<Version>> {
+    let doc = roxmltree::Document::parse(raw)?;
+    let root = doc.root_element();
+    const ATOM: &str = "http://www.w3.org/2005/Atom";
+    ensure!(root.has_tag_name((ATOM, "feed")), "invalid feed");
+    let prefix = format!("{REPO}/tag/v");
+    Ok(root
+        .children()
+        .filter(|n| n.has_tag_name((ATOM, "entry")))
+        .flat_map(|n| n.children())
+        .filter(|n| n.has_tag_name((ATOM, "link")) && n.attribute("rel") == Some("alternate"))
+        .filter_map(|n| {
+            let link = n.attribute("href")?;
+            let raw = link.strip_prefix(&prefix)?;
+            let v = release_number(raw)?;
+            (!v.pre.is_empty()).then(|| {
+                (
+                    v,
+                    Version {
+                        version: raw.into(),
+                        page: link.into(),
+                        notes: vec![],
+                    },
+                )
+            })
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, v)| v))
+}
+
+fn github_beta() -> Result<Option<Version>> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(8)))
+        .max_redirects(0)
+        .build()
+        .into();
+    let mut reply = agent
+        .get(format!("{REPO}.atom"))
+        .header("User-Agent", "DingDongBuddy-Updates")
+        .call()?;
+    ensure!(reply.status().as_u16() == 200, "invalid feed");
+    atom_beta(
+        &reply
+            .body_mut()
+            .with_config()
+            .limit(2 * 1024 * 1024)
+            .read_to_string()?,
+    )
+}
+
+pub(crate) fn fetch(language: &str, include_beta: bool) -> Result<Feed> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(6)))
         .max_redirects(3)
@@ -167,11 +256,27 @@ pub(crate) fn fetch(language: &str) -> Result<Feed> {
                 language,
             )
         })();
-        if let Ok(feed) = result {
+        if let Ok(mut feed) = result {
+            if include_beta {
+                match github_beta() {
+                    Ok(Some(v))
+                        if feed
+                            .beta
+                            .as_ref()
+                            .is_none_or(|b| compare(&b.version, &v.version).is_lt()) =>
+                    {
+                        feed.beta = Some(v)
+                    }
+                    Err(_) if feed.beta.is_none() => {
+                        anyhow::bail!(crate::locale::ui("暂时无法检查测试版，请稍后重试。"))
+                    }
+                    _ => {}
+                }
+            }
             return Ok(feed);
         }
     }
-    anyhow::bail!("暂时无法获取版本信息，请稍后重试。")
+    anyhow::bail!(crate::locale::ui("暂时无法获取版本信息，请稍后重试。"))
 }
 #[cfg(test)]
 mod tests {

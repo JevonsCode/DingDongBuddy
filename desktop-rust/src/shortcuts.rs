@@ -10,7 +10,7 @@ use async_channel::Sender;
 
 #[cfg(all(test, windows))]
 mod windows_test;
-use model::{Chord, Config, GLOBAL_KEY, WORKSPACE_KEY, parse_global, parse_workspaces};
+use model::{Chord, Config, GLOBAL_KEY, WORKSPACE_KEY, parse_global, saved_workspaces};
 pub(crate) struct Shortcuts {
     pub config: model::Config,
     host: Option<host::GlobalHost>,
@@ -21,6 +21,14 @@ pub(crate) struct Shortcuts {
 impl Shortcuts {
     pub(crate) fn new(store: &Store, sender: Sender<Event>) -> Self {
         let (config, mut problem) = load_config(store);
+        if !crate::clipboard_mode::Modules::load(store).clipboard {
+            return Self {
+                config,
+                host: None,
+                problem,
+                failed_registration: None,
+            };
+        }
         let mut host = match host::GlobalHost::new(sender) {
             Ok(host) => Some(host),
             Err(error) => {
@@ -40,6 +48,18 @@ impl Shortcuts {
             host,
             problem: problem.trim().to_string(),
             failed_registration,
+        }
+    }
+    pub(crate) fn clipboard_changed(
+        &mut self,
+        store: &Store,
+        sender: Sender<Event>,
+        enabled: bool,
+    ) {
+        if enabled {
+            *self = Self::new(store, sender);
+        } else {
+            self.host = None;
         }
     }
     pub(crate) fn chord(&self, target: Target) -> &model::Chord {
@@ -117,6 +137,10 @@ impl Shortcuts {
         workspaces_written: bool,
     ) -> Result<()> {
         let (candidate, _) = load_config(store);
+        if !crate::clipboard_mode::Modules::load(store).clipboard {
+            self.config = candidate;
+            return Ok(());
+        }
         if global_written {
             let registration = self
                 .host
@@ -181,7 +205,7 @@ fn load_config(store: &Store) -> (Config, String) {
         }
     }
     if let Some(raw) = store.setting(WORKSPACE_KEY) {
-        match parse_workspaces(&raw) {
+        match saved_workspaces(&raw) {
             Ok(chords) => config.workspaces = chords,
             Err(_) => notes.push("已保存的工作区快捷键格式无效。"),
         }

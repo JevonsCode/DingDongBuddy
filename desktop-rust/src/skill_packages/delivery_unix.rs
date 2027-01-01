@@ -77,7 +77,7 @@ fn stage(s: &Snapshot, base: &File) -> io::Result<()> {
                     | OFlags::NOFOLLOW
                     | OFlags::CLOEXEC;
                 let mut file = File::from(openat(&parent, name, flags, Mode::RUSR | Mode::WUSR)?);
-                s.copy_file(relative, &mut file)?;
+                s.write_new_file(relative, &mut file)?;
                 break;
             }
             match mkdirat(&parent, name, Mode::RWXU) {

@@ -16,6 +16,22 @@ use std::{
 use tiny_http::{Header, Request, Response, Server, StatusCode};
 
 const MAX_BODY: usize = 8 * 1024 * 1024;
+
+fn api_listener(requested: u16) -> std::io::Result<TcpListener> {
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, requested)).or_else(|error| {
+        if requested != 0 {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        } else {
+            Err(error)
+        }
+    })?;
+    // On Windows accepted connections inherit this listener option. A short final write
+    // otherwise sometimes waits for a delayed ACK, even on loopback.
+    #[cfg(windows)]
+    let _ = socket2::SockRef::from(&tcp).set_tcp_nodelay(true);
+    Ok(tcp)
+}
+
 pub(crate) struct Service {
     server: Arc<Server>,
     stop: Arc<AtomicBool>,
@@ -39,13 +55,7 @@ impl Service {
         requested: u16,
         notify: async_channel::Sender<Event>,
     ) -> Result<Self> {
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, requested)).or_else(|error| {
-            if requested != 0 {
-                TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            } else {
-                Err(error)
-            }
-        })?;
+        let tcp = api_listener(requested)?;
         let port = tcp.local_addr()?.port();
         let server =
             Arc::new(Server::from_listener(tcp, None).map_err(|e| anyhow::anyhow!("{e}"))?);
@@ -65,29 +75,38 @@ impl Service {
         if !cfg!(test) {
             crate::store::attention::watch(dir.to_path_buf(), stop.clone(), notify.clone())?;
         }
-        let (catalog_tx, catalog_rx) = std::sync::mpsc::sync_channel::<Request>(8);
-        let catalog_dir = dir.to_path_buf();
-        let catalog_notify = notify.clone();
-        let catalog_stop = stop.clone();
-        thread::Builder::new()
-            .name("DingDong resource catalog".into())
-            .spawn(move || {
-                let mut catalog = Bridge::default();
+        let queue = |name: &str, capacity: usize| -> std::io::Result<_> {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Request>(capacity);
+            let folder = dir.to_path_buf();
+            let pending_runs = db.pending_runs.clone();
+            let notify = notify.clone();
+            let stop = stop.clone();
+            thread::Builder::new().name(name.into()).spawn(move || {
+                let mut bridge = Bridge::default();
                 let mut store = None;
-                while let Ok(request) = catalog_rx.recv() {
-                    if catalog_stop.load(Ordering::Acquire) {
+                while let Ok(request) = rx.recv() {
+                    if stop.load(Ordering::Acquire) {
                         break;
                     }
                     if store.is_none() {
-                        store = Store::open(&catalog_dir, false).ok();
+                        store = Store::open(&folder, false).ok().map(|mut s| {
+                            s.pending_runs = pending_runs.clone();
+                            s
+                        });
                     }
                     if let Some(s) = &store {
-                        serve(request, &mut catalog, s, &catalog_notify, port);
+                        serve(request, &mut bridge, s, &notify, port);
                     } else {
                         let _ = request.respond(Response::empty(StatusCode(503)));
                     }
                 }
             })?;
+            Ok(tx)
+        };
+        let catalog_tx = queue("DingDong resource catalog", 8)?;
+        // Keep the order of stop, progress and receipt hooks while a Codex
+        // metadata lookup is pending. Clipboard and library requests stay live.
+        let reminder_tx = queue("DingDong reminder delivery", 32)?;
         thread::Builder::new()
             .name("DingDong Agent API".into())
             .spawn(move || {
@@ -96,12 +115,19 @@ impl Service {
                     let Ok(req) = server.recv() else {
                         break;
                     };
-                    if matches!(
-                        req.method(),
-                        tiny_http::Method::Post | tiny_http::Method::Get
-                    ) && req.url().split('?').next() == Some("/agent/bridge")
-                    {
-                        if let Err(err) = catalog_tx.try_send(req) {
+                    let queue = match (
+                        req.method().as_str(),
+                        req.url().split('?').next().unwrap_or_default(),
+                    ) {
+                        ("GET" | "POST", "/agent/bridge") => Some(&catalog_tx),
+                        (
+                            "POST",
+                            "/ding" | "/agent/conversation/progress" | "/agent/conversation/opened",
+                        ) => Some(&reminder_tx),
+                        _ => None,
+                    };
+                    if let Some(queue) = queue {
+                        if let Err(err) = queue.try_send(req) {
                             let req = match err {
                                 std::sync::mpsc::TrySendError::Full(r)
                                 | std::sync::mpsc::TrySendError::Disconnected(r) => r,
@@ -219,8 +245,8 @@ fn serve(
         } else {
             query.clone()
         };
-        let only = crate::clipboard_mode::read(&db.db)?;
-        if only && let Some(response) = crate::clipboard_mode::response(&verb, endpoint.path()) {
+        let modules = crate::clipboard_mode::Modules::read(&db.db)?;
+        if let Some(response) = modules.response(&verb, endpoint.path()) {
             return Ok(response);
         }
         if let Some(response) = crate::store::clipboard_api::workflow_route(
@@ -245,9 +271,9 @@ fn serve(
                     "development-test-panel" if cfg!(feature = "preview") => {
                         ("development-test-panel", Event::DevPanel)
                     }
-                    "clipboard" => ("clipboard", Event::ShowWorkspace(2)),
+                    "clipboard" if modules.clipboard => ("clipboard", Event::ShowWorkspace(2)),
                     "settings" => ("settings", Event::Settings),
-                    "voice" if !only => {
+                    "voice" if modules.notifications => {
                         let Some(n) = input["issueNumber"]
                             .as_u64()
                             .filter(|n| (1..=2147483647).contains(n))
@@ -256,15 +282,17 @@ fn serve(
                         };
                         ("voice", Event::Voice(n as u32))
                     }
-                    "today" | "home" if !only => ("today", Event::ShowWorkspace(0)),
-                    "library" | "resources" if !only => ("library", Event::ShowWorkspace(1)),
-                    "api" | "agent-api" if !only => ("api", Event::AgentApi),
-                    "plugins" | "market" if !only => ("plugins", Event::Plugins),
+                    "today" | "home" if modules.notifications => ("today", Event::ShowWorkspace(0)),
+                    "library" | "resources" if modules.library => {
+                        ("library", Event::ShowWorkspace(1))
+                    }
+                    "api" | "agent-api" if modules.library || modules.notifications => {
+                        ("api", Event::AgentApi)
+                    }
+                    "plugins" | "market" if modules.library => ("plugins", Event::Plugins),
                     "today" | "home" | "library" | "resources" | "api" | "agent-api"
-                    | "plugins" | "market" | "voice"
-                        if only =>
-                    {
-                        return Ok(error(403, "Unavailable in clipboard-only mode."));
+                    | "plugins" | "market" | "voice" | "clipboard" => {
+                        return Ok(error(403, "Module disabled."));
                     }
                     _ => return Ok(error(400, "Invalid UI tab")),
                 };
@@ -311,8 +339,13 @@ fn serve(
                 } else {
                     input
                 };
-                let catalog = bridge.catalog(db, &input)?;
-                if input["task"].as_str().is_some_and(|v| !v.trim().is_empty()) {
+                let (catalog, tracked) = bridge.catalog_with_usage(db, &input)?;
+                if tracked {
+                    let _ = notify.try_send(Event::Resources);
+                }
+                if input["task"].as_str().is_some_and(|v| !v.trim().is_empty())
+                    && crate::clipboard_mode::Modules::read(&db.db)?.notifications
+                {
                     let _ = notify.try_send(Event::AgentProgress);
                 }
                 Ok((200, catalog))
@@ -346,7 +379,9 @@ fn serve(
                 }
                 Ok((200, response))
             }
-            ("POST", "/ding") => match db.notify(&input)? {
+            ("POST", "/ding") => match db.notify_tracking(&input, || {
+                let _ = notify.try_send(Event::AgentProgress);
+            })? {
                 Some(v) => {
                     let reply = json!({"status":"triggered","message":v.message,"alertDesktop":v.alert_desktop,"silent":!v.alert_desktop});
                     let _ = notify.try_send(Event::Reminder(v));
@@ -371,17 +406,87 @@ fn serve(
         }
     })();
     let (code, value) = result.unwrap_or_else(|_| error(400, "请求参数或本地资源无效"));
-    let response = Response::from_data(serde_json::to_vec(&value).expect("JSON response"))
-        .with_status_code(StatusCode(code))
-        .with_header(
-            Header::from_bytes(
-                &b"Content-Type"[..],
-                &b"application/json; charset=utf-8"[..],
-            )
-            .expect("static header"),
+    let catalog = req.url().split('?').next() == Some("/agent/bridge");
+    let headers = vec![
+        Header::from_bytes(
+            &b"Content-Type"[..],
+            &b"application/json; charset=utf-8"[..],
         )
-        .with_header(
-            Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).expect("static header"),
-        );
+        .expect("static header"),
+        Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).expect("static header"),
+    ];
+    if catalog
+        && *req.http_version() > (1, 0)
+        && large_catalog(&value)
+        && let Ok((reader, writer)) = std::io::pipe()
+    {
+        // Serialization starts only after the catalog transaction commits.
+        // Backpressure is bounded by the pipe, including for one huge prompt.
+        // Dropping the reader on disconnect also unblocks a pending write.
+        let body = &value;
+        return thread::scope(|scope| {
+            let encoder = thread::Builder::new()
+                .name("DingDong catalog JSON".into())
+                .spawn_scoped(scope, move || {
+                    let mut sink = std::io::BufWriter::with_capacity(64 * 1024, writer);
+                    if serde_json::to_writer(&mut sink, body).is_ok() {
+                        let _ = sink.flush();
+                    }
+                });
+            if encoder.is_ok() {
+                let _ = req.respond(Response::new(StatusCode(code), headers, reader, None, None));
+            } else {
+                buffered_reply(req, code, headers, body);
+            }
+        });
+    }
+    buffered_reply(req, code, headers, &value);
+}
+
+fn buffered_reply(req: Request, code: u16, headers: Vec<Header>, value: &Value) {
+    let bytes = serde_json::to_vec(value).expect("JSON response");
+    let len = bytes.len();
+    let response = Response::new(
+        StatusCode(code),
+        headers,
+        std::io::Cursor::new(bytes),
+        Some(len),
+        None,
+    );
     let _ = req.respond(response);
+}
+
+fn large_catalog(value: &Value) -> bool {
+    let mut remaining = 1024 * 1024;
+    for prompt in [&value["active"], &value["delta"]["upsert"]]
+        .into_iter()
+        .filter_map(|part| part["prompts"].as_array())
+        .flatten()
+    {
+        if let Some(content) = prompt["content"].as_str() {
+            if content.len() >= remaining {
+                return true;
+            }
+            remaining -= content.len();
+        }
+    }
+    false
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn local_agent_connections_inherit_nodelay_even_on_a_fallback_port() -> Result<()> {
+    let first = api_listener(0)?;
+    let second = api_listener(first.local_addr()?.port())?;
+    assert_ne!(first.local_addr()?, second.local_addr()?);
+    for listener in [first, second] {
+        let address = listener.local_addr()?;
+        assert_eq!(address.ip(), Ipv4Addr::LOCALHOST);
+        let _client =
+            std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(3))?;
+        let (stream, peer) = listener.accept()?;
+        assert!(peer.ip().is_loopback());
+        assert!(stream.nodelay()?);
+    }
+    Ok(())
 }

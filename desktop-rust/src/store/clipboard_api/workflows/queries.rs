@@ -80,6 +80,9 @@ struct Group {
 pub(super) fn read(store: &Store, which: &str, v: &Value) -> Result<Reply> {
     let db = store.db.unchecked_transaction()?;
     let mut access = Access::read(&db)?;
+    if access.disabled {
+        return Ok(disabled());
+    }
     if which == "insights" {
         access.sensitive = match query::flag(v, "includeSensitiveClipboard") {
             Ok(v) => v,
@@ -252,7 +255,8 @@ fn insights(db: &Connection, a: Access, v: &Value) -> Result<Reply> {
         commands += usize::from(row.tags.iter().any(|t| t == "command"));
         let aliases = terms::record_aliases(&row.tags);
         let snippet = !aliases.is_empty();
-        let promote = !row.pinned
+        let promote = !a.only
+            && !row.pinned
             && row.tags.iter().any(|t| {
                 matches!(
                     t.as_str(),
@@ -264,8 +268,11 @@ fn insights(db: &Connection, a: Access, v: &Value) -> Result<Reply> {
         if (snippet && snippets.len() < maximum) || (promote && promoted.len() < maximum) {
             let mut item = record(db, row.rid, a)?;
             item["aliases"] = json!(aliases);
-            item["suggestedActions"] =
-                json!(["PATCH /clipboard/{id}", "POST /clipboard/promote/{id}"]);
+            item["suggestedActions"] = if a.only {
+                json!(["PATCH /clipboard/{id}"])
+            } else {
+                json!(["PATCH /clipboard/{id}", "POST /clipboard/promote/{id}"])
+            };
             if snippet && snippets.len() < maximum {
                 snippets.push(item.clone());
             }

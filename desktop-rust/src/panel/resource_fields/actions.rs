@@ -5,7 +5,84 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use gpui::{prelude::*, *};
+use gpui_component::RopeExt;
+
+fn text_inputs(form: &super::super::Form) -> [Option<&Entity<super::InputState>>; 2] {
+    let body = match form.kind.as_str() {
+        "prompt" => Some(&form.body),
+        "skill" => form
+            .skill
+            .as_ref()
+            .filter(|s| !s.online && !s.managed && !s.installed)
+            .map(|s| &s.body),
+        _ => None,
+    };
+    [Some(&form.title), body]
+}
+
 impl Panel {
+    pub(crate) fn reopen_saved(
+        &mut self,
+        item: crate::store::Item,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) -> bool {
+        let Some(form) = self.form.as_ref().filter(|f| f.kind == item.kind) else {
+            return false;
+        };
+        let tab = form.extra.tab;
+        let scroll = form.extra.scroll.clone();
+        let raw = form
+            .mcp
+            .as_ref()
+            .is_some_and(|m| m.mode() == super::mcp::Mode::Raw);
+        let caret = text_inputs(form)
+            .into_iter()
+            .enumerate()
+            .find_map(|(index, input)| {
+                let input = input?;
+                if !input.focus_handle(c).is_focused(w) {
+                    return None;
+                }
+                let state = input.read(c);
+                Some((index, state.value(), state.cursor()))
+            });
+        if !self.replace(Page::Edit(item), w, c) {
+            return false;
+        }
+        let Some(form) = &mut self.form else {
+            return false;
+        };
+        form.extra.tab = tab;
+        form.extra.scroll = scroll;
+        if raw && let Some(mcp) = &mut form.mcp {
+            mcp.show_saved_raw();
+        }
+        if tab == super::EditorTab::History
+            && let Some(options) = &self.prompt_options
+        {
+            options.update(c, |o, c| o.set_history(true, w, c));
+        }
+        if let Some((index, value, offset)) = caret
+            && let Some(input) = text_inputs(form)[index]
+        {
+            input.update(c, |s, c| {
+                // Saving a local Skill may quote its YAML description. An end
+                // caret still means end, even when the header grew.
+                let offset = if offset == value.len() {
+                    s.text().len()
+                } else if s.value() == value {
+                    offset
+                } else {
+                    return;
+                };
+                let pos = s.text().offset_to_position(offset);
+                s.focus(w, c);
+                s.set_cursor_position(pos, w, c);
+            });
+        }
+        true
+    }
     pub(in crate::panel) fn reset_resource(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let mut target = self.page.clone();
         let refreshed: Result<()> = (|| {
@@ -29,8 +106,9 @@ impl Panel {
             return;
         }
         if self.embedded_editor {
-            self.replace(target, w, c);
-            c.emit(EditorReset);
+            if self.replace(target, w, c) {
+                c.emit(EditorReset);
+            }
         } else {
             self.request_replace(target, w, c);
         }
@@ -52,26 +130,54 @@ impl Panel {
     }
 
     pub(in crate::panel) fn remove_resource(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        let (Page::Edit(item), Some(form)) = (&self.page, &mut self.form) else {
+        let Some(review) = self
+            .form
+            .as_mut()
+            .and_then(|form| form.confirm_remove.take())
+        else {
             return;
         };
-        let Some(review) = form.confirm_remove.take() else {
+        self.run_removal(review, w, c);
+    }
+
+    pub(in crate::panel) fn run_removal(
+        &mut self,
+        review: crate::resource_manager::Removal,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        if self.removing {
             return;
-        };
-        w.focus(&self.focus);
-        match review
-            .verify(&self.store)
-            .and_then(|_| library_api::remove_editor_resource(&self.store, &item.id))
-        {
-            Ok(()) => {
-                self.changed(c);
-                self.exit_editor(true, w, c);
-            }
-            Err(e) => {
-                self.error = e.to_string();
-                c.notify();
-            }
         }
+        self.removing = true;
+        self.error.clear();
+        w.focus(&self.focus);
+        c.notify();
+        let dir = self.store.dir.clone();
+        let job = c
+            .background_executor()
+            .spawn(async move { review.execute(&dir) });
+        c.spawn_in(w, async move |this, aw| {
+            let result = job.await;
+            let _ = aw.update(|w, app| {
+                this.update(app, |panel, c| {
+                    panel.removing = false;
+                    c.notify();
+                    if matches!(panel.page, Page::Delete(..)) {
+                        panel.finish_clip(result, w, c);
+                    } else {
+                        match result {
+                            Ok(()) => {
+                                panel.changed(c);
+                                panel.exit_editor(true, w, c);
+                            }
+                            Err(e) => panel.error = e.to_string(),
+                        }
+                    }
+                })
+            });
+        })
+        .detach();
     }
     pub(in crate::panel) fn delete_prompt(&self, p: Palette, c: &mut Context<Self>) -> AnyElement {
         let Some(review) = self.form.as_ref().and_then(|f| f.confirm_remove.as_ref()) else {

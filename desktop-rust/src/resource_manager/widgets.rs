@@ -6,6 +6,86 @@ use gpui_component::tooltip::Tooltip;
 pub(crate) const GUTTER: f32 = 28.;
 pub(crate) const ROW_HEIGHT: f32 = 70.;
 
+/// GPUI paints an already visible tooltip above deferred menus. Retire that
+/// row's child state on every right press, even twice on the same row.
+/// Keep the context menu outside this ID so it survives the redraw.
+#[derive(Default)]
+pub(super) struct RowHints(Option<usize>);
+
+impl RowHints {
+    pub(super) fn dismiss(&mut self, index: usize) {
+        self.0 = (self.0 != Some(index)).then_some(index);
+    }
+
+    pub(super) fn row_id(&self, name: &'static str, index: usize) -> ElementId {
+        (name, index * 2 + usize::from(self.0 == Some(index))).into()
+    }
+}
+
+/// Keyboard focus and batch selection are independent. Keep the same
+/// footprint for uniform_list even when the focus ring appears.
+pub(super) fn list_row(
+    id: impl Into<ElementId>,
+    active: bool,
+    marked: bool,
+    hover: u32,
+    p: Palette,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .relative()
+        .w_full()
+        .h(px(ROW_HEIGHT))
+        .cursor_pointer()
+        .bg(rgb(if marked { p.selection } else { p.surface }))
+        .hover(move |v| v.bg(rgb(if marked { p.selection } else { hover })))
+        .border_1()
+        .border_color(transparent_black())
+        .when(active || marked, |v| v.rounded(px(10.)))
+        .when(active, |v| v.border_color(rgb(p.accent)))
+        .when(!active && !marked, |v| {
+            v.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left(px(8.))
+                    .right(px(8.))
+                    .h(px(1.))
+                    .bg(rgb(p.divider)),
+            )
+        })
+}
+
+pub(super) fn menu_action(name: &'static str, glyph: &'static str, p: Palette) -> PopupMenuItem {
+    let icon = gpui_component::Icon::default().path(symbol_path(glyph));
+    if glyph == "delete" {
+        PopupMenuItem::element(move |_, _| label(name, 13., p.danger))
+            .icon(icon.text_color(rgb(p.danger)))
+    } else {
+        PopupMenuItem::new(ui(name)).icon(icon)
+    }
+}
+
+/// Both manager lists use the same toggle. Leave row activation to the
+/// surrounding list and let GPUI synthesize the focused click on key-up.
+pub(super) fn selection_button(
+    id: impl Into<ElementId>,
+    selected: bool,
+    p: Palette,
+) -> Stateful<Div> {
+    icon_control(id, p)
+        .size(px(32.))
+        .tooltip(move |w, c| {
+            Tooltip::new(ui(if selected {
+                "取消选择"
+            } else {
+                "选择此项"
+            }))
+            .build(w, c)
+        })
+        .child(check_mark(selected, p).size(px(18.)).rounded(px(5.)))
+}
+
 /// Read-only display text for an already protected MCP template. This must
 /// never be used as the editor's model or copied back to an input.
 pub(crate) fn masked_preview(template: &str) -> Option<String> {
@@ -159,4 +239,14 @@ pub(crate) fn empty_state(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_center(),
         )
+}
+pub(crate) fn removing(p: Palette) -> AnyElement {
+    column()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap(px(10.))
+        .child(icon("delete", p.sub, 22.))
+        .child(label("正在删除资源…", 14., p.ink))
+        .into_any_element()
 }

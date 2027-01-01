@@ -1,4 +1,5 @@
 pub(crate) mod decision;
+pub(crate) mod sources;
 use super::{Store, activity_policy, attention::Repeat};
 use anyhow::{Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -111,6 +112,33 @@ impl Store {
         let rows = q.query_map([], |r| r.get::<_, String>(0))?;
         rows.map(|v| Ok(serde_json::from_str(&v?)?)).collect()
     }
+    // Only write the order. The profile bodies (including sounds and enabled
+    // flags) may have changed since the pointer went down.
+    pub(crate) fn move_reminder(&self, expected: &[String], from: usize, to: usize) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let current = self.reminder_profiles()?;
+        ensure!(
+            from < current.len()
+                && to < current.len()
+                && current
+                    .iter()
+                    .map(|v| v["id"].as_str())
+                    .eq(expected.iter().map(|id| Some(id.as_str()))),
+            "提醒列表已变化，请重新拖动"
+        );
+        if from != to {
+            let mut order = expected.to_vec();
+            let moved = order.remove(from);
+            order.insert(to, moved);
+            self.set_setting("reminderProfileOrder", &serde_json::to_string(&order)?)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn change_reminder(&self, v: &Value) -> Result<Value> {
         ensure!(v.is_object(), "提醒设置需要 JSON 对象");
         if text(v, "action") == "importSound" {
@@ -304,6 +332,13 @@ impl Store {
         ))
     }
     pub(crate) fn notify(&self, v: &Value) -> Result<Option<Delivered>> {
+        self.notify_tracking(v, || {})
+    }
+    pub(crate) fn notify_tracking(
+        &self,
+        v: &Value,
+        discarded: impl FnOnce(),
+    ) -> Result<Option<Delivered>> {
         ensure!(v.is_object(), "提醒需要 JSON 对象");
         let source = match text(v, "source") {
             "" => "Agent",
@@ -343,20 +378,45 @@ impl Store {
         let uid = text(v, "deliveryId");
         let client = activity_policy::client(text(nested, "client"), source);
         let action = super::attention::Request::new(v);
-        // Never do transcript I/O under the notification writer lock.
-        if preset == "attention"
+        // Keep both client lookups outside the writer lock. Recheck source
+        // preferences in the transaction before discarding a filtered start.
+        let flags = sources::classify(&self.db, client, conv, Some(nested))?;
+        let answered = preset == "attention"
             && client == "codex"
             && created.is_some()
             && !crate::clipboard_mode::read(&self.db)?
-            && action.already_answered(client, conv, created)
-        {
-            return Ok(None);
-        }
+            && action.already_answered(client, conv, created);
         let tx = rusqlite::Transaction::new_unchecked(
             &self.db,
             rusqlite::TransactionBehavior::Immediate,
         )?;
         if crate::clipboard_mode::read(&tx)? {
+            return Ok(None);
+        }
+        // Resolve starts the same way on both the delivered and the
+        // filtered path. Do not collapse unrelated unknown senders.
+        let run_source = if client == "unknown" || activity_policy::client("", source) == client {
+            source
+        } else {
+            client
+        };
+        let cutoff = created.unwrap_or(now).min(now);
+        if (flags.background || flags.voice) && sources::Sources::read(&tx)?.excludes(flags) {
+            if !conv.is_empty()
+                && super::reminder_timing::discard_filtered_start(
+                    &self.pending_runs,
+                    &tx,
+                    run_source,
+                    conv,
+                    cutoff,
+                )?
+            {
+                tx.commit()?;
+                discarded();
+            }
+            return Ok(None);
+        }
+        if answered {
             return Ok(None);
         }
         let identified = !conv.is_empty() && client != "unknown";
@@ -466,7 +526,7 @@ impl Store {
         let started = if late {
             None
         } else {
-            super::reminder_timing::take_start(&tx, source, conv, workspace)?
+            super::reminder_timing::take_start_through(&tx, run_source, conv, workspace, cutoff)?
         };
         let duration = started
             .filter(|time| (0..=172_800_000).contains(&(now - time)))
@@ -561,6 +621,12 @@ impl Store {
         if consumed {
             tx.execute("DELETE FROM reminder_profiles WHERE id=?", [preset])?;
             mark_native(&tx, preset)?;
+        }
+        // Match take_start_through even for clients that only report a
+        // workspace. Routing may still be pending without a conversation ID.
+        if !late && let Some(run_key) = super::reminder_timing::run_key(run_source, conv, workspace)
+        {
+            self.pending_runs.finish(&run_key, cutoff);
         }
         tx.commit()?;
         Ok(Some(Delivered {

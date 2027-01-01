@@ -1,3 +1,4 @@
+pub(crate) mod pending;
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -124,7 +125,7 @@ pub(super) fn read(db: &Connection) -> Result<ReminderTiming> {
     Ok(value)
 }
 
-fn run_key(source: &str, conversation: &str, workspace: &str) -> Option<String> {
+pub(super) fn run_key(source: &str, conversation: &str, workspace: &str) -> Option<String> {
     let source = crate::bridge::client_id(source);
     if !conversation.trim().is_empty() {
         Some(crate::bridge::content_version(&(
@@ -144,24 +145,54 @@ fn run_key(source: &str, conversation: &str, workspace: &str) -> Option<String> 
     }
 }
 
+// Never clear an unrelated run by workspace, or a newer task in the same chat.
+pub(super) fn discard_filtered_start(
+    pending_runs: &pending::PendingRuns,
+    tx: &Transaction<'_>,
+    source: &str,
+    conversation: &str,
+    cutoff: i64,
+) -> Result<bool> {
+    let Some(key) = run_key(source, conversation, "") else {
+        return Ok(false);
+    };
+    let removed = tx.execute(
+        "DELETE FROM agent_task_runs WHERE scope_key=? AND started<=?",
+        (&key, cutoff),
+    )? != 0;
+    pending_runs.finish(&key, cutoff);
+    Ok(removed)
+}
+
 pub(super) fn take_start(
     tx: &Transaction<'_>,
     source: &str,
     conversation: &str,
     workspace: &str,
 ) -> Result<Option<i64>> {
+    take_start_through(tx, source, conversation, workspace, i64::MAX)
+}
+
+pub(super) fn take_start_through(
+    tx: &Transaction<'_>,
+    source: &str,
+    conversation: &str,
+    workspace: &str,
+    cutoff: i64,
+) -> Result<Option<i64>> {
     let Some(key) = run_key(source, conversation, workspace) else {
         return Ok(None);
     };
     Ok(tx
         .query_row(
-            "DELETE FROM agent_task_runs WHERE scope_key=? RETURNING started",
-            [key],
+            "DELETE FROM agent_task_runs WHERE scope_key=? AND started<=? RETURNING started",
+            (key, cutoff),
             |r| r.get(0),
         )
         .optional()?)
 }
 impl super::Store {
+    #[cfg(test)]
     pub(crate) fn observe_task(
         &self,
         source: &str,
@@ -170,20 +201,42 @@ impl super::Store {
         task: &str,
         resumed: bool,
     ) -> Result<()> {
-        let Some(key) = run_key(source, conversation, workspace) else {
+        let Some(start) = self.pending_runs.begin(source, conversation, workspace) else {
             return Ok(());
         };
+        self.record_start(&start, source, conversation, workspace, task, resumed)
+    }
+    pub(crate) fn record_start(
+        &self,
+        start: &pending::Start,
+        source: &str,
+        conversation: &str,
+        workspace: &str,
+        task: &str,
+        resumed: bool,
+    ) -> Result<()> {
+        let key = start.key.as_str();
         let task = task.trim();
-        if task.is_empty() {
+        if task.is_empty() || start.finished() {
             return Ok(());
         }
-        let stamp = chrono::Utc::now().timestamp_millis();
+        let stamp = start.stamp;
         let version = crate::bridge::content_version(&task);
+        let client = super::activity_policy::client("", source);
+        let flags = super::reminders::sources::classify(&self.db, client, conversation, None)?;
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        if start.finished() || !crate::clipboard_mode::Modules::read(&tx)?.notifications {
+            return Ok(());
+        }
+        // The old client hides background runs at start. Voice tasks can
+        // remain in progress, then finish without posting a notification.
+        if flags.background && !super::reminders::sources::Sources::read(&tx)?.subagents {
+            return Ok(());
+        }
         tx.execute("INSERT INTO agent_task_runs(scope_key,started,task_hash) VALUES(?1,?2,?3)
             ON CONFLICT(scope_key) DO UPDATE SET started=excluded.started, task_hash=excluded.task_hash
             WHERE NOT ?4 OR agent_task_runs.task_hash<>excluded.task_hash",rusqlite::params![key,stamp,version,resumed])?;
-        super::phone_activity::remember_run(&tx, &key, source, task, workspace)?;
+        super::phone_activity::remember_run(&tx, key, source, task, workspace)?;
         tx.execute("DELETE FROM agent_task_runs WHERE started < ? OR scope_key IN
             (SELECT scope_key FROM agent_task_runs ORDER BY started DESC,scope_key LIMIT -1 OFFSET 50)",
             [stamp-172_800_000])?;

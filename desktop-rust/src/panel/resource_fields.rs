@@ -1,4 +1,5 @@
 mod actions;
+mod delivery;
 mod editor;
 pub(in crate::panel) mod mcp;
 pub(in crate::panel) mod skill;
@@ -20,6 +21,9 @@ pub(in crate::panel) enum EditorTab {
 }
 pub(super) struct Draft {
     pub baseline: Fields,
+    delivery: delivery::Settings,
+    agents: delivery::Options,
+    delivering: bool,
     alias: Entity<InputState>,
     link: Entity<InputState>,
     note: Entity<InputState>,
@@ -41,6 +45,7 @@ impl Draft {
         base: Fields,
         choices: Vec<(String, String)>,
         kind: &str,
+        target: Option<(&crate::store::Store, &crate::store::Item)>,
         w: &mut Window,
         cx: &mut Context<Panel>,
     ) -> Self {
@@ -92,6 +97,12 @@ impl Draft {
         )
         .detach();
         Self {
+            delivery: base.delivery.clone(),
+            agents: target
+                .filter(|_| kind == "skill")
+                .map(|(store, id)| delivery::Options::load(store, id, &base.delivery))
+                .unwrap_or_default(),
+            delivering: false,
             hide: base.hide,
             pinned: base.pinned,
             enabled: base.enabled,
@@ -111,6 +122,7 @@ impl Draft {
     pub(super) fn values(&self, c: &App) -> Fields {
         let url = self.link.read(c).value();
         Fields {
+            delivery: self.delivery.clone(),
             alias: storage::normalized_alias(self.alias.read(c).value().as_ref()),
             hide: self.hide,
             pinned: self.pinned,
@@ -275,6 +287,11 @@ pub(crate) struct Removed(pub String);
 impl EventEmitter<Removed> for Panel {}
 impl Panel {
     pub(crate) fn editor_overlay_escape(&mut self, c: &mut Context<Self>) -> bool {
+        // A retry can have no unsaved input while it is still writing files.
+        // Keep Escape from detaching the editor before it receives the result.
+        if self.form.as_ref().is_some_and(|f| f.extra.delivering) {
+            return true;
+        }
         if let Some(f) = &mut self.form
             && f.confirm_remove.is_some()
         {
@@ -301,27 +318,7 @@ impl Panel {
         if f.extra.picker.is_some() {
             return;
         }
-        let exact = if let crate::panel::Page::Edit(item) = &self.page
-            && item.kind == "skill"
-        {
-            match crate::bridge::library_api::document::get(&self.store.db, &item.id) {
-                Ok(Some(doc)) => doc["skillDeliveryByAgent"]
-                    .as_object()
-                    .is_some_and(|m| m.values().any(|s| s == "nativeProject")),
-                Ok(None) => {
-                    self.error = "资源已经删除".into();
-                    c.notify();
-                    return;
-                }
-                Err(e) => {
-                    self.error = e.to_string();
-                    c.notify();
-                    return;
-                }
-            }
-        } else {
-            false
-        };
+        let exact = f.kind == "skill" && f.extra.delivery.project();
         let picker = c.new(|p| {
             trigger_picker::Picker::new(
                 self.store.clone(),

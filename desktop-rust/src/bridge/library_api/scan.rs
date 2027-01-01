@@ -74,18 +74,7 @@ pub(super) fn online_name(body: &str) -> Result<String> {
     let fields: Value = serde_yaml::from_str(front)?;
     let name = fields["name"].as_str().unwrap_or("").trim();
     let desc = fields["description"].as_str().unwrap_or("").trim();
-    ensure!(
-        !name.is_empty()
-            && name.len() <= 64
-            && name.split('-').all(|p| !p.is_empty()
-                && p.bytes()
-                    .all(|v| v.is_ascii_lowercase() || v.is_ascii_digit())),
-        "Invalid Skill name"
-    );
-    ensure!(
-        !desc.is_empty() && desc.encode_utf16().count() <= 1024,
-        "Invalid Skill description"
-    );
+    crate::store::resources::validate_skill_metadata(name, desc)?;
     Ok(name.to_owned())
 }
 fn knowledge_dir(path: &Path) -> Result<String> {

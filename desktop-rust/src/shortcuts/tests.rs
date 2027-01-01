@@ -157,16 +157,17 @@ fn supported_map_upper_lower_and_function_keys() {
 #[test]
 fn reserved_and_overlapping_workspace_chords() {
     let cfg = Config::default();
+    let primary = native_label("Win", "Ctrl");
     for (key, a, b) in [
-        ("F", "Ctrl", ""),
-        ("R", "Ctrl", ""),
-        ("1", "Ctrl", "Shift"),
-        ("9", "Ctrl", "Alt"),
+        ("F", primary, ""),
+        ("R", primary, ""),
+        ("1", primary, "Shift"),
+        ("9", primary, "Alt"),
         ("Up", "Alt", ""),
         ("Down", "Win", ""),
         ("Return", "Ctrl", ""),
         ("Space", "Alt", ""),
-        ("F4", "Alt", ""),
+        (native_label("Q", "F4"), native_label("Win", "Alt"), ""),
     ] {
         assert!(
             cfg.validate_change(Some(0), &make_chord(key, a, b, "", ""))
@@ -179,7 +180,7 @@ fn reserved_and_overlapping_workspace_chords() {
         ("F4", "Alt", "Shift"),
         ("0", "Ctrl", ""),
         ("Left", "Win", ""),
-        ("Q", "Win", ""),
+        (native_label("F4", "Q"), native_label("Alt", "Win"), ""),
     ] {
         assert!(
             cfg.validate_change(Some(0), &make_chord(key, a, b, "", ""))
@@ -212,6 +213,33 @@ fn reserved_and_overlapping_workspace_chords() {
         .is_err()
     );
     assert!(parse_global(r#"{"key":"A","automaticModifier":true}"#).is_err());
+}
+#[test]
+fn numbered_paste_and_workspace_bindings_survive_upgrade() {
+    for digit in 1..=9 {
+        let key = digit.to_string();
+        for alt in [false, true] {
+            assert!(
+                Chord::record(&key, true, false, alt, false)
+                    .unwrap()
+                    .reserved_workspace()
+            );
+        }
+        let settings =
+            json!({"today":{"key":key, "primary":true}, "library":{"key":"F8","alt":true}})
+                .to_string();
+        assert!(parse_workspaces(&settings).is_err());
+        assert_eq!(saved_workspaces(&settings).is_ok(), MAC);
+        if MAC {
+            assert_eq!(saved_workspaces(&settings).unwrap()[1].label(), "⌥F8");
+        }
+    }
+    assert_eq!(make_chord("W", "Win", "", "", "").reserved_workspace(), MAC);
+    assert!(
+        !Chord::record("1", false, true, false, false)
+            .unwrap()
+            .reserved_workspace()
+    );
 }
 #[test]
 fn only_mac_global_binding_allows_explicit_disable() {

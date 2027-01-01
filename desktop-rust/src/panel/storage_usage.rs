@@ -8,12 +8,44 @@ use data::{Category, Snapshot};
 use gpui::{prelude::*, *};
 use std::path::PathBuf;
 
+const INFO: &str = "分类显示内容和附件大小，本地数据总量包含数据库索引和空闲页。";
+
+pub(super) fn search_labels(
+    modules: crate::clipboard_mode::Modules,
+    mut include: impl FnMut(&str),
+) {
+    for label in [
+        "本地数据",
+        "当前内存",
+        "打开目录",
+        "刷新",
+        INFO,
+        "受保护的数据",
+    ] {
+        include(label);
+    }
+    if modules.clipboard {
+        include("剪贴板历史");
+    }
+    if modules.notifications || modules.library {
+        include("维护");
+    }
+    for category in Category::ALL {
+        if category.visible(modules) {
+            include(category.title());
+            if category.clearable() {
+                include(category.boundary());
+            }
+        }
+    }
+}
+
 pub(super) struct StorageUsage {
     dir: PathBuf,
     appearance: Appearance,
     owner: WeakEntity<Workspace>,
     snapshot: Option<Snapshot>,
-    clipboard_mode_override: Option<bool>,
+    mode: crate::clipboard_mode::Mode,
     pending: Option<Category>,
     busy: bool,
     message: String,
@@ -31,40 +63,33 @@ fn bytes(value: u64) -> String {
 }
 
 impl StorageUsage {
-    pub(super) fn clipboard_mode_changed(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.clipboard_mode_override = Some(on);
-        if let Some(snapshot) = &mut self.snapshot {
-            snapshot.clipboard_only = on;
-        }
-        if on
-            && matches!(
-                self.pending,
-                Some(Category::Activity | Category::AdapterHistory)
-            )
-        {
+    pub(super) fn clipboard_mode_changed(
+        &mut self,
+        on: crate::clipboard_mode::Modules,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending.is_some_and(|item| !item.visible(on)) {
             self.pending = None;
         }
         cx.notify();
     }
     pub(super) fn new(
         dir: PathBuf,
+        mode: crate::clipboard_mode::Mode,
         appearance: Appearance,
         owner: WeakEntity<Workspace>,
-        cx: &mut Context<Self>,
     ) -> Self {
-        let mut view = Self {
+        Self {
             dir,
             appearance,
             owner,
             snapshot: None,
-            clipboard_mode_override: None,
+            mode,
             pending: None,
             busy: false,
             message: String::new(),
             failed: false,
-        };
-        view.refresh(cx);
-        view
+        }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -81,12 +106,7 @@ impl StorageUsage {
             let _ = this.update(c, |view, c| {
                 view.busy = false;
                 match result {
-                    Ok(mut snapshot) => {
-                        if let Some(mode) = view.clipboard_mode_override {
-                            snapshot.clipboard_only = mode;
-                        }
-                        view.snapshot = Some(snapshot);
-                    }
+                    Ok(snapshot) => view.snapshot = Some(snapshot),
                     Err(err) => {
                         view.message = crate::locale::message(
                             "无法读取系统占用：{error}",
@@ -103,7 +123,11 @@ impl StorageUsage {
     }
 
     fn confirm(&mut self, category: Category, cx: &mut Context<Self>) {
-        if self.busy || self.pending != Some(category) || !category.clearable() {
+        if self.busy
+            || self.pending != Some(category)
+            || !category.clearable()
+            || !category.visible(self.mode.modules())
+        {
             return;
         }
         self.pending = None;
@@ -262,7 +286,18 @@ impl StorageUsage {
 
 impl Render for StorageUsage {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Measuring can traverse the entire profile. Wait until the user actually
+        // opens this pane, and leave failures visible until an explicit retry.
+        if self.snapshot.is_none() && !self.busy && !self.failed {
+            self.refresh(cx);
+        }
         let p = self.appearance.colors(w);
+        if self
+            .pending
+            .is_some_and(|item| !item.visible(self.mode.modules()))
+        {
+            self.pending = None;
+        }
         let mut stats = row()
             .w_full()
             .items_center()
@@ -328,11 +363,7 @@ impl Render for StorageUsage {
             .p(px(16.))
             .gap(px(6.))
             .child(stats)
-            .child(label(
-                "分类显示内容和附件大小，本地数据总量包含数据库索引和空闲页。",
-                12.,
-                p.sub,
-            ));
+            .child(label(INFO, 12., p.sub));
         if !self.message.is_empty() {
             overview = overview.child(label(
                 self.message.clone(),
@@ -348,10 +379,8 @@ impl Render for StorageUsage {
             overview = overview.child(label(error.clone(), 12., p.danger));
         }
         let mut body = column().gap(px(16.)).child(overview);
-        let only = self
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.clipboard_only);
+        // A stale or failed measurement must never restore a disabled category.
+        let modules = self.mode.modules();
         for heading in ["剪贴板历史", "受保护的数据", "维护"] {
             let mut content = form_card(p);
             let mut has_content = false;
@@ -366,12 +395,7 @@ impl Render for StorageUsage {
                 if group != heading {
                     continue;
                 }
-                if only
-                    && matches!(
-                        category,
-                        Category::Library | Category::Activity | Category::AdapterHistory
-                    )
-                {
+                if !category.visible(modules) {
                     continue;
                 }
                 if category == Category::Other

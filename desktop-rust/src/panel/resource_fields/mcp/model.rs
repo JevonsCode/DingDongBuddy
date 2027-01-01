@@ -58,17 +58,85 @@ fn text_pairs(value: &Value) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
-fn pairs(input: &str) -> Value {
+fn pairs(input: &str, headers: bool) -> Result<Value, String> {
     let mut result = serde_json::Map::new();
-    for line in input.lines() {
-        if let Some((k, v)) = line.split_once('=')
-            && !k.trim().is_empty()
-        {
-            result.insert(k.trim().into(), v.trim().into());
+    let mut seen = std::collections::BTreeSet::new();
+    for line in input.lines().filter(|line| !line.trim().is_empty()) {
+        let Some((k, v)) = line.split_once('=') else {
+            return Err("请按 KEY=VALUE 格式填写，每行一项".into());
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err("请按 KEY=VALUE 格式填写，每行一项".into());
+        }
+        let canonical = if headers {
+            key.to_ascii_lowercase()
+        } else {
+            key.to_owned()
+        };
+        if !seen.insert(canonical) {
+            return Err("存在重复的键，请每个键只填写一次".into());
+        }
+        result.insert(key.into(), v.trim().into());
+    }
+    Ok(Value::Object(result))
+}
+
+// A pasted config may seed a blank transport once. It never replaces edits
+// from a different tab, and its wrapper belongs only to this transport.
+pub(super) struct Source {
+    pub doc: Value,
+    pub model: Model,
+}
+
+impl Model {
+    pub(super) fn blank(&self, mode: Mode) -> bool {
+        let fields = match mode {
+            Mode::Stdio => [&self.command, &self.args, &self.env],
+            Mode::Http => [&self.url, &self.headers, &self.bearer],
+            Mode::Raw => return false,
+        };
+        fields.iter().all(|text| text.is_empty())
+    }
+
+    pub(super) fn prefill(&self, target: Mode, raw: &str) -> Option<Source> {
+        if !self.blank(target) || raw.trim().is_empty() {
+            return None;
+        }
+        let doc = crate::mcp::input::document(raw).ok()?;
+        let model = decode(&doc);
+        if model.mode != target {
+            return None;
+        }
+        crate::mcp::Server::parse(raw, "mcp-editor").ok()?;
+        Some(Source { doc, model })
+    }
+}
+// The line editors cannot represent all values accepted by raw JSON.
+// Check the entire collection before exposing it to form edits.
+fn lossless_fields(info: &Value) -> bool {
+    if let Some(args) = info.get("args")
+        && !args.as_array().is_some_and(|values| {
+            values.iter().all(|value| {
+                value
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s == s.trim() && !s.contains(['\r', '\n']))
+            })
+        })
+    {
+        return false;
+    }
+    for key in ["env", "environment", "headers", "http_headers"] {
+        if let Some(value) = info.get(key) {
+            let headers = matches!(key, "headers" | "http_headers");
+            if pairs(&text_pairs(value), headers).as_ref() != Ok(value) {
+                return false;
+            }
         }
     }
-    Value::Object(result)
+    true
 }
+
 pub(super) fn decode(doc: &Value) -> Model {
     let info = server_key(doc).map_or(doc, |(key, id)| &doc[key][id]);
     let get = |opts: &[&str]| {
@@ -78,7 +146,11 @@ pub(super) fn decode(doc: &Value) -> Model {
             .to_owned()
     };
     let mut model = Model::empty(Mode::Raw);
-    if !info.is_object() || info["command"].is_array() || info["env_http_headers"].is_object() {
+    if !info.is_object()
+        || info["command"].is_array()
+        || info["env_http_headers"].is_object()
+        || !lossless_fields(info)
+    {
         return model;
     }
     model.command = get(&["command"]);
@@ -128,11 +200,13 @@ pub(super) fn encode(original: &Value, baseline: &Model, draft: &Model) -> Resul
                 save(&baseline.url),
                 save(&draft.url),
             ));
-            properties.push((
-                vec!["headers", "http_headers"],
-                pairs(&baseline.headers),
-                pairs(&draft.headers),
-            ));
+            if changed || baseline.headers != draft.headers {
+                properties.push((
+                    vec!["headers", "http_headers"],
+                    Value::Null,
+                    pairs(&draft.headers, true)?,
+                ));
+            }
             properties.push((
                 vec!["bearerTokenEnvVar", "bearer_token_env_var"],
                 save(&baseline.bearer),
@@ -146,11 +220,13 @@ pub(super) fn encode(original: &Value, baseline: &Model, draft: &Model) -> Resul
                 save(&draft.command),
             ));
             properties.push((vec!["args"], args(&baseline.args), args(&draft.args)));
-            properties.push((
-                vec!["env", "environment"],
-                pairs(&baseline.env),
-                pairs(&draft.env),
-            ));
+            if changed || baseline.env != draft.env {
+                properties.push((
+                    vec!["env", "environment"],
+                    Value::Null,
+                    pairs(&draft.env, false)?,
+                ));
+            }
         }
         Mode::Raw => return Err("请选择原始配置输入框".into()),
     }
@@ -263,5 +339,84 @@ mod tests {
         let out: Value = serde_json::from_str(&encode(&flat, &base, &edited).unwrap()).unwrap();
         assert_eq!(out["args"], json!(["-y", "fixture.js"]));
         assert_eq!(out["env"], flat["env"]);
+    }
+
+    #[test]
+    fn pasted_drafts_only_seed_an_empty_matching_form() {
+        let raw = "[mcp_servers.tide]\nurl='https://example.invalid/mcp'\ntimeout=17";
+        let mut typed = Model::empty(Mode::Raw);
+        typed.command = "sample".into();
+        assert!(typed.prefill(Mode::Stdio, raw).is_none());
+        assert!(typed.prefill(Mode::Stdio, "command: other").is_none());
+        assert!(typed.prefill(Mode::Http, "{").is_none());
+        assert!(typed.prefill(Mode::Http, "type: http").is_none());
+        assert!(typed.prefill(Mode::Http, "command: sample").is_none());
+        let s = typed.prefill(Mode::Http, raw).unwrap();
+        let mut changed = s.model.clone();
+        changed.url = "https://example.invalid/next".into();
+        changed.command = typed.command;
+        let out: Value =
+            serde_json::from_str(&encode(&s.doc, &s.model, &changed).unwrap()).unwrap();
+        assert_eq!(
+            out,
+            json!({"mcpServers":{"tide":{"url":"https://example.invalid/next","timeout":17}}})
+        );
+        assert!(changed.prefill(Mode::Http, raw).is_none());
+        let mut secondary = Model::empty(Mode::Stdio);
+        secondary.args = "--option".into();
+        assert!(secondary.prefill(Mode::Stdio, "command: sample").is_none());
+        secondary.headers = "Accept=plain".into();
+        assert!(secondary.prefill(Mode::Http, raw).is_none());
+        let open = Model::empty(Mode::Raw);
+        assert!(open.prefill(Mode::Stdio, "command: sample").is_some());
+        assert!(
+            open.prefill(
+                Mode::Stdio,
+                r#"{"mcp":{"srv":{"type":"local","command":["fixture"]}}}"#
+            )
+            .is_none()
+        );
+    }
+    #[test]
+    fn invalid_or_duplicated_lines_cannot_silently_drop_values() {
+        let base = Model::empty(Mode::Stdio);
+        let mut draft = base.clone();
+        draft.command = "sample".into();
+        for bad in ["A=42\nB", "=v", "A=old\n  A = new", " =bad"] {
+            draft.env = bad.into();
+            let err = encode(&json!({}), &base, &draft).unwrap_err();
+            assert!(!err.contains("old") && !err.contains("bad"));
+        }
+        draft.env = "A=sample=v\r\n \nB=\n".into();
+        let saved: Value =
+            serde_json::from_str(&encode(&json!({}), &base, &draft).unwrap()).unwrap();
+        assert_eq!(saved["env"], json!({"A":"sample=v","B":""}));
+        draft.mode = Mode::Http;
+        draft.url = "https://example.invalid".into();
+        draft.headers = "Accept=text\naccept=other".into();
+        assert!(encode(&json!({}), &base, &draft).is_err());
+        draft.mode = Mode::Stdio;
+        assert!(encode(&json!({}), &base, &draft).is_ok());
+    }
+
+    #[test]
+    fn complex_entries_remain_raw_instead_of_dropping_or_splitting_values() {
+        for entry in [
+            json!({"command":"sample","args":[false,"--stdio"]}),
+            json!({"command":"sample","args":["two\nlines"]}),
+            json!({"command":"sample","args":["", " padded "]}),
+            json!({"command":"sample","env":{"A":"one\nB=two"}}),
+            json!({"command":"sample","environment":{"A":12}}),
+            json!({"url":"https://example.invalid","headers":{"A":false}}),
+            json!({"url":"https://example.invalid","http_headers":{"A":"one","a":"two"}}),
+            json!({"url":"https://example.invalid","http_headers":{"A=B":"one"}}),
+        ] {
+            assert_eq!(decode(&entry).mode, Mode::Raw);
+            let wrapped = json!({"mcpServers":{"demo":entry}});
+            assert_eq!(decode(&wrapped).mode, Mode::Raw);
+        }
+        let raw = r#"{"command":"sample","env":{"A":"multi\nline"}}"#;
+        assert!(crate::mcp::Server::parse(raw, "mcp-editor").is_ok());
+        assert!(Model::empty(Mode::Raw).prefill(Mode::Stdio, raw).is_none());
     }
 }

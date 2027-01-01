@@ -98,9 +98,49 @@ fn bench_content_lists() -> Result<()> {
         std::fs::metadata(d.path().join("dingdong.sqlite3"))?.len()
     );
     let runs = 9;
+    timing("clipboard-manager-first-50", 30, || {
+        let tx = s.db.unchecked_transaction()?;
+        let rows = s.page(Clipboard, &Filters::default(), None, 50)?.rows;
+        black_box(s.clipboard_card_details(&rows, true)?);
+        tx.commit()?;
+        Ok(rows)
+    })?;
+    // Include the manager projection and the same hit context as PagedList.
+    // Keep the plain query below for comparison.
+    timing("resource-manager-search-with-context", 30, || {
+        let tx = s.db.unchecked_transaction()?;
+        let rows = s.filtered_list(Library, "交付", ":configurable", "", false, 50)?;
+        black_box(s.resource_card_details(&rows, true)?);
+        let hits = s.result_context(&rows, "交付", || false)?.unwrap();
+        assert!(!hits.is_empty());
+        for (index, line) in &hits {
+            assert!(matches!(rows[*index].kind.as_str(), "prompt" | "skill"));
+            assert!(line.contains("交付"));
+        }
+        tx.commit()?;
+        Ok(rows)
+    })?;
     for (name, sec, query, filter, source, copies) in [
         ("clipboard-first-50", Clipboard, "", "", "", false),
         ("resource-first-50", Library, "", "", "", false),
+        ("resource-popup", Library, "", ":configurable", "", false),
+        (
+            "resource-enabled",
+            Library,
+            "",
+            ":configurable-enabled",
+            "",
+            false,
+        ),
+        (
+            "resource-pinned",
+            Library,
+            "",
+            ":configurable-pinned",
+            "",
+            false,
+        ),
+        ("resource-group", Library, "", ":group:评审", "", false),
         ("common-two-CJK", Clipboard, "设计", "", "", false),
         ("rare-two-CJK", Clipboard, "交付", "", "", false),
         ("rare-four-CJK", Clipboard, "交付确认", "", "", false),
@@ -122,6 +162,25 @@ fn bench_content_lists() -> Result<()> {
             s.filtered_list(sec, query, filter, source, copies, 50)
         })?;
     }
+    let mut overview_ms = Vec::new();
+    for _ in 0..runs {
+        let start = Instant::now();
+        let overview = black_box(s.library_overview()?);
+        overview_ms.push(start.elapsed().as_secs_f64() * 1000.);
+        assert_eq!((overview.total, overview.enabled), (10000, 10000));
+        assert_eq!(
+            overview.groups,
+            [(
+                "评审".into(),
+                (50000..60000).filter(|i| i % 129 == 0).count() as i64
+            )]
+        );
+    }
+    overview_ms.sort_by(f64::total_cmp);
+    println!(
+        "PERF {}",
+        json!({"name":"resource-overview","p50_ms":overview_ms[runs/2],"p95_ms":overview_ms[(runs*95).div_ceil(100)-1]})
+    );
     let mut pages_ms = Vec::new();
     let mut anchor = None;
     let mut ids = Vec::new();

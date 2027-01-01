@@ -1,5 +1,111 @@
 use super::*;
 
+#[test]
+fn stale_card_cannot_select_replaced_body_even_when_timestamp_matches() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path(), false)?;
+    let item = card("a", "text", "Displayed");
+    store.put(item.section, &item)?;
+    let rows = store
+        .page(Section::Clipboard, &Default::default(), None, 50)?
+        .rows;
+    store.put(item.section, &card("a", "text", "Changed"))?;
+    let mut draft = Composer::default();
+    assert_eq!(draft.toggle(&store, &rows[0]), Err(CHANGED));
+    assert!(draft.is_empty());
+    Ok(())
+}
+
+#[test]
+fn disabled_clipboard_or_bad_tags_do_not_authorize_a_pending_copy() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path(), false)?;
+    let mut draft = Composer::default();
+    for id in ["first", "second"] {
+        let item = card(id, "text", id);
+        store.put(item.section, &item)?;
+        draft.toggle(&store, &item).unwrap();
+    }
+    draft.preview().unwrap();
+    store.db.execute(
+        "INSERT INTO item_meta(section,id,tags) VALUES('clip','first','{}')",
+        [],
+    )?;
+    assert!(draft.copy_to(&store, |_| panic!("invalid tags")).is_err());
+    assert!(!draft.reviewing());
+    assert_eq!(draft.joined().unwrap(), "second");
+    draft.preview().unwrap();
+    crate::clipboard_mode::Modules {
+        clipboard: false,
+        ..Default::default()
+    }
+    .save(&store)?;
+    assert!(draft.copy_to(&store, |_| panic!("clipboard off")).is_err());
+    assert!(!draft.reviewing());
+    assert!(draft.is_empty());
+    assert!(
+        draft
+            .toggle(&store, &card("second", "text", "second"))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "synthetic composition read and write benchmark"]
+fn bench_draft_verification() -> anyhow::Result<()> {
+    use std::time::Instant;
+    for len in [64usize, 16384] {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path(), false)?;
+        let mut draft = Composer::default();
+        for i in 0..MAX_PARTS {
+            let item = card(
+                &i.to_string(),
+                "text",
+                &format!("{i} {}", "sample ".repeat(len / 7)),
+            );
+            store.put(item.section, &item)?;
+        }
+        for row in store
+            .page(Section::Clipboard, &Default::default(), None, MAX_PARTS)?
+            .rows
+        {
+            draft.toggle(&store, &row).unwrap();
+        }
+        let expected = draft.joined().unwrap();
+        draft.preview().unwrap();
+        let mut times = vec![];
+        let mut copy = vec![];
+        for _ in 0..31 {
+            let start = Instant::now();
+            draft.verify(&store).unwrap();
+            times.push(start.elapsed().as_micros());
+            let start = Instant::now();
+            assert_eq!(
+                draft.copy_to(&store, |s| {
+                    assert_eq!(s, expected);
+                    Ok(())
+                })?,
+                MAX_PARTS
+            );
+            copy.push(start.elapsed().as_micros());
+        }
+        times.sort_unstable();
+        copy.sort_unstable();
+        println!(
+            "DRAFT bytes={} parts={} verify_us p50={} p95={} reviewed_copy_us p50={} p95={}",
+            expected.len(),
+            MAX_PARTS,
+            times[15],
+            times[29],
+            copy[15],
+            copy[29]
+        );
+    }
+    Ok(())
+}
+
 fn card(id: &str, kind: &str, body: &str) -> Item {
     Item {
         section: Section::Clipboard,
@@ -21,12 +127,15 @@ fn ordering_is_by_selection_across_sections_and_preview_preserves_whitespace() -
 {
     let dir = tempfile::tempdir()?;
     let store = Store::open(dir.path(), false)?;
-    let mut code = card("shared", "code", "    x();\n");
+    let code = card("shared", "code", "    x();\n");
     let mut url = card("shared", "url", "https://example.org");
     url.section = Section::Archive;
     store.put(code.section, &code)?;
     store.put(url.section, &url)?;
-    code.body = "short card preview".into();
+    let code = store
+        .page(Section::Clipboard, &Default::default(), None, 1)?
+        .rows
+        .remove(0);
     let mut draft = Composer::default();
     assert!(draft.joined().is_err());
     draft.toggle(&store, &url).unwrap();
@@ -118,6 +227,11 @@ fn preview_budget_does_not_truncate_the_text_being_copied() -> anyhow::Result<()
     let body = format!("{}END", "👩‍💻".repeat(PREVIEW_CHARS));
     let item = card("large", "text", &body);
     store.put(item.section, &item)?;
+    let item = store
+        .page(Section::Clipboard, &Default::default(), None, 1)?
+        .rows
+        .remove(0);
+    assert!(item.body.len() < body.len());
     let mut draft = Composer::default();
     draft.toggle(&store, &item).unwrap();
     draft.preview().unwrap();
@@ -130,6 +244,11 @@ fn preview_budget_does_not_truncate_the_text_being_copied() -> anyhow::Result<()
     draft.turn_page(2);
     assert_eq!(draft.preview.as_ref().unwrap().page, 1);
     assert_eq!(draft.joined().unwrap(), body);
+    draft.copy_to(&store, |s| {
+        assert_eq!(s, body);
+        assert!(store.db.is_autocommit());
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -219,6 +338,84 @@ fn unsafe_reorder_and_deletion_restore_the_safe_preview() -> anyhow::Result<()> 
 }
 
 #[test]
+fn batch_preserves_remaining_order_after_same_length_change_and_pending_edit() -> anyhow::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path(), false)?;
+    let mut draft = Composer::default();
+    let prefix = "x".repeat(256);
+    for i in 0..MAX_PARTS {
+        let item = card(&format!("{i:03}"), "text", &format!("{prefix} {i:03}"));
+        store.put(item.section, &item)?;
+    }
+    for item in store
+        .page(Section::Clipboard, &Default::default(), None, MAX_PARTS)?
+        .rows
+        .iter()
+        .rev()
+    {
+        draft.toggle(&store, item).unwrap();
+    }
+    assert_eq!(draft.parts.len(), MAX_PARTS);
+    draft.preview().unwrap();
+    let writer = Store::open(dir.path(), false)?;
+    let first = draft.parts[0].id.clone();
+    let last = draft.parts[MAX_PARTS - 1].id.clone();
+    writer.put(
+        Section::Clipboard,
+        &card(&first, "text", &format!("{prefix} END")),
+    )?;
+    writer.db.execute(
+        "UPDATE items SET body='pending' WHERE section='clip' AND id=?",
+        [&last],
+    )?;
+    let rest = draft.parts[1..MAX_PARTS - 1]
+        .iter()
+        .map(|p| p.body.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        draft
+            .copy_to(&store, |_| panic!("changed after preview"))
+            .is_err()
+    );
+    assert!(!draft.reviewing());
+    assert_eq!(draft.parts.len(), MAX_PARTS - 2);
+    draft.copy_to(&store, |s| {
+        assert_eq!(s, rest);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn temporary_read_error_hides_preview_and_allows_verification_retry() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path(), false)?;
+    let item = card("sample", "text", "retry");
+    store.put(item.section, &item)?;
+    let mut draft = Composer::default();
+    draft.toggle(&store, &item).unwrap();
+    draft.preview().unwrap();
+    let busy = store.db.unchecked_transaction()?;
+    assert!(
+        draft
+            .copy_to(&store, |_| panic!("no verified snapshot"))
+            .is_err()
+    );
+    assert!(!draft.reviewing());
+    busy.rollback()?;
+    assert_eq!(
+        draft.copy_to(&store, |s| {
+            assert_eq!(s, "retry");
+            Ok(())
+        })?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn generated_delimiters_count_towards_the_copy_limit() {
     let mut draft = Composer::default();
     for (i, n) in [MAX_BYTES - 6, 6].into_iter().enumerate() {
@@ -232,6 +429,24 @@ fn generated_delimiters_count_towards_the_copy_limit() {
     assert_eq!(draft.joined(), Err(TOO_LARGE));
     draft.separator = Separator::Numbered;
     assert_eq!(draft.joined(), Err(TOO_LARGE));
+}
+
+#[test]
+fn preview_breaks_nearby_lines_and_keeps_exact_text() {
+    for line in ["line of sample text\n", "片段👩‍💻\r\n"] {
+        let original = line.repeat(2400);
+        let mut view = Preview::new(original.clone());
+        assert!(view.starts.len() > 1);
+        assert_eq!(view.characters, original.graphemes(true).count());
+        let mut rebuilt = String::new();
+        for page in 0..view.starts.len() {
+            view.goto(page);
+            assert!(view.text.ends_with(line));
+            assert!(view.text.graphemes(true).count() <= PREVIEW_CHARS);
+            rebuilt.push_str(&view.text);
+        }
+        assert_eq!(rebuilt, original);
+    }
 }
 
 #[test]

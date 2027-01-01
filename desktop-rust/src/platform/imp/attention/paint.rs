@@ -2,6 +2,7 @@
 use super::*;
 use crate::design::{Palette, palette};
 mod bitmap;
+mod dpi;
 pub(super) mod tray;
 use bitmap::Bitmap;
 
@@ -28,19 +29,11 @@ impl Layout {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let mut dpi_x = 96;
-        let mut dpi_y = 96;
-        unsafe {
-            #[link(name = "shcore")]
-            unsafe extern "system" {
-                fn GetDpiForMonitor(monitor: HMONITOR, kind: i32, x: *mut u32, y: *mut u32) -> i32;
-            }
-            let monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST);
-            if GetMonitorInfoW(monitor, &mut info) == 0 {
-                return None;
-            }
-            GetDpiForMonitor(monitor, 0, &mut dpi_x, &mut dpi_y);
+        let monitor = unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST) };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+            return None;
         }
+        let dpi_x = dpi::monitor_dpi(monitor).unwrap_or(96);
         let work = info.rcWork;
         let scale = (dpi_x as f32 / 96.)
             .clamp(1., 5.)

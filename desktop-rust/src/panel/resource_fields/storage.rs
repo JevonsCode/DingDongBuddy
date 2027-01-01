@@ -9,6 +9,7 @@ use crate::templates::Template;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Fields {
+    pub delivery: super::delivery::Settings,
     pub alias: String,
     pub hide: bool,
     pub pinned: bool,
@@ -21,6 +22,7 @@ pub(crate) struct Fields {
 impl Default for Fields {
     fn default() -> Self {
         Self {
+            delivery: Default::default(),
             alias: String::new(),
             hide: false,
             pinned: false,
@@ -34,6 +36,7 @@ impl Default for Fields {
 
 pub fn from_doc(doc: &Value) -> Fields {
     Fields {
+        delivery: super::delivery::Settings::read(doc),
         alias: normalized_alias(doc["agentSessionName"].as_str().unwrap_or("")),
         hide: doc["hideInAgentConversation"].as_bool().unwrap_or(false),
         pinned: doc["pinned"].as_bool().unwrap_or(false),
@@ -96,7 +99,7 @@ pub(crate) fn save(
     baseline: &Fields,
     draft: &Fields,
     prompt: Option<(Template, String, Option<u64>)>,
-) -> Result<()> {
+) -> Result<bool> {
     let tx = Transaction::new_unchecked(&store.db, TransactionBehavior::Immediate)?;
     let current = document::get(&tx, &item.id)?;
     let mut updated = match (original, current) {
@@ -116,7 +119,22 @@ pub(crate) fn save(
         }
         _ => anyhow::bail!("资源已被删除或替换，请重新打开"),
     };
-    let now = from_doc(&updated).properties();
+    let latest = from_doc(&updated);
+    let retry = item.kind == "skill" && super::delivery::pending(&tx, &item.id)?;
+    if item.kind == "skill"
+        && (baseline.delivery != draft.delivery
+            || baseline.enabled != draft.enabled
+            || draft.groups != baseline.groups
+            || retry)
+    {
+        ensure!(
+            latest.delivery == baseline.delivery
+                && latest.groups == baseline.groups
+                && latest.enabled == baseline.enabled,
+            "Skill 投递设置已变化，请重新打开"
+        );
+    }
+    let now = latest.properties();
     let previous = baseline.properties();
     let next = draft.properties();
     for (key, value) in next.as_object().context("编辑器设置无效")? {
@@ -145,24 +163,8 @@ pub(crate) fn save(
             updated[key] = value.clone();
         }
     }
-    if item.kind == "skill" && draft.groups != baseline.groups {
-        let modes = updated["skillDeliveryByAgent"].as_object();
-        if modes.is_some_and(|m| m.values().any(|v| v == "nativeUser")) {
-            ensure!(
-                draft.groups.is_empty(),
-                "用户级 Skill 面向所有项目，请先清除触发分组"
-            );
-        }
-        if modes.is_some_and(|m| m.values().any(|v| v == "nativeProject")) {
-            ensure!(
-                !draft.groups.is_empty(),
-                "项目级 Skill 需要精确的项目触发分组"
-            );
-            let paths = crate::bridge::library_api::exact_editor_roots(&tx, &draft.groups)
-                .map_err(|_| anyhow::anyhow!("项目级 Skill 需要现有项目路径的精确匹配分组"))?;
-            updated["skillProjectPaths"] = json!(paths);
-            updated["strictProjectSkill"] = json!(true);
-        }
+    if item.kind == "skill" {
+        super::delivery::apply(store, &mut updated, baseline, draft)?;
     }
     if let Some(original) = original
         && item.kind == "skill"
@@ -205,18 +207,32 @@ pub(crate) fn save(
         );
         updated["activation"] = json!(activation);
     }
+    let sync = item.kind == "skill"
+        && (baseline.enabled != draft.enabled
+            || baseline.groups != draft.groups
+            || baseline.delivery != draft.delivery
+            || (baseline.delivery.has_native()
+                && original
+                    .is_some_and(|orig| orig.body != item.body || orig.title != item.title))
+            || retry);
+    if sync {
+        ensure!(
+            !crate::bridge::library_api::skill_destination_occupied(store, &updated)?,
+            "{}",
+            crate::bridge::library_api::COLLISION
+        );
+    }
     if original.is_none() {
         document::insert_resource(&tx, &updated)?;
     } else {
         document::replace_resource(&tx, &updated)?;
     }
     tx.commit()?;
-    if item.kind == "skill"
-        && (baseline.enabled != draft.enabled || baseline.groups != draft.groups)
-    {
-        crate::bridge::library_api::sync_editor_delivery(store, &updated)?;
-    }
-    Ok(())
+    // Delivery operations are journalled separately, after settings commit.
+    // A failed target must not be reported as a failed database transaction.
+    Ok(sync
+        && (crate::bridge::library_api::sync_editor_delivery(store, &updated).is_err()
+            || super::delivery::pending(&store.db, &item.id).unwrap_or(true)))
 }
 
 #[cfg(test)]

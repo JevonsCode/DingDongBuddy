@@ -102,9 +102,13 @@ impl Workspace {
         match choice {
             FirstUseChoice::Skip if preview => self.welcome.skip_normal_for_session = true,
             FirstUseChoice::ClipboardOnly => {
-                match self.store.set_setting(crate::clipboard_mode::KEY, "true") {
+                let modules = crate::clipboard_mode::Modules::legacy(true);
+                if !self.can_change_modules(modules, cx) {
+                    return;
+                }
+                match modules.save(&self.store) {
                     Ok(()) => {
-                        self.status.clipboard_mode.set(true);
+                        self.status.clipboard_mode.set_modules(modules);
                         self.welcome.scan = None;
                         self.welcome.detected_update = None;
                         let _ = self
@@ -205,6 +209,7 @@ impl Workspace {
             || !self.filter.is_empty()
             || !self.clip_kind.is_empty()
             || !self.source.is_empty()
+            || !self.computer.selected.is_empty()
             || !self.rule_id.is_empty();
         let monitoring = self.status.monitoring.get();
         let (title, explanation) = if filtered {

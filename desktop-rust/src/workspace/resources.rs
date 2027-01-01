@@ -1,25 +1,25 @@
-use super::commands::menu_for;
+use super::commands::{Command, menu_for};
 use super::*;
-use gpui_component::Icon;
 
 impl Workspace {
     pub(super) fn resource_card(
         &self,
         index: usize,
-        item: Item,
+        item: Arc<Item>,
         w: &Window,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let width = w.viewport_size().width;
-        let search = Matches::new(&self.query).for_width(width - px(157.));
+        // Outer gutters, row padding, icon, both gaps and the action grid.
+        let action_width = 2. * TOOL_SIZE + 4.;
+        let summary_width =
+            (width - px(20. + 14. + TOOL_SIZE + 10. + action_width + 10.)).max(px(1.));
+        let search = Matches::new(&self.query).for_width(summary_width);
         let available = item.enabled;
         let copied = self.just_copied(&item);
-        let copy = item.clone();
         let edit = item.clone();
         let owner = cx.weak_entity();
-        let popup_owner = owner.clone();
-        let more = item.clone();
         let details = self.content.read(cx).card_details(index, &item.id);
         let manual_template = details.is_some_and(|card| card.manual_template);
         let mut labels = Vec::new();
@@ -98,18 +98,9 @@ impl Workspace {
                 }
             });
 
-        let summary = if !search.contains(&title) && !search.contains(&summary) {
-            self.content
-                .read(cx)
-                .context(index)
-                .map(str::to_owned)
-                .unwrap_or(summary)
-        } else {
-            summary
-        };
+        let summary =
+            search.resource_summary(&title, summary, self.content.read(cx).context(index));
 
-        // Outer gutters, row padding, icon, gap and a small trailing inset.
-        let summary_width = (width - px(20. + 14. + TOOL_SIZE + 10. + 6.)).max(px(1.));
         // Measure fallback glyphs. Keep a late match intact for the search excerpt.
         let summary = if search.contains(&summary) {
             summary
@@ -117,51 +108,95 @@ impl Workspace {
             crate::panel::fitted_line(&summary, summary_width, 13., FontWeight::NORMAL, w)
         };
 
-        // Keep copy one click away. The same context menu is available from
-        // the visible ellipsis and a right click anywhere in the row.
-        let actions = row()
-            .flex_shrink_0()
-            .gap(px(4.))
-            .child(tile(
-                SharedString::from(format!("copy-{}", item.id)),
-                if copied {
-                    "check"
-                } else if manual_template {
-                    "text-cursor-input"
-                } else {
-                    "copy"
-                },
-                if copied {
-                    "已复制"
-                } else if manual_template {
-                    "填写模板"
-                } else if item.kind == "mcp" {
-                    "复制配置模板"
-                } else {
-                    "复制"
-                },
-                if copied { p.success } else { p.sub },
-                if copied { p.success_bg } else { p.surface },
-                p,
+        // Keep the original two-by-two actions in fixed slots. The
+        // contextual menu and Ctrl+K still expose the template alternatives.
+        let action = |id: &'static str, glyph, tip, tint, fill, command| {
+            let target = item.clone();
+            tile(
+                // Tooltip state follows the current verb, even under a stationary pointer.
+                SharedString::from(format!("{id}-{glyph}-{}", item.id)),
+                glyph,
+                tip,
+                tint,
+                fill,
+                p.resource_action(tint),
                 cx.listener(move |s, _, w, c| {
                     c.stop_propagation();
-                    s.write_item(&copy, w, Transfer::Copy, c);
+                    s.perform(command, Some((*target).clone()), w, c);
                 }),
-            ))
+            )
+            .rounded(px(8.))
+            .when(fill == p.field, |v| {
+                v.group_hover("resource-card", move |v| v.bg(rgb(p.surface)))
+            })
+        };
+        let status = action(
+            "resource-status",
+            if available { "check" } else { "pause" },
+            if available { "停用" } else { "启用" },
+            if available { p.success } else { p.dim },
+            if available { p.success_bg } else { p.field },
+            Command::Toggle,
+        );
+        let copy = action(
+            "copy",
+            if copied {
+                "copy-check"
+            } else if manual_template {
+                "text-cursor-input"
+            } else {
+                "copy"
+            },
+            if copied {
+                "已复制"
+            } else if manual_template {
+                "填写模板"
+            } else if item.kind == "mcp" {
+                "复制配置模板"
+            } else {
+                "复制"
+            },
+            if copied { p.success } else { p.sub },
+            if copied { p.success_bg } else { p.field },
+            if manual_template {
+                Command::UsePrompt
+            } else {
+                Command::Copy
+            },
+        );
+        let actions = column()
+            .flex_shrink_0()
+            .w(px(action_width))
+            .gap(px(4.))
+            .child(row().gap(px(4.)).child(status).child(copy))
             .child(
-                compact_menu(SharedString::from(format!("options-{}", item.id)), p)
-                    .w(px(TOOL_SIZE))
-                    .dropdown_caret(false)
-                    .icon(Icon::default().path(symbol_path("details")))
-                    .dropdown_menu_with_anchor(Corner::TopRight, move |m, _, c| {
-                        menu_for(m, &more, &popup_owner, c)
-                    }),
+                row()
+                    .gap(px(4.))
+                    .child(action(
+                        "resource-edit",
+                        "edit",
+                        "编辑",
+                        p.sub,
+                        p.field,
+                        Command::Edit,
+                    ))
+                    .child(action(
+                        "resource-delete",
+                        "delete",
+                        "删除",
+                        p.danger,
+                        p.field,
+                        Command::Delete,
+                    )),
             );
-        let selected = self.selected.as_ref() == Some(&item.id)
-            && (self.control_down || self.keyboard_selection || !self.query.trim().is_empty());
+        let selected = self.is_selected(&item)
+            && (self.history_keys.rows()
+                || self.keyboard_selection
+                || !self.query.trim().is_empty());
         let labels = labels.join("  ·  ");
         row()
             .id(SharedString::from(format!("resource-{}", item.id)))
+            .group("resource-card")
             .w_full()
             .h(px(88.))
             .pl(px(8.))
@@ -185,48 +220,39 @@ impl Workspace {
                     .flex_1()
                     .gap(px(2.))
                     .child(
-                        row()
-                            .w_full()
-                            .gap(px(6.))
-                            .child(
-                                row()
-                                    .id(SharedString::from(format!("edit-{}", item.id)))
-                                    .min_w_0()
-                                    .flex_1()
-                                    .h(px(28.))
-                                    .gap(px(6.))
-                                    .cursor_pointer()
-                                    .tooltip(|w, c| {
-                                        gpui_component::tooltip::Tooltip::element(|_, _| {
-                                            crate::locale::ui("编辑")
-                                        })
-                                        .build(w, c)
+                        row().w_full().gap(px(6.)).child(
+                            row()
+                                .id(SharedString::from(format!("edit-{}", item.id)))
+                                .min_w_0()
+                                .flex_1()
+                                .h(px(28.))
+                                .gap(px(6.))
+                                .cursor_pointer()
+                                .tooltip(|w, c| {
+                                    gpui_component::tooltip::Tooltip::element(|_, _| {
+                                        crate::locale::ui("编辑")
                                     })
-                                    .on_click(cx.listener(move |s, _, w, c| {
-                                        s.present(Page::Edit(edit.clone()), w, c)
-                                    }))
-                                    .child(
-                                        search
-                                            .line(
-                                                title,
-                                                14.,
-                                                if available { p.ink } else { p.sub },
-                                                p,
-                                            )
-                                            .min_w_0()
-                                            .line_clamp(1)
-                                            .text_ellipsis()
-                                            .font_weight(FontWeight::NORMAL),
-                                    )
-                                    .when(!available, |r| {
-                                        r.child(div().flex_shrink_0().child(tag(
-                                            "已停用",
-                                            p.sub,
-                                            p.field,
-                                        )))
-                                    }),
-                            )
-                            .child(actions),
+                                    .build(w, c)
+                                })
+                                .on_click(cx.listener(move |s, _, w, c| {
+                                    s.perform(Command::Edit, Some((*edit).clone()), w, c)
+                                }))
+                                .child(
+                                    search
+                                        .line(title, 14., if available { p.ink } else { p.sub }, p)
+                                        .min_w_0()
+                                        .line_clamp(1)
+                                        .text_ellipsis()
+                                        .font_weight(FontWeight::NORMAL),
+                                )
+                                .when(!available, |r| {
+                                    r.child(div().flex_shrink_0().child(tag(
+                                        "已停用",
+                                        p.sub,
+                                        p.divider,
+                                    )))
+                                }),
+                        ),
                     )
                     .child(
                         search
@@ -257,6 +283,7 @@ impl Workspace {
                             }),
                     ),
             )
+            .child(actions)
             .context_menu(move |m, _, c| menu_for(m, &item, &owner, c))
             .into_any_element()
     }

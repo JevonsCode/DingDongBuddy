@@ -231,7 +231,10 @@ impl DeviceScreen {
             ))
             .child(info);
         if let Some(item) = &self.purpose {
-            if peer.connected && !(peer.computer && item.kind == "sensitive") {
+            if self.model.read(cx).modules.clipboard
+                && peer.connected
+                && !(peer.computer && item.kind == "sensitive")
+            {
                 let section = item.section;
                 let item = item.id.clone();
                 bar = bar.child(button(
@@ -330,19 +333,21 @@ impl DeviceScreen {
             ));
         }
         let key = id.clone();
-        let auto = peer.auto;
-        card = card.child(form_row(
-            p,
-            "自动发送剪贴板",
-            true,
-            switch_control(
-                SharedString::from(format!("device-auto-{id}")),
-                auto,
+        if self.model.read(cx).modules.clipboard {
+            let auto = peer.auto;
+            card = card.child(form_row(
                 p,
-                cx.listener(move |s, _, _, c| s.send(Command::Auto(key.clone(), !auto), c)),
-            ),
-        ));
-        if !peer.computer && !self.model.read(cx).clipboard_only {
+                "自动发送剪贴板",
+                true,
+                switch_control(
+                    SharedString::from(format!("device-auto-{id}")),
+                    auto,
+                    p,
+                    cx.listener(move |s, _, _, c| s.send(Command::Auto(key.clone(), !auto), c)),
+                ),
+            ));
+        }
+        if !peer.computer && self.model.read(cx).modules.notifications {
             let key = id.clone();
             let on = peer.agent_sharing;
             card = card.child(form_row(
@@ -360,7 +365,7 @@ impl DeviceScreen {
             ));
         }
         let mut actions = row().flex_wrap().gap(px(8.)).px(px(16.)).py(px(12.));
-        if peer.connected {
+        if peer.connected && self.model.read(cx).modules.clipboard {
             let key = id.clone();
             actions = actions.child(button(
                 SharedString::from(format!("choose-file-{id}")),
@@ -513,8 +518,16 @@ impl DeviceScreen {
 impl Render for DeviceScreen {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.appearance.colors(w);
-        let state = self.model.read(cx).current.clone();
-        let qr = self.model.read(cx).qr.clone();
+        let model = self.model.read(cx);
+        let modules = model.modules;
+        let phone = allows_peer(modules, false);
+        let computer = allows_peer(modules, true);
+        let mut state = model.current.clone();
+        state
+            .peers
+            .retain(|peer| allows_peer(modules, peer.computer));
+        state.transfers.retain(|transfer| transfer.visible(modules));
+        let qr = model.qr.clone();
         let mut frame = column().size_full();
         let mut page = column()
             .id("device-content")
@@ -525,7 +538,10 @@ impl Render for DeviceScreen {
             .px(px(18.))
             .pb(px(18.))
             .gap(px(12.));
-        let title = if self.history {
+        // Ordinary files land in clipboard history, bundles in the library.
+        // With notifications alone there are no transfer actions.
+        let history_available = modules.clipboard || modules.library;
+        let title = if self.history && history_available {
             "文件传输记录"
         } else {
             "设备"
@@ -562,7 +578,7 @@ impl Render for DeviceScreen {
             frame = frame.child(
                 crate::panel::secondary_header(
                     title,
-                    history,
+                    row().when(history_available, |v| v.child(history)),
                     p,
                     cx.listener(|_, _, _, c| c.emit(DialogRequest::Close)),
                 )
@@ -571,7 +587,7 @@ impl Render for DeviceScreen {
                 .mb(px(2.)),
             );
         }
-        if self.history {
+        if self.history && history_available {
             if state.transfers.is_empty() {
                 return frame.child(
                     page.child(
@@ -636,6 +652,9 @@ impl Render for DeviceScreen {
             return frame.child(scroll_region(&self.scroll, page));
         }
         if let Some(item) = &self.purpose {
+            if !modules.clipboard {
+                return frame.child(page);
+            }
             let hidden = item.kind == "sensitive";
             let title = if hidden {
                 crate::locale::ui("敏感内容已隐藏").to_owned()
@@ -752,8 +771,8 @@ impl Render for DeviceScreen {
                     )),
             );
         }
-        if self.purpose.is_none() {
-            if let Some(link) = state.pairing {
+        if self.purpose.is_none() && (phone || computer) {
+            if phone && let Some(link) = state.pairing {
                 let stacked = w.viewport_size().width < px(530.);
                 let instructions = column()
                     .gap(px(10.))
@@ -769,15 +788,19 @@ impl Render for DeviceScreen {
                             .flex_wrap()
                             .when(stacked, |v| v.justify_center())
                             .gap(px(8.))
-                            .child(button(
-                                "pair-copy",
-                                "复制配对链接",
-                                false,
-                                p,
-                                move |_, _, c| {
-                                    c.write_to_clipboard(ClipboardItem::new_string(link.clone()))
-                                },
-                            ))
+                            .when(modules.clipboard, |v| {
+                                v.child(button(
+                                    "pair-copy",
+                                    "复制配对链接",
+                                    false,
+                                    p,
+                                    move |_, _, c| {
+                                        c.write_to_clipboard(ClipboardItem::new_string(
+                                            link.clone(),
+                                        ))
+                                    },
+                                ))
+                            })
                             .child(choice(
                                 "pair-cancel",
                                 "取消配对",
@@ -802,7 +825,7 @@ impl Render for DeviceScreen {
                         })
                         .child(instructions),
                 );
-            } else if let Some((addr, code)) = &self.computer_form {
+            } else if computer && let Some((addr, code)) = &self.computer_form {
                 let mut form =
                     form_card(p)
                         .gap(px(10.))
@@ -912,36 +935,41 @@ impl Render for DeviceScreen {
                         .flex_none()
                         .gap(px(12.))
                         .when(narrow, |v| v.flex_col().items_start())
-                        .child(
-                            pairing_option(
-                                "pair-phone",
-                                "phone",
-                                "配对手机",
-                                "用手机扫描二维码",
-                                p,
-                                cx.listener(|s, _, _, c| s.send(Command::Pair, c)),
+                        .when(phone, |v| {
+                            v.child(
+                                pairing_option(
+                                    "pair-phone",
+                                    "phone",
+                                    "配对手机",
+                                    "用手机扫描二维码",
+                                    p,
+                                    cx.listener(|s, _, _, c| s.send(Command::Pair, c)),
+                                )
+                                .when(narrow, |v| v.w_full().flex_none()),
                             )
-                            .when(narrow, |v| v.w_full().flex_none()),
-                        )
-                        .child(
-                            pairing_option(
-                                "pair-computer",
-                                "monitor",
-                                "配对电脑",
-                                "使用六位配对码",
-                                p,
-                                cx.listener(|s, _, w, c| {
-                                    let addr = c
-                                        .new(|c| InputState::new(w, c).placeholder("192.168.1.20"));
-                                    let code =
-                                        c.new(|c| InputState::new(w, c).placeholder("000000"));
-                                    s.computer_form = Some((addr, code));
-                                    s.send(Command::ComputerPair, c);
-                                    c.notify();
-                                }),
+                        })
+                        .when(computer, |v| {
+                            v.child(
+                                pairing_option(
+                                    "pair-computer",
+                                    "monitor",
+                                    "配对电脑",
+                                    "使用六位配对码",
+                                    p,
+                                    cx.listener(|s, _, w, c| {
+                                        let addr = c.new(|c| {
+                                            InputState::new(w, c).placeholder("192.168.1.20")
+                                        });
+                                        let code =
+                                            c.new(|c| InputState::new(w, c).placeholder("000000"));
+                                        s.computer_form = Some((addr, code));
+                                        s.send(Command::ComputerPair, c);
+                                        c.notify();
+                                    }),
+                                )
+                                .when(narrow, |v| v.w_full().flex_none()),
                             )
-                            .when(narrow, |v| v.w_full().flex_none()),
-                        ),
+                        }),
                 );
             }
         }

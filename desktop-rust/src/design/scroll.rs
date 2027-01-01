@@ -16,6 +16,42 @@ pub(crate) fn scroll_region(
         .vertical_scrollbar(handle)
 }
 
+/// Reserve a fixed extent along the parent's flex axis. GPUI's flex_none
+/// preserves the zero basis from flex_1 even when a width or height is set.
+pub(crate) fn fixed_scroll_region(
+    handle: &(impl ScrollbarHandle + Clone),
+    content: impl IntoElement,
+    extent: Pixels,
+) -> Div {
+    scroll_region(handle, content)
+        .min_w_0()
+        .flex_basis(extent)
+        .flex_none()
+}
+
+/// Edge scrolling shared by local reorder handles. Only scroll the list
+/// that owns the drag and keep both the top and bottom offsets clamped.
+pub(crate) fn scroll_drag_edge(scroll: &ScrollHandle, pos: Point<Pixels>) -> bool {
+    let bounds = scroll.bounds();
+    if !bounds.contains(&pos) {
+        return false;
+    }
+    let dy = if pos.y < bounds.top() + px(32.) {
+        px(10.)
+    } else if pos.y > bounds.bottom() - px(32.) {
+        px(-10.)
+    } else {
+        return false;
+    };
+    let offset = scroll.offset();
+    let y = (offset.y + dy).clamp(-scroll.max_offset().height, px(0.));
+    if y == offset.y {
+        return false;
+    }
+    scroll.set_offset(point(offset.x, y));
+    true
+}
+
 /// Call only after letting the active field / menu handle navigation.
 pub(crate) fn scroll_page(handle: &ScrollHandle, event: &KeyDownEvent) -> bool {
     let old = handle.offset();

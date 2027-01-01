@@ -53,6 +53,9 @@ pub(super) fn patch(store: &Store, id: &str, v: &Value) -> Result<Reply> {
     }
     let tx = write_tx(store)?;
     let a = Access::read(&tx)?;
+    if a.disabled {
+        return Ok(disabled());
+    }
     let Some(rid) = find_record(&tx, id, true)? else {
         return Ok(err(404, "Clipboard record not found"));
     };
@@ -130,7 +133,7 @@ pub(super) fn promote(store: &Store, id: &str, v: &Value) -> Result<Reply> {
     let tx = write_tx(store)?;
     let mut a = Access::read(&tx)?;
     if !a.allowed {
-        return Ok(forbidden(a.only));
+        return Ok(a.denied());
     }
     let Some(rid) = find_record(&tx, id, false)? else {
         return Ok(err(404, "Clipboard record not found"));
@@ -177,7 +180,7 @@ pub(super) fn collect(store: &Store, v: &Value) -> Result<Reply> {
     let tx = write_tx(store)?;
     let mut a = Access::read(&tx)?;
     if !a.allowed {
-        return Ok(forbidden(a.only));
+        return Ok(a.denied());
     }
     let Ok(f) = serde_json::from_value::<ResourceFields>(v.clone()) else {
         return Ok(err(400, "Invalid clipboard collection JSON body"));

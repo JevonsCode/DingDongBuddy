@@ -1,5 +1,36 @@
 use super::*;
 impl ResourceManager {
+    pub(super) fn delete_confirmed(&mut self, review: Removal, cx: &mut Context<Self>) {
+        if self.batch_removing {
+            return;
+        }
+        self.batch_removing = true;
+        self.count_epoch = self.count_epoch.wrapping_add(1);
+        self.notice.clear();
+        cx.notify();
+        let dir = self.store.dir.clone();
+        let job = cx
+            .background_executor()
+            .spawn(async move { review.execute(&dir) });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |s, c| {
+                s.batch_removing = false;
+                match result {
+                    Ok(()) => s.marked.clear(),
+                    Err(e) => s.notice = e.to_string(),
+                }
+                s.refresh(c);
+                let _ = s.owner.update(c, |owner, c| {
+                    owner.reload(c);
+                    owner.refresh_manager_receipts(c);
+                });
+                c.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn review_removal(&mut self, cx: &mut Context<Self>) {
         let dir = self.store.dir.clone();
         let ids = self.marked.ordered();
@@ -11,7 +42,9 @@ impl ResourceManager {
                 .await;
             let _ = this.update(cx, |s, c| {
                 if s.count_epoch != epoch
+                    || !s.on_library_list()
                     || s.confirm_delete.is_some()
+                    || s.batch_removing
                     || s.destination != Destination::Resources
                     || s.editor.is_some()
                     || s.selected.is_some()
@@ -76,7 +109,11 @@ impl ResourceManager {
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
-                if s.count_epoch != epoch || s.confirm_delete.is_some() {
+                if s.count_epoch != epoch
+                    || !s.on_library_list()
+                    || s.confirm_delete.is_some()
+                    || s.batch_removing
+                {
                     return;
                 }
                 match result {
@@ -93,6 +130,29 @@ impl ResourceManager {
     }
 
     pub(super) fn flip_enabled(&mut self, item: &Item, cx: &mut Context<Self>) {
+        if item.kind == "skill" {
+            let item = item.clone();
+            let dir = self.store.dir.clone();
+            self.notice.clear();
+            let job = cx
+                .background_executor()
+                .spawn(async move { crate::bridge::library_api::toggle_skill(&dir, &item) });
+            cx.spawn(async move |this, cx| {
+                let result = job.await;
+                let _ = this.update(cx, |s, c| {
+                    if let Err(error) = result {
+                        s.notice = error.to_string();
+                    }
+                    s.refresh(c);
+                    let _ = s.owner.update(c, |o, c| {
+                        o.refresh_manager_receipts(c);
+                        o.reload(c);
+                    });
+                });
+            })
+            .detach();
+            return;
+        }
         match self.store.flip(Section::Library, &item.id) {
             Ok(()) => {
                 self.refresh(cx);

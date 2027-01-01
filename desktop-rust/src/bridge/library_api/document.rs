@@ -74,6 +74,16 @@ pub(crate) fn api(doc: &Value, full: bool) -> Value {
     }
     out
 }
+pub(crate) fn with_usage(db: &Connection, doc: &Value, full: bool) -> Result<Value> {
+    let mut item = api(doc, full);
+    if let Some(id) = doc["id"].as_str()
+        && let Some(stats) = crate::store::usage::one(db, id)?
+    {
+        stats.apply(&mut item);
+    }
+    Ok(item)
+}
+
 pub(crate) fn insert_resource(db: &Connection, doc: &Value) -> Result<Value> {
     write(db, doc, true)?;
     Ok(api(doc, true))
@@ -83,6 +93,12 @@ pub(crate) fn replace_resource(db: &Connection, doc: &Value) -> Result<()> {
 }
 fn write(db: &Connection, input: &Value, create: bool) -> Result<()> {
     use crate::store::{prompts, refresh_search, resources};
+    if db.is_autocommit() && input["type"] == "skill" {
+        let tx =
+            rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+        write(&tx, input, create)?;
+        return Ok(tx.commit()?);
+    }
     let mut doc = input
         .as_object()
         .context("Resource must be a JSON object")?
@@ -127,6 +143,13 @@ fn write(db: &Connection, input: &Value, create: bool) -> Result<()> {
     } else {
         None
     };
+    let version_text =
+        kind == "skill" && input["skillPackageDigest"].is_null() && input["packagePath"].is_null();
+    let previous = if version_text && !create {
+        crate::skill_store::text::before(db, id)?
+    } else {
+        None
+    };
     let sql = if create {
         "INSERT INTO items(section,id,kind,title,body,groups,source,updated,pinned,enabled,copies) VALUES('library',?1,?2,?3,?4,?5,?6,?7,?8,?9,1)"
     } else {
@@ -156,6 +179,9 @@ fn write(db: &Connection, input: &Value, create: bool) -> Result<()> {
         }
     } else {
         db.execute("DELETE FROM prompt_versions WHERE id=?1", [id])?;
+    }
+    if version_text {
+        crate::skill_store::text::record(db, id, previous, title, body, stamp)?;
     }
     resources::project(db, id)?;
     refresh_search(db)

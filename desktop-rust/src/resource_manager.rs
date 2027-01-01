@@ -1,12 +1,16 @@
 mod catalog;
+mod categories;
+use categories::{AfterLeave, ManageCategories};
 mod chrome;
 mod clipboard_page;
+pub(crate) use clipboard_page::ClipRecord;
 mod columns;
 mod commands;
 pub(crate) mod comparison;
 mod inventory;
 mod issues;
 pub(crate) use issues::{current_failure_count, initial_header_counts};
+mod modules;
 mod navigation;
 mod plugin_pages;
 #[cfg(test)]
@@ -17,8 +21,11 @@ pub(crate) use removal::Removal;
 mod screens;
 mod selection;
 mod title;
+mod toolbar;
+mod usage;
 pub(crate) mod widgets;
 use crate::activity_feed::ActivityFeed;
+use crate::clipboard_mode::Modules;
 use crate::panel::{EditorExit, EditorSignature, Panel};
 use crate::{
     design::*,
@@ -38,10 +45,10 @@ use gpui_component::{
 };
 pub(crate) use navigation::Destination;
 use selection::Marked;
-use std::collections::BTreeMap;
 use std::rc::Rc;
 #[derive(Default)]
 struct Info {
+    usage: Option<crate::store::usage::Usage>,
     source: Option<crate::library_folder::LinkedSource>,
     projects: Vec<String>,
     agents: Vec<String>,
@@ -74,6 +81,7 @@ pub struct ResourceManager {
     list_focus: FocusHandle,
     focus_list_on_render: bool,
     active_row: Option<usize>,
+    row_hints: widgets::RowHints,
     collapsed: bool,
     trail: title::Trail,
     scroll: UniformListScrollHandle,
@@ -96,18 +104,19 @@ pub struct ResourceManager {
     inbox_count: usize,
     count_epoch: u64,
     count_task: Option<Task<()>>,
-    facts: BTreeMap<String, (String, String)>,
     notice: String,
     pending_leave: Option<Destination>,
     pending_source: Option<crate::library_folder::LinkedSource>,
-    pending_create: bool,
+    after_leave: AfterLeave,
+    categories: Option<Entity<crate::clip_organizer::ClipOrganizer>>,
     pending_close: bool,
-    clipboard_only: bool,
+    modules: Modules,
     resync_mode: bool,
-    pending_clipboard_only: bool,
     confirm_delete: Option<Removal>,
+    batch_removing: bool,
     editor: Option<Entity<Panel>>,
     baseline: Option<EditorSignature>,
+    editor_saved: bool,
     activity: Option<Entity<ActivityFeed>>,
     tokens: Option<Entity<crate::manager_tokens::ManagerTokens>>,
     companion: Option<Entity<crate::manager_companion::ManagerCompanion>>,
@@ -127,6 +136,7 @@ pub struct ResourceManager {
     selection_view: Option<Entity<crate::selection_plugin::SelectionSettings>>,
     folder: Option<Entity<crate::library_folder::FolderView>>,
     transfer: Option<Entity<crate::resource_transfer::TransferView>>,
+    export_feedback: Option<(usize, Task<()>)>,
 }
 impl ResourceManager {
     pub fn new(
@@ -165,7 +175,7 @@ impl ResourceManager {
             },
         )
         .detach();
-        let list = cx.new(|_| PagedList::new(store.dir.clone(), Section::Library));
+        let list = cx.new(|_| PagedList::resource_manager(store.dir.clone()));
         let input =
             cx.new(|c| InputState::new(w, c).placeholder(crate::locale::ui("搜索名称或内容")));
         cx.subscribe(&input, |s, i, event: &InputEvent, c| {
@@ -193,6 +203,7 @@ impl ResourceManager {
             list_focus: cx.focus_handle(),
             focus_list_on_render: true,
             active_row: None,
+            row_hints: Default::default(),
             collapsed: false,
             trail: Default::default(),
             scroll: Default::default(),
@@ -205,7 +216,7 @@ impl ResourceManager {
             kind: ":configurable",
             search: String::new(),
             selected: None,
-            inbox_count: crate::resource_transfer::inbox::count(&store).unwrap_or_default(),
+            inbox_count: 0,
             store,
             info: Info::default(),
             facets: Facets::default(),
@@ -215,18 +226,19 @@ impl ResourceManager {
             matched_marks: None,
             count_epoch: 0,
             count_task: None,
-            facts: BTreeMap::new(),
             notice: String::new(),
             pending_leave: None,
             pending_source: None,
-            pending_create: false,
+            after_leave: AfterLeave::Navigate,
+            categories: None,
             pending_close: false,
-            clipboard_only: false,
+            modules: Modules::default(),
             resync_mode: false,
-            pending_clipboard_only: false,
             confirm_delete: None,
+            batch_removing: false,
             editor: None,
             baseline: None,
+            editor_saved: false,
             activity: None,
             tokens: None,
             companion: None,
@@ -246,6 +258,7 @@ impl ResourceManager {
             selection_view: None,
             folder: None,
             transfer: None,
+            export_feedback: None,
         };
         cx.observe_window_activation(w, |s, w, c| {
             if w.is_window_active() {
@@ -259,7 +272,7 @@ impl ResourceManager {
         })
         .detach();
         view.sync_mode(w, cx);
-        w.set_window_title(crate::locale::ui(if view.clipboard_only {
+        w.set_window_title(crate::locale::ui(if view.clipboard_only() {
             "剪贴板"
         } else {
             "DingDong · 资源管理"
@@ -274,12 +287,18 @@ impl ResourceManager {
         view
     }
     pub fn refresh_receipts(&mut self, cx: &mut Context<Self>) {
-        self.facts.clear();
-        if self.destination == Destination::Issues {
-            self.refresh_issues(cx);
+        if self.resync_required(cx) {
+            return;
         }
         if let Some(view) = &self.activity {
             view.update(cx, |s, c| s.refresh(c));
+        }
+        if !self.modules.library {
+            return;
+        }
+        self.list.update(cx, |list, _| list.invalidate_receipts());
+        if self.destination == Destination::Issues {
+            self.refresh_issues(cx);
         }
         self.select(self.selected.clone());
         if let Some((_, _, view)) = &self.mcp_detail {
@@ -294,6 +313,21 @@ impl ResourceManager {
         cx.notify();
     }
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.resync_required(cx) {
+            return;
+        }
+        if let Some(clip) = &self.clip {
+            clip.update(cx, |s, c| s.reload(false, c));
+            if let Some(editor) = &self.categories
+                && editor.read(cx).needs_rules(&clip.read(cx).rules)
+            {
+                editor.update(cx, |s, c| s.refresh_groups(c));
+            }
+        }
+        if !self.modules.library {
+            cx.notify();
+            return;
+        }
         if self.destination == Destination::Folder
             && let Some(view) = &self.folder
         {
@@ -303,13 +337,13 @@ impl ResourceManager {
         if let Some(view) = &self.transfer {
             view.update(cx, |v, c| v.reload_inbox(c));
         }
-        self.resync_mode = true;
-        self.facts.clear();
-        if let Some(clip) = &self.clip {
-            clip.update(cx, |s, c| s.reload(false, c));
-        }
+
         if self.facets.open {
             self.read_facets();
+        }
+        if let Some(item) = self.selected.as_ref() {
+            self.info.usage =
+                crate::store::usage::one(&self.store.db, &item.id).unwrap_or_default();
         }
         self.load(false, cx);
     }
@@ -334,6 +368,9 @@ impl ResourceManager {
         }
     }
     fn load(&mut self, typing: bool, cx: &mut Context<Self>) {
+        if !self.modules.library {
+            return;
+        }
         self.active_row = None;
         self.refresh_counts(cx);
         let filter = self.filters();
@@ -356,6 +393,7 @@ impl ResourceManager {
         if let Some(item) = &item {
             let result = (|| -> anyhow::Result<Info> {
                 Ok(Info {
+                    usage: crate::store::usage::one(&self.store.db, &item.id)?,
                     source: crate::library_folder::LinkedSource::find(&self.store, &item.id)
                         .unwrap_or_default(),
                     projects: self.store.resource_scopes(Some(&item.id), "project")?,
@@ -434,26 +472,33 @@ impl ResourceManager {
             .into_any_element()
     }
     fn local_card(&self, id: &str) -> rusqlite::Result<Item> {
-        self.store.db.query_row(
-            // The editor reads a fresh body separately. Never take a truncated
-            // card preview or a private MCP configuration into this handoff.
-            "SELECT id,kind,title,groups,source,updated,pinned,enabled,copies
+        Self::local_resource(&self.store, id, false).map(|(card, _)| card)
+    }
+    fn local_resource(store: &Store, id: &str, editor: bool) -> rusqlite::Result<(Item, String)> {
+        store.db.query_row(
+            // Read the committed revision in one snapshot. Only the editor
+            // receives a body, never the selected card or its MCP previews.
+            "SELECT id,kind,title,groups,source,updated,pinned,enabled,copies,
+             CASE WHEN ?2 THEN body ELSE '' END
              FROM items WHERE section='library' AND id=?1 AND kind<>'sensitive'",
-            [id],
+            rusqlite::params![id, editor],
             |r| {
-                Ok(Item {
-                    section: Section::Library,
-                    id: r.get(0)?,
-                    kind: r.get(1)?,
-                    title: r.get(2)?,
-                    body: String::new(),
-                    groups: serde_json::from_str(r.get_ref(3)?.as_str()?).unwrap_or_default(),
-                    source: r.get(4)?,
-                    updated: r.get(5)?,
-                    pinned: r.get(6)?,
-                    enabled: r.get(7)?,
-                    copies: r.get(8)?,
-                })
+                Ok((
+                    Item {
+                        section: Section::Library,
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        title: r.get(2)?,
+                        body: String::new(),
+                        groups: serde_json::from_str(r.get_ref(3)?.as_str()?).unwrap_or_default(),
+                        source: r.get(4)?,
+                        updated: r.get(5)?,
+                        pinned: r.get(6)?,
+                        enabled: r.get(7)?,
+                        copies: r.get(8)?,
+                    },
+                    r.get(9)?,
+                ))
             },
         )
     }
@@ -523,9 +568,6 @@ impl ResourceManager {
                                     crate::resource_transfer::TransferAction::ImportFile,
                                     c,
                                 );
-                                if let Some(view) = &s.transfer {
-                                    view.update(c, |view, c| view.choose_import_file(c));
-                                }
                             }),
                         ))
                         .child(button(
@@ -549,11 +591,12 @@ impl ResourceManager {
             cx.processor(move |s, range: std::ops::Range<usize>, _, c| {
                 s.list
                     .update(c, |v, c| v.ensure_visible(range.start, range.end, c));
+                let search = Matches::new(&s.search).for_width(cols.text_width);
                 range
                     .map(|index| {
-                        let item = s.list.read(c).get(index).cloned();
+                        let item = s.list.read(c).get_shared(index);
                         match item {
-                            Some(item) => s.record(index, item, cols, p, c),
+                            Some(item) => s.record(index, item, cols, &search, p, c),
                             None => div().w_full().h(px(widgets::ROW_HEIGHT)).into_any_element(),
                         }
                     })
@@ -758,13 +801,17 @@ impl ResourceManager {
                 let key = item.as_ref().map(|i| i.id.clone()).unwrap_or_default();
                 if self.skill_key.as_ref() != Some(&key) {
                     self.skill_key = Some(key);
-                    self.skill_view.update(cx, |s, c| s.select(item, c));
+                    let dirty = self
+                        .editor
+                        .as_ref()
+                        .is_some_and(|p| p.read(cx).editor_signature(cx) != self.baseline);
+                    self.skill_view.update(cx, |s, c| s.select(item, dirty, c));
                 }
                 self.skill_view.clone().into_any_element()
             }
             None => {
                 if self.skill_key.take().is_some() {
-                    self.skill_view.update(cx, |s, c| s.select(None, c));
+                    self.skill_view.update(cx, |s, c| s.select(None, false, c));
                 }
                 if let Some((_, _, view)) = &self.mcp_detail {
                     view.clone().into_any_element()
@@ -774,59 +821,14 @@ impl ResourceManager {
             }
         }
     }
-    fn row_facts(&mut self, item: &Item) -> (String, String) {
-        if let Some(cached) = self.facts.get(&item.id) {
-            return cached.clone();
-        }
-        let data = catalog::get_facts(&self.store.db, &item.id, &item.kind)
-            .unwrap_or_else(|_| ("—".into(), "—".into()));
-        if self.facts.len() >= 160 {
-            self.facts.clear();
-        }
-        self.facts.insert(item.id.clone(), data.clone());
-        data
-    }
-    fn sync_mode(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        let enabled = crate::clipboard_mode::enabled(&self.store);
-        if self.clipboard_only == enabled || self.pending_clipboard_only {
-            return;
-        }
-        if enabled && self.dirty(c) {
-            self.pending_clipboard_only = true;
-            self.pending_leave = Some(Destination::Clipboard);
-            c.notify();
-            return;
-        }
-        self.apply_mode(enabled, w, c);
-    }
-    fn apply_mode(&mut self, enabled: bool, w: &mut Window, c: &mut Context<Self>) {
-        self.clipboard_only = enabled;
-        self.trail = Default::default();
-        self.pending_clipboard_only = false;
-        if let Some(clip) = &self.clip {
-            clip.update(c, |v, c| v.reload(false, c));
-        }
-        if enabled {
-            self.tokens = None;
-            self.companion = None;
-            self.agents = None;
-            self.activity = None;
-            self.navigate(Destination::Clipboard, w, c);
-        } else {
-            self.refresh(c);
-        }
-        w.set_window_title(crate::locale::ui(if enabled {
-            "剪贴板"
-        } else {
-            "DingDong · 资源管理"
-        }));
-        c.notify();
-    }
+
     fn page_content(&self, e: &KeyDownEvent, w: &mut Window, c: &mut App) -> bool {
-        if !matches!(
-            e.keystroke.key.as_str(),
-            "pageup" | "pagedown" | "home" | "end"
-        ) || e.keystroke.modifiers.modified()
+        if !self.screen_available(self.modules)
+            || !matches!(
+                e.keystroke.key.as_str(),
+                "pageup" | "pagedown" | "home" | "end"
+            )
+            || e.keystroke.modifiers.modified()
             || self.pending_leave.is_some()
             || self.pending_close
             || self.confirm_delete.is_some()
@@ -838,6 +840,7 @@ impl ResourceManager {
             return false;
         }
         match self.destination {
+            Destination::Resources if self.show_inventory => scroll_page(&self.inventory_scroll, e),
             Destination::Resources if self.skill_package || self.new_skill => {
                 self.skill_view.read(c).paging(e)
             }
@@ -882,6 +885,22 @@ impl ResourceManager {
     }
 
     pub(crate) fn handle_escape(&mut self, c: &mut Context<Self>) -> bool {
+        if self.removing(c) {
+            return true;
+        }
+        if !self.screen_available(self.modules)
+            && self.pending_leave.is_none()
+            && !self.pending_close
+        {
+            return true;
+        }
+        if self.skill_package
+            && self
+                .skill_view
+                .update(c, |s, c| s.cancel_history_restore(c))
+        {
+            return true;
+        }
         if self.destination == Destination::Folder
             && self
                 .folder
@@ -903,9 +922,9 @@ impl ResourceManager {
             self.trail.cancel();
             self.pending_leave = None;
             self.pending_source = None;
-            self.pending_create = false;
+            self.after_leave = AfterLeave::Navigate;
             self.pending_close = false;
-            self.pending_clipboard_only = false;
+
             self.confirm_delete = None;
         } else if self.destination == Destination::Companion {
             if self.dirty(c) {
@@ -918,6 +937,7 @@ impl ResourceManager {
             }
         } else if self.transfer.is_some() {
             self.transfer = None;
+            self.focus_list_on_render = true;
         } else if self.plugin.is_some() && self.destination == Destination::Plugins {
             if self
                 .selection_view
@@ -968,12 +988,21 @@ impl ResourceManager {
         c.notify();
         true
     }
-    fn dirty(&self, cx: &App) -> bool {
-        (self.destination == Destination::Plugins
-            && self
-                .selection_view
+    fn removing(&self, cx: &App) -> bool {
+        self.batch_removing
+            || self
+                .editor
                 .as_ref()
-                .is_some_and(|v| v.read(cx).changed(cx)))
+                .is_some_and(|view| view.read(cx).removing)
+    }
+
+    fn dirty(&self, cx: &App) -> bool {
+        self.category_draft(cx)
+            || (self.destination == Destination::Plugins
+                && self
+                    .selection_view
+                    .as_ref()
+                    .is_some_and(|v| v.read(cx).changed(cx)))
             || (self.destination == Destination::Companion
                 && self
                     .companion
@@ -989,6 +1018,7 @@ impl ResourceManager {
         self.skill_package = false;
         self.editor = None;
         self.baseline = None;
+        self.editor_saved = false;
         self.new_skill = false;
         self.skill_key = None;
         self.mcp_detail = None;
@@ -996,7 +1026,14 @@ impl ResourceManager {
         self.show_inventory = false;
     }
     fn back(&mut self, cx: &mut Context<Self>) {
+        if self.removing(cx) {
+            return;
+        }
         if self.skill_package {
+            if self.skill_view.read(cx).is_text() {
+                self.skill_key = None;
+            }
+            self.skill_view.update(cx, |s, c| s.close_history(c));
             self.skill_package = false;
             cx.notify();
             return;
@@ -1014,9 +1051,8 @@ impl Render for ResourceManager {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let language = crate::locale::language_code();
         if self.language != language {
-            self.facts.clear();
             self.language = language;
-            w.set_window_title(crate::locale::ui(if self.clipboard_only {
+            w.set_window_title(crate::locale::ui(if self.clipboard_only() {
                 "剪贴板"
             } else {
                 "DingDong · 资源管理"
@@ -1029,8 +1065,11 @@ impl Render for ResourceManager {
             self.sync_mode(w, cx);
         }
         let p = self.appearance.colors(w);
-        let confirming =
-            self.pending_leave.is_some() || self.pending_close || self.confirm_delete.is_some();
+        let removing = self.removing(cx);
+        let confirming = removing
+            || self.pending_leave.is_some()
+            || self.pending_close
+            || self.confirm_delete.is_some();
         if confirming && self.confirmation_focus.is_none() {
             self.confirmation_focus = Some(
                 w.focused_input(cx)
@@ -1042,13 +1081,19 @@ impl Render for ResourceManager {
         } else if !confirming && let Some(previous) = self.confirmation_focus.take() {
             w.focus(&previous);
         }
-        let content = if confirming {
+        let content = if removing {
+            widgets::removing(p)
+        } else if confirming {
             self.confirmation(p, cx)
+        } else if !self.screen_available(self.modules) {
+            self.paused_editor(p)
         } else {
             self.screen(w, cx)
         };
         column()
             .size_full()
+            .when(cfg!(windows), |v| v.w(w.viewport_size().width))
+            .relative()
             .min_h_0()
             .items_start()
             .bg(rgb(p.surface))
@@ -1062,7 +1107,7 @@ impl Render for ResourceManager {
                     && !mods.control
                     && !mods.platform
                     && matches!(key, "left" | "right")
-                    && !s.clipboard_only
+                    && !s.clipboard_only()
                     && !w
                         .focused_input(c)
                         .is_some_and(|field| field.focus_handle(c).is_focused(w))
@@ -1084,11 +1129,12 @@ impl Render for ResourceManager {
             .child(
                 row()
                     .w_full()
+                    .when(cfg!(windows), |v| v.w(w.viewport_size().width))
                     .min_h_0()
                     .flex_1()
                     .items_start()
                     .bg(rgb(p.bg))
-                    .when(!self.clipboard_only, |v| v.child(self.sidebar(w, p, cx)))
+                    .when(!self.clipboard_only(), |v| v.child(self.sidebar(w, p, cx)))
                     .child(
                         column()
                             .h_full()
@@ -1096,7 +1142,7 @@ impl Render for ResourceManager {
                             .min_h_0()
                             .flex_1()
                             .bg(rgb(p.surface))
-                            .when(cfg!(windows) && !self.clipboard_only, |v| {
+                            .when(cfg!(windows) && !self.clipboard_only(), |v| {
                                 v.rounded_tl(px(15.)).overflow_hidden()
                             })
                             .child(content)
@@ -1105,5 +1151,8 @@ impl Render for ResourceManager {
                             }),
                     ),
             )
+            .when(self.modules.clipboard && !confirming, |v| {
+                v.children(self.categories.clone())
+            })
     }
 }

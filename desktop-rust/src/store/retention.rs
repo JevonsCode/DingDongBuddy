@@ -21,13 +21,19 @@ impl Default for Retention {
 }
 
 impl Retention {
+    pub(crate) fn checked(items: Option<i64>, days: Option<i64>) -> Result<Self, &'static str> {
+        Ok(Self {
+            items: items
+                .filter(|n| (20..=5000).contains(n))
+                .ok_or("保留条数可设为 20 到 5000")?,
+            days: days
+                .filter(|n| (1..=730).contains(n))
+                .ok_or("保留天数可设为 1 到 730")?,
+        })
+    }
+
     pub fn validate(self) -> Result<Self> {
-        ensure!(
-            (20..=5000).contains(&self.items),
-            "保留条数可设为 20 到 5000"
-        );
-        ensure!((1..=730).contains(&self.days), "保留天数可设为 1 到 730");
-        Ok(self)
+        Self::checked(Some(self.items), Some(self.days)).map_err(anyhow::Error::msg)
     }
 
     pub(crate) fn read(db: &Connection) -> Result<Self> {
@@ -71,21 +77,50 @@ fn apply(tx: &Transaction<'_>, policy: Retention, now: i64) -> Result<usize> {
     Ok(expired + overflow)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Update {
+    Saved(usize),
+    Review(usize),
+}
+
 impl Store {
-    pub fn save_retention(&self, expected: Retention, policy: Retention) -> Result<usize> {
+    pub(crate) fn save_retention(
+        &self,
+        expected: Retention,
+        policy: Retention,
+        confirmed: Option<usize>,
+    ) -> Result<Update> {
         let policy = policy.validate()?;
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         ensure!(
             Retention::read(&tx)? == expected,
             "保留设置已更改，请重新打开设置"
         );
+        // Count inside the same write transaction as the eventual trim. An
+        // expired record is always in the oldest suffix, so the limits overlap.
+        let now = chrono::Utc::now().timestamp_millis();
+        let cutoff = now.saturating_sub(policy.days * 86_400_000);
+        let affected = usize::try_from(tx.query_row(
+            "SELECT max(count(*) FILTER (WHERE updated < ?1), count(*) - ?2)
+             FROM items WHERE section='clip' AND pinned=0",
+            params![cutoff, policy.items],
+            |r| r.get::<_, i64>(0),
+        )?)?;
+        if affected != 0 && confirmed != Some(affected) {
+            return Ok(Update::Review(affected));
+        }
         for (key, value) in [(ITEMS, policy.items), (DAYS, policy.days)] {
             tx.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 params![key,value.to_string()])?;
         }
-        let removed = apply(&tx, policy, chrono::Utc::now().timestamp_millis())?;
+        let removed = if affected == 0 {
+            0
+        } else {
+            apply(&tx, policy, now)?
+        };
+        ensure!(removed == affected, "保留设置已更改，请重新打开设置");
         tx.commit()?;
-        Ok(removed)
+        Ok(Update::Saved(removed))
     }
 }
 

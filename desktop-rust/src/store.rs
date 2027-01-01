@@ -4,11 +4,13 @@ pub(crate) mod activity_policy;
 pub(crate) mod attention;
 mod match_context;
 pub(crate) use activity_inbox::InboxOrder;
+pub(crate) mod clip_computers;
 pub(crate) mod clip_edit;
 pub(crate) mod clip_groups;
 pub(crate) mod clip_rules;
 pub(crate) mod clipboard_api;
 pub(crate) mod clipboard_edit;
+pub(crate) mod library_overview;
 pub(crate) mod phone_activity;
 mod phone_items;
 pub(crate) mod prompts;
@@ -18,8 +20,9 @@ pub(crate) mod reminders;
 pub(crate) mod resource_cards;
 pub(crate) mod resources;
 pub(crate) mod retention;
-pub(crate) mod tray;
 mod search;
+pub(crate) mod tray;
+pub(crate) mod usage;
 pub(crate) use search::refresh as refresh_search;
 pub use search::{Filters, IndexProgress, ListCursor};
 
@@ -151,17 +154,131 @@ pub struct Activity {
     pub request_preview: Option<(String, i64)>,
 }
 pub struct Store {
+    pub(crate) pending_runs: reminder_timing::pending::PendingRuns,
     pub(crate) created_here: bool,
     _text_index: Option<search::IndexWorker>,
     pub(crate) db: Connection,
     pub dir: PathBuf,
 }
+type Example<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+);
+const EXAMPLES: &[Example<'_>] = &[
+    (
+        "clip",
+        "handoff",
+        "text",
+        "周五的设计交付",
+        "交付前再看三处细节：深色外观的文字对比、键盘焦点，以及窄窗口里的操作按钮。",
+        "[\"设计\",\"项目\"]",
+        "DingDong",
+    ),
+    (
+        "clip",
+        "guidelines",
+        "url",
+        "Apple Human Interface Guidelines",
+        "https://developer.apple.com/design/human-interface-guidelines/",
+        "[\"设计\"]",
+        "浏览器",
+    ),
+    (
+        "clip",
+        "palette",
+        "json",
+        "界面配色",
+        "{\"surface\":\"#F8F9FA\",\"accent\":\"#32678A\"}",
+        "[\"设计\"]",
+        "编辑器",
+    ),
+    (
+        "clip",
+        "release",
+        "command",
+        "本地构建命令",
+        "cargo build --release",
+        "[\"开发\"]",
+        "终端",
+    ),
+    (
+        "library",
+        "review",
+        "prompt",
+        "界面交付检查",
+        "检查界面层级、明暗两种外观、键盘操作和窗口缩放。",
+        "[\"设计\"]",
+        "本地",
+    ),
+    (
+        "library",
+        "weekly",
+        "prompt",
+        "整理本周要点",
+        "把本周进展整理成完成事项、待决定事项和下一步。",
+        "[\"项目\"]",
+        "本地",
+    ),
+    (
+        "library",
+        "words",
+        "skill",
+        "产品文案校对",
+        "---\nname: product-copy-review\ndescription: 校对产品界面文案并提供精简写法。\n---\n\n阅读用户提供的界面文案，标出歧义并给出精简写法。",
+        "[\"本地\",\"写作\"]",
+        "本地",
+    ),
+];
+
 impl Store {
+    // The old importer also set preview1-seeded. Its presence alone does
+    // not mean that a library consists entirely of demonstration material.
+    pub(crate) fn only_demo(&self) -> Result<bool> {
+        if self.setting("preview1-seeded").as_deref() != Some("true") {
+            return Ok(false);
+        }
+        let snapshots = EXAMPLES.iter().filter(|row| row.0 == "clip").count();
+        let possible = self.db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM imported)
+             AND NOT EXISTS(SELECT 1 FROM activity)
+             AND (SELECT count(*) FROM (SELECT 1 FROM items LIMIT ?1+1))=?1",
+            [(EXAMPLES.len() + snapshots) as i64],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if !possible {
+            return Ok(false);
+        }
+        // The archive migration moves every example clip's groups to a
+        // separate snapshot. Verify both copies, including the random-id
+        // snapshot's origin, before treating the whole profile as a demo.
+        let mut exists = self.db.prepare(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE section=?1 AND id=?2 AND kind=?3 AND title=?4
+             AND body=?5 AND groups=CASE WHEN ?1='clip' THEN '[]' ELSE ?6 END
+             AND source=?7 AND pinned=0 AND copies=1 AND enabled=1)
+             AND (?1<>'clip' OR EXISTS(
+                SELECT 1 FROM items i JOIN item_meta m USING(section,id)
+                WHERE section='archive' AND m.origin=?2 AND kind=?3 AND title=?4 AND body=?5
+                AND groups=?6 AND source=?7 AND pinned=0 AND copies=1 AND enabled=1))",
+        )?;
+        for row in EXAMPLES {
+            if !exists.query_row(*row, |r| r.get::<_, bool>(0))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub fn open(dir: &Path, examples: bool) -> Result<Self> {
         Self::initialize(dir, examples, None)
     }
     pub fn open_desktop(dir: &Path, examples: bool, progress: &IndexProgress) -> Result<Self> {
         let mut store = Self::initialize(dir, examples, Some(progress))?;
+        clip_rules::restore_empty_on_launch(&store)?;
         store._text_index = search::IndexWorker::start(&store).unwrap_or_else(|error| {
             eprintln!("后台搜索索引未启动：{error}");
             None
@@ -193,9 +310,14 @@ impl Store {
             |c| Ok(Sha256::digest(c.get_raw(0).as_str()?.as_bytes()).to_vec()),
         )?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
-          CREATE TABLE IF NOT EXISTS items(section TEXT NOT NULL,id TEXT NOT NULL,kind TEXT NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL,groups TEXT NOT NULL,source TEXT NOT NULL,updated INTEGER NOT NULL,pinned INTEGER NOT NULL DEFAULT 0,enabled INTEGER NOT NULL DEFAULT 1,copies INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(section,id));
-          CREATE INDEX IF NOT EXISTS item_order ON items(section,pinned DESC,updated DESC);
+          BEGIN IMMEDIATE;
           CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+          INSERT OR IGNORE INTO settings(key,value)
+             SELECT 'library.bundled.pending','1'
+             WHERE NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='items');
+          CREATE TABLE IF NOT EXISTS items(section TEXT NOT NULL,id TEXT NOT NULL,kind TEXT NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL,groups TEXT NOT NULL,source TEXT NOT NULL,updated INTEGER NOT NULL,pinned INTEGER NOT NULL DEFAULT 0,enabled INTEGER NOT NULL DEFAULT 1,copies INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(section,id));
+          COMMIT;
+          CREATE INDEX IF NOT EXISTS item_order ON items(section,pinned DESC,updated DESC);
           CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,source TEXT NOT NULL,message TEXT NOT NULL,stamp INTEGER NOT NULL,seen INTEGER NOT NULL DEFAULT 0);")?;
         db.execute_batch("
           CREATE TABLE IF NOT EXISTS item_meta(
@@ -220,72 +342,7 @@ impl Store {
             )? == 1
             {
                 let now = Local::now().timestamp_millis();
-                let examples = [
-                    (
-                        "clip",
-                        "handoff",
-                        "text",
-                        "周五的设计交付",
-                        "交付前再看三处细节：深色外观的文字对比、键盘焦点，以及窄窗口里的操作按钮。",
-                        "[\"设计\",\"项目\"]",
-                        "DingDong",
-                    ),
-                    (
-                        "clip",
-                        "guidelines",
-                        "url",
-                        "Apple Human Interface Guidelines",
-                        "https://developer.apple.com/design/human-interface-guidelines/",
-                        "[\"设计\"]",
-                        "浏览器",
-                    ),
-                    (
-                        "clip",
-                        "palette",
-                        "json",
-                        "界面配色",
-                        "{\"surface\":\"#F8F9FA\",\"accent\":\"#32678A\"}",
-                        "[\"设计\"]",
-                        "编辑器",
-                    ),
-                    (
-                        "clip",
-                        "release",
-                        "command",
-                        "本地构建命令",
-                        "cargo build --release",
-                        "[\"开发\"]",
-                        "终端",
-                    ),
-                    (
-                        "library",
-                        "review",
-                        "prompt",
-                        "界面交付检查",
-                        "检查界面层级、明暗两种外观、键盘操作和窗口缩放。",
-                        "[\"设计\"]",
-                        "本地",
-                    ),
-                    (
-                        "library",
-                        "weekly",
-                        "prompt",
-                        "整理本周要点",
-                        "把本周进展整理成完成事项、待决定事项和下一步。",
-                        "[\"项目\"]",
-                        "本地",
-                    ),
-                    (
-                        "library",
-                        "words",
-                        "skill",
-                        "产品文案校对",
-                        "---\nname: product-copy-review\ndescription: 校对产品界面文案并提供精简写法。\n---\n\n阅读用户提供的界面文案，标出歧义并给出精简写法。",
-                        "[\"本地\",\"写作\"]",
-                        "本地",
-                    ),
-                ];
-                for (i, (group, id, kind, title, body, tags, source)) in examples.iter().enumerate()
+                for (i, (group, id, kind, title, body, tags, source)) in EXAMPLES.iter().enumerate()
                 {
                     tx.execute("INSERT INTO items(section,id,kind,title,body,groups,source,updated) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![group,id,kind,title,body,tags,source, now-i as i64*540000])?;
                 }
@@ -328,6 +385,7 @@ impl Store {
         resources::backfill(&mut db)?;
         Ok(Self {
             created_here: !had_profile,
+            pending_runs: Default::default(),
             _text_index: None,
             db,
             dir: dir.to_path_buf(),
@@ -349,6 +407,7 @@ impl Store {
         Self::register_clip_privacy(&db)?;
         Ok(Self {
             created_here: false,
+            pending_runs: Default::default(),
             _text_index: None,
             db,
             dir: dir.to_path_buf(),
@@ -374,6 +433,41 @@ impl Store {
             |r| r.get(0),
         )?)
     }
+    /// The list can outlive the row it represents. Check the version and privacy
+    /// classification in the same read that materializes the body.
+    pub(crate) fn card_body(&self, item: &Item) -> Result<String> {
+        self.db
+            .prepare_cached(
+                "SELECT body FROM items WHERE section=?1 AND id=?2 AND kind=?3 AND updated=?4",
+            )?
+            .query_row(
+                params![item.section.key(), item.id, item.kind, item.updated],
+                |row| row.get(0),
+            )
+            .optional()?
+            .context(crate::locale::ui("条目已变化，请重新选择"))
+    }
+
+    /// Protected rows can have file/image provenance even when their kind has
+    /// been replaced. Never hand those paths to the QR encoder.
+    pub(crate) fn protected_qr_text(
+        &self,
+        item: &Item,
+        max_bytes: usize,
+    ) -> Result<Option<String>> {
+        if item.kind != "sensitive" || item.section == Section::Library {
+            return Ok(None);
+        }
+        Ok(self.db.prepare_cached(
+            "SELECT body FROM items WHERE section=?1 AND id=?2 AND kind='sensitive' AND updated=?3
+             AND length(CAST(body AS BLOB))<=?4
+             AND NOT EXISTS(SELECT 1 FROM item_meta m, json_each(m.tags) t
+                 WHERE m.section=?1 AND m.id=?2 AND lower(t.value) IN ('file','file-url','image'))
+             AND NOT EXISTS(SELECT 1 FROM clipboard_formats f
+                 WHERE f.section=?1 AND f.id=?2 AND f.format IN ('CF_HDROP','PNG','CF_DIB','CF_DIBV5'))",
+        )?.query_row(params![item.section.key(), item.id, item.updated, i64::try_from(max_bytes)?], |r| r.get(0)).optional()?)
+    }
+
     pub fn editable_groups(&self, item: &Item) -> Result<Vec<String>> {
         if item.section == Section::Clipboard {
             let archived: Option<String> = self.db.query_row("SELECT i.groups FROM items i JOIN item_meta m USING(section,id) WHERE i.section='archive' AND m.origin=? ORDER BY i.updated DESC,i.id LIMIT 1", [&item.id], |r| r.get(0)).optional()?;
@@ -404,7 +498,17 @@ impl Store {
             "请选择剪贴板条目"
         );
         let groups = clip_groups::normalize_membership(tx, groups)?;
-        let encoded = serde_json::to_string(&groups)?;
+        self.assign_normalized_groups(tx, item, &groups)
+    }
+
+    pub(crate) fn assign_normalized_groups(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        item: &Item,
+        groups: &[String],
+    ) -> Result<()> {
+        anyhow::ensure!(item.section != Section::Library, "请选择剪贴板条目");
+        let encoded = serde_json::to_string(groups)?;
         if item.section == Section::Archive {
             if groups.is_empty() {
                 tx.execute(
@@ -418,7 +522,7 @@ impl Store {
                 )?;
             }
         } else {
-            let previous: Option<String> = tx.query_row("SELECT id FROM item_meta WHERE section='archive' AND origin=? ORDER BY id LIMIT 1", [&item.id], |r| r.get(0)).optional()?;
+            let previous: Option<String> = tx.query_row("SELECT i.id FROM items i JOIN item_meta m USING(section,id) WHERE i.section='archive' AND m.origin=? ORDER BY i.updated DESC,i.id LIMIT 1", [&item.id], |r| r.get(0)).optional()?;
             if let Some(id) = previous {
                 if groups.is_empty() {
                     tx.execute("DELETE FROM items WHERE section='archive' AND id=?", [&id])?;
@@ -476,6 +580,7 @@ impl Store {
         payload.kind = kind.into();
         self.capture_payload(&payload, source)
     }
+    #[cfg(any(test, not(windows)))]
     pub fn capture_payload(&self, payload: &crate::clipboard::Payload, source: &str) -> Result<()> {
         self.capture_if(payload, source, |_| Ok(true)).map(|_| ())
     }
@@ -510,7 +615,7 @@ impl Store {
             &self.db,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        if !allowed(&tx)? {
+        if !crate::clipboard_mode::Modules::read(&tx)?.clipboard || !allowed(&tx)? {
             return Ok(None);
         }
         let existing: Option<String> = if let Some(i) = &image_id {
@@ -614,10 +719,50 @@ impl Store {
             )
             .optional()?)
     }
-    pub fn picture(&self, item: &Item) -> Result<Option<Vec<u8>>> {
-        let pic=self.db.query_row("SELECT format,data FROM clipboard_formats WHERE section=?1 AND id=?2 AND format IN ('PNG','CF_DIB','CF_DIBV5') LIMIT 1", params![item.section.key(),item.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?))).optional()?;
-        pic.map(|(fmt, bytes)| crate::clipboard::image_preview(&fmt, &bytes, 1280))
-            .transpose()
+    fn picture_source(&self, item: &Item) -> Result<Option<(i64, String)>> {
+        if item.kind != "image" || item.section == Section::Library {
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT f.rowid,f.format FROM list_cards c JOIN clipboard_formats f USING(section,id)
+             WHERE c.section=?1 AND c.id=?2 AND c.kind='image' AND c.updated=?3
+             AND {} AND {} AND f.format IN ('PNG','CF_DIBV5','CF_DIB')
+             ORDER BY CASE f.format WHEN 'PNG' THEN 0 WHEN 'CF_DIBV5' THEN 1 ELSE 2 END LIMIT 1",
+            Self::CLIP_PROJECTION_READY,
+            Self::CURRENT_CLIP_CARD
+        );
+        Ok(self
+            .db
+            .prepare_cached(&sql)?
+            .query_row(params![item.section.key(), item.id, item.updated], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?)
+    }
+
+    pub fn picture(&self, item: &Item) -> Result<Option<image::DynamicImage>> {
+        let tx = self.db.unchecked_transaction()?;
+        let Some(source) = self.picture_source(item)? else {
+            return Ok(None);
+        };
+        let bytes = {
+            let blob = tx.blob_open(
+                rusqlite::MAIN_DB,
+                "clipboard_formats",
+                "data",
+                source.0,
+                true,
+            )?;
+            anyhow::ensure!(blob.len() <= 128 * 1024 * 1024, "图片尺寸过大");
+            let mut bytes = vec![0; blob.len()];
+            blob.read_at_exact(&mut bytes, 0)?;
+            bytes
+        };
+        // Don't pin the WAL during a large decode. Recheck the source after
+        // it finishes in case it was deleted or marked private in the meantime.
+        tx.commit()?;
+        let preview = crate::clipboard::decode_preview(&source.1, &bytes, 1280)?;
+        Ok((self.picture_source(item)?.as_ref() == Some(&source)).then_some(preview))
     }
     pub fn count(&self, section: Section) -> Result<i64> {
         Ok(self.db.query_row(
@@ -626,6 +771,7 @@ impl Store {
             |r| r.get(0),
         )?)
     }
+    #[cfg(test)]
     pub fn remove(&self, section: Section, id: &str) -> Result<()> {
         self.db.execute(
             "DELETE FROM items WHERE section=?1 AND id=?2",

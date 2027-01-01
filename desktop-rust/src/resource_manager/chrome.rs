@@ -1,5 +1,5 @@
 use super::*;
-use crate::locale::{message, ui};
+use crate::locale::message;
 use crate::resource_transfer::TransferAction;
 use widgets::{GUTTER, action, heading};
 
@@ -12,87 +12,6 @@ impl Facets {
 }
 
 impl ResourceManager {
-    fn actions(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let weak = cx.weak_entity();
-        let selected = self.marked.len() > 0;
-        let import = Button::new("manager-import")
-            .ghost()
-            .child(
-                row()
-                    .gap(px(6.))
-                    .child(label("导入与导出", 13., p.ink).font_weight(FontWeight::SEMIBOLD))
-                    .child(icon("chevron-down", p.sub, 15.)),
-            )
-            .dropdown_menu_with_anchor(Corner::TopRight, move |menu, _, _| {
-                let from_file = weak.clone();
-                let from_link = weak.clone();
-                let from_skill = weak.clone();
-                let history = weak.clone();
-                let export = weak.clone();
-                menu.item(
-                    PopupMenuItem::new(ui("导入 JSON 文件")).on_click(move |_, _, c| {
-                        let _ = from_file
-                            .update(c, |s, c| s.start_transfer(TransferAction::ImportFile, c));
-                    }),
-                )
-                .item(
-                    PopupMenuItem::new(ui("从链接导入")).on_click(move |_, _, c| {
-                        let _ = from_link
-                            .update(c, |s, c| s.start_transfer(TransferAction::ImportLink, c));
-                    }),
-                )
-                .item(
-                    PopupMenuItem::new(ui("导入 Skill")).on_click(move |_, _, c| {
-                        let _ = from_skill.update(c, |s, c| {
-                            s.new_skill = true;
-                            s.skill_key = None;
-                            c.notify();
-                        });
-                    }),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new(ui(if selected {
-                        "导出所选"
-                    } else {
-                        "导出 JSON"
-                    }))
-                    .on_click(move |_, _, c| {
-                        let _ = export
-                            .update(c, |s, c| s.start_transfer(TransferAction::Export(None), c));
-                    }),
-                )
-                .item(PopupMenuItem::new(ui("导入历史")).on_click(move |_, _, c| {
-                    let _ = history.update(c, |s, c| s.start_transfer(TransferAction::History, c));
-                }))
-            });
-        row()
-            .gap(px(6.))
-            .child(
-                action(
-                    "manager-inbox",
-                    "inbox",
-                    "收件箱",
-                    false,
-                    p,
-                    cx.listener(|s, _, _, c| s.start_transfer(TransferAction::Inbox, c)),
-                )
-                .when(self.inbox_count > 0, |v| {
-                    v.child(tag(self.inbox_count.to_string(), p.accent, p.selection))
-                }),
-            )
-            .child(import)
-            .child(action(
-                "manager-new",
-                "plus",
-                "新建资源",
-                true,
-                p,
-                cx.listener(|s, _, w, c| s.edit_resource(None, w, c)),
-            ))
-            .into_any_element()
-    }
-
     pub(super) fn reset_filters(&mut self, w: &mut Window, c: &mut Context<Self>) {
         self.kind = ":configurable";
         self.facets = Facets::default();
@@ -277,7 +196,7 @@ impl ResourceManager {
                 "导出所选",
                 false,
                 p,
-                cx.listener(|s, _, _, c| s.start_transfer(TransferAction::Export(None), c)),
+                cx.listener(|s, _, _, c| s.start_export(c)),
             ))
             .child(button(
                 "manager-selected-send",
@@ -374,14 +293,14 @@ impl ResourceManager {
             column()
                 .gap(px(10.))
                 .child(title)
-                .child(self.actions(p, cx))
+                .child(self.actions(width, p, cx))
                 .into_any_element()
         } else {
             row()
                 .gap(px(8.))
                 .justify_between()
                 .child(title)
-                .child(self.actions(p, cx))
+                .child(self.actions(width, p, cx))
                 .into_any_element()
         };
         column()
@@ -426,6 +345,32 @@ impl ResourceManager {
                     ),
             )
             .when(self.marked.len() > 0, |v| v.child(self.bulk_actions(p, cx)))
+            .relative()
+            .when_some(self.export_feedback.as_ref(), |v, (n, _)| {
+                v.child(
+                    row()
+                        .absolute()
+                        .left_0()
+                        .bottom(px(if self.marked.len() > 0 { 96. } else { 26. }))
+                        .w_full()
+                        .justify_center()
+                        .child(
+                            row()
+                                .rounded(px(10.))
+                                .px(px(14.))
+                                .py(px(8.))
+                                .gap(px(7.))
+                                .bg(rgb(p.success_bg))
+                                .shadow_sm()
+                                .child(icon("check", p.success, 16.))
+                                .child(label(
+                                    message("已导出 {n} 项资源", &[("n", &n.to_string())]),
+                                    13.,
+                                    p.success,
+                                )),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
@@ -518,8 +463,8 @@ impl ResourceManager {
                                     s.pending_leave = None;
                                     s.trail.cancel();
                                     s.pending_source = None;
-                                    s.pending_create = false;
-                                    s.pending_clipboard_only = false;
+                                    s.after_leave = AfterLeave::Navigate;
+
                                     c.notify();
                                 }),
                             ))
@@ -530,14 +475,7 @@ impl ResourceManager {
                                 p.destructive(),
                                 cx.listener(|s, _, w, c| {
                                     if let Some(review) = s.confirm_delete.take() {
-                                        match catalog::remove_selected(&s.store, &review) {
-                                            Ok(_) => {
-                                                s.marked.clear();
-                                                s.refresh(c);
-                                                let _ = s.owner.update(c, |o, c| o.reload(c));
-                                            }
-                                            Err(e) => s.notice = e.to_string(),
-                                        }
+                                        s.delete_confirmed(review, c);
                                     } else {
                                         let target = s
                                             .pending_leave
@@ -558,13 +496,14 @@ impl ResourceManager {
                                             w.remove_window();
                                             return;
                                         }
-                                        let create = std::mem::take(&mut s.pending_create);
-                                        if s.pending_clipboard_only {
-                                            s.apply_mode(true, w, c);
-                                        } else if create {
-                                            s.create_first_resource(w, c);
-                                        } else {
-                                            s.navigate(target, w, c);
+                                        match std::mem::take(&mut s.after_leave) {
+                                            AfterLeave::Create => s.create_first_resource(w, c),
+                                            AfterLeave::Categories
+                                                if target == Destination::Clipboard =>
+                                            {
+                                                s.request_categories(w, c)
+                                            }
+                                            _ => s.navigate(target, w, c),
                                         }
                                     }
                                     c.notify();

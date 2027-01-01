@@ -1,0 +1,134 @@
+name: Rust desktop stable candidate
+
+on:
+  push:
+    branches: [JVS/dingdong-v2-stable-20270101]
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    name: Test and package ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-2025
+            arch: x64
+          - platform: macos-arm64
+            runner: macos-15
+            arch: arm64
+          - platform: macos-x64
+            runner: macos-15-intel
+            arch: x64
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      RUST_TEST_THREADS: '4'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify source and read the desktop version
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python - <<'PY'
+          import os, tomllib
+          with open("desktop-rust/Cargo.toml", "rb") as f:
+              version = tomllib.load(f)["package"]["version"]
+          if version != "2.0.0":
+              raise ValueError("Expected stable desktop version 2.0.0")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              print(f"APP_VERSION={version}", file=f)
+              print("APP_BUILD=20004", file=f)
+              print("WIN_VERSION=2.0.0.4", file=f)
+          PY
+      - name: Select Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component clippy
+          rustup default 1.100.0
+          rustc -Vv
+      - name: Locate Metal
+        if: runner.os == 'macOS'
+        run: |
+          if [ -d /Applications/Xcode_16.4.app ]; then
+            export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
+          xcrun -sdk macosx --find metal
+      - name: Locate Windows SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $sdk = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+          $fxc = Get-ChildItem "$sdk\*\x64\fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'Windows shader compiler missing' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: rust-beta-${{ matrix.platform }}-${{ hashFiles('desktop-rust/Cargo.lock') }}
+      - name: Lint Windows workspace
+        if: runner.os == 'Windows'
+        working-directory: desktop-rust
+        run: cargo clippy --workspace --all-targets --locked --release -- -D warnings
+      - name: Run Windows workspace tests
+        if: runner.os == 'Windows'
+        working-directory: desktop-rust
+        run: cargo test --workspace --locked --release
+      - name: Run native Mac workspace tests
+        if: runner.os == 'macOS'
+        working-directory: desktop-rust
+        run: |
+          # macOS TMPDIR may start at the /var symlink. Keep the same
+          # no-link checks as a user-selected migration source.
+          TMPDIR="$(cd "${RUNNER_TEMP:?}" && pwd -P)"
+          export TMPDIR
+          test -w "$TMPDIR"
+          cargo test --workspace --locked --release
+      - name: Compile Rust desktop
+        working-directory: desktop-rust
+        run: cargo build --locked --release --bin dingdong
+      - name: Bundle, mount and verify disk image
+        if: runner.os == 'macOS'
+        run: bash scripts/rust-beta-mac.sh ${{ matrix.arch }}
+      - name: Build Windows package and verify installation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "DingDong-$env:APP_VERSION-windows-x64"
+          $root = New-Item -ItemType Directory -Path "payload/$name" -Force
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item desktop-rust/target/release/dingdong.exe "$root/DingDong.exe"
+          Copy-Item desktop-rust/assets $root -Recurse
+          Copy-Item desktop-rust/LICENSE,RELEASE-2.0.md $root
+          Compress-Archive -Path $root.FullName -DestinationPath "dist/$name.zip"
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $compiler)) { throw 'Missing Inno Setup 6' }
+          & $compiler scripts\rust-stable.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC exited with $LASTEXITCODE" }
+          python scripts/test-rust-beta-installer.py
+      - name: Record source and candidate checksums
+        shell: bash
+        run: |
+          cd dist
+          echo "$GITHUB_SHA" > COMMIT.txt
+          cat COMMIT.txt *.sha256 >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DingDong-${{ env.APP_VERSION }}-${{ matrix.platform }}
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14

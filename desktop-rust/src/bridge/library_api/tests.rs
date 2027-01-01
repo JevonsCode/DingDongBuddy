@@ -70,6 +70,14 @@ fn real_loopback_resource_creation_scope_fts_and_history() -> Result<()> {
         .0,
         404
     );
+    let (code, summary) = send(
+        port,
+        "GET",
+        &format!("/library/{id}?source=other&trackUsage=true"),
+        None,
+    )?;
+    assert_eq!(code, 200);
+    assert_eq!(summary["item"], list["items"][0]);
     let (c, item) = send(
         port,
         "GET",
@@ -188,5 +196,89 @@ fn scoped_mcp_raw_access_requires_explicit_full_and_nonsensitive_listing() -> Re
         404
     );
     assert_eq!(store.count(crate::store::Section::Clipboard)?, 0);
+    Ok(())
+}
+#[test]
+fn bridge_usage_is_visible_in_the_api_without_changing_content_or_counting_edits() -> Result<()> {
+    let root = tempdir()?;
+    let store = Store::open(root.path(), false)?;
+    let (tx, events) = async_channel::unbounded();
+    let service = crate::bridge::transport::Service::start(root.path(), 0, tx)?;
+    let port = service.port();
+    let create = |title: &str, active: bool| -> Result<String> {
+        let (status, r) = send(
+            port,
+            "POST",
+            "/library",
+            Some(
+                &json!({"title":title,"type":"prompt","activation":"always","enabled":active,"content":"quick sample"}),
+            ),
+        )?;
+        assert_eq!(status, 201, "{r}");
+        Ok(r["item"]["id"].as_str().unwrap().to_string())
+    };
+    let id = create("Selected", true)?;
+    let other = create("Disabled", false)?;
+    let path = format!("/library/{id}");
+    let get = || -> Result<Value> { Ok(send(port, "GET", &path, None)?.1["item"].clone()) };
+    let initial = get()?;
+    while events.try_recv().is_ok() {}
+    let disabled = format!("/library/{other}");
+    let original = send(port, "GET", &disabled, None)?;
+    assert_eq!(original.0, 200);
+    assert_eq!(
+        send(port, "GET", &format!("{disabled}?trackUsage=true"), None)?,
+        original
+    );
+    assert_eq!(send(port, "GET", &disabled, None)?, original);
+    assert!(events.try_recv().is_err());
+    let mut req = json!({"source":"Codex","acceptDelta":true});
+    let (status, r) = send(port, "POST", "/agent/bridge", Some(&req))?;
+    assert_eq!(status, 200, "{r}");
+    assert_eq!(r["active"]["prompts"][0]["id"], id);
+    assert!(matches!(events.try_recv(), Ok(Event::Resources)));
+    req["knownHash"] = r["hash"].clone();
+    let (_, again) = send(port, "POST", "/agent/bridge", Some(&req))?;
+    assert_eq!(again["unchanged"], true);
+    let after = get()?;
+    assert_eq!(after["usageCount"], 2);
+    assert_eq!(after["updatedAt"], initial["updatedAt"]);
+    assert!(after["lastUsedAt"].is_string());
+    assert_eq!(
+        send(port, "GET", &format!("/library/{other}"), None)?.1["item"]["usageCount"],
+        0
+    );
+    assert_eq!(
+        send(port, "GET", "/library?q=Selected", None)?.1["items"][0],
+        after
+    );
+    let (status, updated) = send(port, "PATCH", &path, Some(&json!({"title":"Changed"})))?;
+    assert_eq!(status, 200, "{updated}");
+    assert_eq!(updated["item"]["usageCount"], 2);
+    assert_eq!(
+        send(port, "GET", &format!("{path}?trackUsage=true"), None)?.1["item"]["usageCount"],
+        3
+    );
+    assert_eq!(get()?["usageCount"], 3);
+    assert_eq!(document::get(&store.db, &id)?.unwrap()["usageCount"], 1);
+    drop(service);
+    drop(store);
+    let reopened = Store::open(root.path(), false)?;
+    assert_eq!(
+        crate::store::usage::one(&reopened.db, &id)?
+            .unwrap()
+            .offered,
+        3
+    );
+    reopened
+        .db
+        .execute("DELETE FROM items WHERE section='library' AND id=?1", [id])?;
+    assert_eq!(
+        reopened
+            .db
+            .query_row("SELECT count(*) FROM resource_offers", [], |r| r
+                .get::<_, i64>(0))?,
+        0
+    );
     Ok(())
 }

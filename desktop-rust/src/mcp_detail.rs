@@ -494,6 +494,16 @@ impl McpDetail {
                     c.listener(|s, _, _, c| s.refresh_status(c)),
                 )),
         );
+        if self.client.is_none() || self.path.read(c).value().trim().is_empty() {
+            return panel.child(
+                label(
+                    "选择客户端并填写目录后，可查看该目标的配置、连接和调用记录。",
+                    13.,
+                    p.sub,
+                )
+                .py(px(8.)),
+            );
+        }
         for (index, title) in ["配置写入", "连接检测", "实际调用"].iter().enumerate() {
             let value = &self.status[index];
             let (glyph, ink) = match value.split_once(" · ").map(|(first, _)| first) {

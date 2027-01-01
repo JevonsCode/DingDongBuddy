@@ -6,6 +6,21 @@ use std::{
 };
 use tungstenite::{Message as WireFrame, WebSocket};
 mod computers;
+#[test]
+fn congested_device_queue_keeps_module_changes_without_blocking_the_ui() -> Result<()> {
+    let (tx, _rx) = mpsc::sync_channel(1);
+    let app = Controller {
+        tx,
+        state: Arc::default(),
+        control: Arc::default(),
+    };
+    app.send(Command::AgentState)?;
+    assert!(app.send(Command::AgentState).is_err());
+    app.send(Command::ClipboardModeChanged)?;
+    assert!(app.control.reload_modules.load(Ordering::Acquire));
+    Ok(())
+}
+
 fn start_test(dir: PathBuf) -> Result<(Controller, async_channel::Receiver<()>)> {
     let clipboard = DesktopClipboard::Receipt(dir.join("clipboard-receipts.jsonl"));
     Controller::start(dir, clipboard)
@@ -152,6 +167,48 @@ fn paired_activity_requires_desktop_permission_and_roundtrips_read_status() -> R
     assert_eq!(restored["type"], "settings.update");
     assert_eq!(restored["agentNotificationsEnabled"], true);
     assert_eq!(read(&mut ws, &cipher)?["completed"], seen["completed"]);
+    // Explicitly disabling notification sync must not include any historical
+    // event text in the withdrawal. Re-enabling it restores the saved scope.
+    Modules {
+        notifications: false,
+        ..Modules::default()
+    }
+    .save(&store)?;
+    app.send(Command::ClipboardModeChanged)?;
+    assert_eq!(read(&mut ws, &cipher)?["agentNotificationsEnabled"], false);
+    let empty = read(&mut ws, &cipher)?;
+    assert_eq!(empty["completed"], json!([]));
+    assert_eq!(empty["running"], json!([]));
+    assert_eq!(Preferences::read(&store.db, "phone")?, before);
+    Modules {
+        clipboard: false,
+        ..Modules::default()
+    }
+    .save(&store)?;
+    app.send(Command::ClipboardModeChanged)?;
+    assert_eq!(read(&mut ws, &cipher)?["agentNotificationsEnabled"], true);
+    assert_eq!(read(&mut ws, &cipher)?["completed"], seen["completed"]);
+    send(
+        &mut ws,
+        &cipher,
+        json!({"type":"clipboard.create","requestId":"off","manual":true,"content":"blocked synthetic text"}),
+    )?;
+    // The later receipt is an ordering barrier on this same connection.
+    send(
+        &mut ws,
+        &cipher,
+        json!({"type":"agent.seen","activityIds":[old.id.to_string()]}),
+    )?;
+    until(|| (app.snapshot().activity_revision == 2).then_some(()))?;
+    assert_eq!(read(&mut ws, &cipher)?["type"], "agent.state");
+    assert_eq!(app.snapshot().history_revision, 2);
+    assert!(
+        store
+            .list(Section::Clipboard, "blocked synthetic text", "", 1)?
+            .is_empty()
+    );
+    assert!(!root.path().join("clipboard-receipts.jsonl").exists());
+    Modules::default().save(&store)?;
     app.send(Command::AgentSharing("phone".into(), false))?;
     assert_eq!(read(&mut ws, &cipher)?["agentNotificationsEnabled"], false);
     assert!(!Preferences::read(&store.db, "phone")?.sharing);

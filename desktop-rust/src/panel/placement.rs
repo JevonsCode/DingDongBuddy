@@ -25,6 +25,7 @@ impl Page {
         let (width, height) = match self {
             p if p.editor_dialog() => return Some(p.editor_min_size()),
             Self::Detail(_) => (304., 360.),
+            Self::ClipRecord(_) => (380., 360.),
             Self::Qr(..) => (260., 280.),
             Self::Agents | Self::AgentApi => (436., 470.),
             Self::AgentAdapters => (586., 460.),

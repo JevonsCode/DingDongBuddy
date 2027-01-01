@@ -32,7 +32,26 @@ impl Render for SkillDetail {
                 .child(icon("folder-sync", p.accent, 28.))
                 .child(label("正在处理…", 14., p.sub));
         }
-        if let Some(doc) = &self.record {
+        if self.text.is_some() {
+            page = page.child(
+                row()
+                    .w_full()
+                    .flex_shrink_0()
+                    .justify_between()
+                    .child(subhead("版本历史", p))
+                    .child(widgets::action(
+                        "pick-source",
+                        "folder-open",
+                        "选择 Skill 文件夹",
+                        false,
+                        p,
+                        c.listener(|s, _, _, c| s.pick(Pick::Source, c)),
+                    )),
+            );
+            if let Some(history) = &self.history {
+                page = page.child(history.clone());
+            }
+        } else if let Some(doc) = &self.record {
             let mut tabs = segment_strip(p);
             for (key, caption, tab) in [
                 ("package-files", "当前文件", PackageTab::Files),
@@ -45,8 +64,14 @@ impl Render for SkillDetail {
                     self.tab == tab,
                     p,
                     c.listener(move |s, _, _, c| {
-                        s.tab = tab;
-                        c.notify();
+                        if s.tab != tab {
+                            s.history = None;
+                            s.tab = tab;
+                            if tab == PackageTab::History {
+                                s.open_history(c);
+                            }
+                            c.notify();
+                        }
                     }),
                 ));
             }
@@ -77,26 +102,31 @@ impl Render for SkillDetail {
                     ));
                 }
             }
-            let body = match self.tab {
-                PackageTab::Files => self.render_files(doc, p, c),
-                PackageTab::Targets => self.render_targets(p, c),
-                PackageTab::History => self.render_history(doc, p, c),
-            };
-            let scroll = &self.scroll[self.tab as usize];
-            page = page.child(toolbar).child(
-                scroll_region(
-                    scroll,
-                    column()
-                        .id(("package-body", self.tab as usize))
-                        .track_scroll(scroll)
-                        .pr(px(14.))
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(body),
-                )
-                .id("package-body-viewport"),
-            );
+            page = page.child(toolbar);
+            if let Some(history) = &self.history {
+                page = page.child(history.clone());
+            } else {
+                let body = match self.tab {
+                    PackageTab::Files => self.render_files(doc, p, c),
+                    PackageTab::Targets => self.render_targets(p, c),
+                    PackageTab::History => div().into_any_element(),
+                };
+                let scroll = &self.scroll[self.tab as usize];
+                page = page.child(
+                    scroll_region(
+                        scroll,
+                        column()
+                            .id(("package-body", self.tab as usize))
+                            .track_scroll(scroll)
+                            .pr(px(14.))
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(body),
+                    )
+                    .id("package-body-viewport"),
+                );
+            }
         } else {
             let title = if self.item.is_some() {
                 "尚未关联本地技能包"
@@ -123,6 +153,27 @@ impl Render for SkillDetail {
                     )),
             );
         }
+        if self.native_pending && self.record.is_some() {
+            page = page.child(
+                row()
+                    .w_full()
+                    .flex_shrink_0()
+                    .gap(px(10.))
+                    .child(icon("folder-sync", p.accent, 16.))
+                    .child(
+                        label("原生副本尚未同步，请检查安装目录。", 13., p.ink)
+                            .min_w_0()
+                            .flex_1(),
+                    )
+                    .child(button(
+                        "retry-native",
+                        "重试",
+                        false,
+                        p,
+                        c.listener(|s, _, _, c| s.retry_native(c)),
+                    )),
+            );
+        }
         if !self.notice.is_empty() {
             page = page.child(label(
                 crate::locale::search_term(&self.notice)
@@ -132,7 +183,9 @@ impl Render for SkillDetail {
                 p.sub,
             ));
         }
-        if let Some(doc) = &self.record {
+        if let Some(doc) = &self.record
+            && self.tab != PackageTab::History
+        {
             let has_targets = !doc.bindings.is_empty();
             page = page.child(
                 row()
@@ -302,6 +355,18 @@ impl SkillDetail {
                 ))
                 .child(div().flex_1())
                 .child(button(
+                    "skill-discard-update",
+                    "取消",
+                    false,
+                    p,
+                    c.listener(|s, _, _, c| {
+                        s.review = None;
+                        s.review_source = None;
+                        s.notice.clear();
+                        c.notify();
+                    }),
+                ))
+                .child(button(
                     "skill-apply",
                     "应用已审阅版本",
                     true,
@@ -309,6 +374,7 @@ impl SkillDetail {
                     c.listener(|s, _, _, c| s.apply(c)),
                 )),
         );
+        body = body.child(label("同步已启用的原生副本，保留手动修改。", 12., p.sub));
         if !doc.bindings.is_empty() {
             let names = doc
                 .bindings
@@ -554,46 +620,5 @@ impl SkillDetail {
             list = list.child(entry);
         }
         list
-    }
-
-    fn render_history(&self, doc: &SkillRecord, p: Palette, c: &mut Context<Self>) -> AnyElement {
-        let mut versions = column().w_full().flex_shrink_0();
-        let digests = doc.history.revision_digests();
-        for (index, digest) in digests.iter().enumerate().rev() {
-            let saved = digest.clone();
-            let mut line = row()
-                .min_h(px(50.))
-                .gap(px(12.))
-                .border_b_1()
-                .border_color(rgb(p.divider))
-                .child(icon("history", p.sub, 17.))
-                .child(
-                    label(
-                        message("版本 {number}", &[("number", &(index + 1).to_string())]),
-                        14.,
-                        p.ink,
-                    )
-                    .font_weight(FontWeight::SEMIBOLD),
-                )
-                .child(label(
-                    digest.chars().take(12).collect::<String>(),
-                    12.,
-                    p.sub,
-                ))
-                .child(div().flex_1());
-            if index + 1 == digests.len() {
-                line = line.child(label("当前版本", 13., p.success));
-            } else if doc.version > 0 && digest != doc.history.current_digest() {
-                line = line.child(button(
-                    ("skill-restore", index),
-                    "恢复此版本",
-                    false,
-                    p,
-                    c.listener(move |s, _, _, c| s.restore(saved.clone(), c)),
-                ));
-            }
-            versions = versions.child(line);
-        }
-        versions.into_any_element()
     }
 }

@@ -2,6 +2,10 @@
 //! The hidden top-level window also receives broadcasts that the message-only
 //! clipboard listener cannot receive, even when there is nothing to preview.
 use super::*;
+mod count;
+mod motion;
+use count::Count;
+use motion::{Hover, spring};
 const POLL: usize = 1;
 const DWELL: Duration = Duration::from_millis(400);
 const GRACE: Duration = Duration::from_millis(220);
@@ -13,22 +17,27 @@ thread_local! {
 }
 static RESTART: OnceLock<u32> = OnceLock::new();
 
-pub(super) fn sync(host: HWND, badges: &[Badge]) -> bool {
+pub(super) fn sync(host: HWND, badges: &[Badge]) {
     PREVIEW.with_borrow_mut(|p| {
         if p.window.is_null() {
             p.window = create_preview();
         }
-        p.host = host;
-        p.reset();
-        p.rows.clear();
-        if p.window.is_null() || badges.len() < 2 {
-            return false;
+        if p.host != host || badges.len() < 2 {
+            p.reset();
         }
-        p.rows.extend(badges.iter().take(MAX_ROWS).cloned());
+        p.host = host;
+        p.rows.clear();
+        if p.window.is_null() {
+            return;
+        }
         unsafe {
             SetWindowTextW(p.window, tooltip(badges).as_ptr());
         }
-        true
+        if badges.len() >= 2 {
+            p.rows.extend(badges.iter().take(MAX_ROWS).cloned());
+            // Reflow on the next tick, keeping the dwell time and scroll offset.
+            p.relayout = p.shown.is_some();
+        }
     })
 }
 
@@ -48,7 +57,7 @@ pub(in crate::platform::imp) fn tray_pointer(hover: bool) {
             return;
         };
         if !hover {
-            p.reset();
+            p.dismiss();
         } else if p.rows.len() >= 2
             && p.entered.is_none()
             && unsafe { SetTimer(p.window, POLL, 50, None) != 0 }
@@ -87,17 +96,37 @@ fn create_preview() -> HWND {
     }
 }
 
-fn rebuild(msg: u32) -> bool {
-    matches!(msg, WM_THEMECHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE)
-        || (msg != 0 && RESTART.get() == Some(&msg))
+fn refresh_message(msg: u32, w: WPARAM) -> Option<u32> {
+    if msg == WM_DPICHANGED {
+        // Moving the layered window onto the new monitor may synchronously
+        // report the DPI we just used. Recheck the icon size, but don't
+        // invalidate the animation or the freshly measured hover layout.
+        return Some(PREVIEW.with(|cell| {
+            let Ok(p) = cell.try_borrow() else {
+                return WAKE;
+            };
+            let reported = (w & 0xffff) as u32;
+            if p.layout
+                .as_ref()
+                .is_some_and(|g| (g.scale * 96.).round() as u32 == reported)
+            {
+                WAKE
+            } else {
+                REBUILD
+            }
+        }));
+    }
+    (matches!(msg, WM_THEMECHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE)
+        || (msg != 0 && RESTART.get() == Some(&msg)))
+    .then_some(REBUILD)
 }
 
 unsafe extern "system" fn preview_proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if rebuild(msg) {
+    if let Some(request) = refresh_message(msg, w) {
         let host = TRAY_HOST.load(Ordering::Acquire) as HWND;
         if !host.is_null() {
             unsafe {
-                PostMessageW(host, REBUILD, 0, 0);
+                PostMessageW(host, request, 0, 0);
             }
         }
         return 0;
@@ -137,17 +166,32 @@ unsafe extern "system" fn preview_proc(window: HWND, msg: u32, w: WPARAM, l: LPA
                     }
                     return 0;
                 }
-                WM_LBUTTONDOWN => {
+                WM_LBUTTONDOWN if p.shown.is_some() => {
+                    // A quick drag out and release may happen between polls.
+                    // Track departure without capturing the desktop pointer.
+                    let mut leave = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: window,
+                        dwHoverTime: 0,
+                    };
+                    unsafe {
+                        TrackMouseEvent(&mut leave);
+                    }
                     p.pressed = true;
                     return 0;
                 }
+                LEAVE | WM_CAPTURECHANGED => {
+                    p.pressed = false;
+                    return 0;
+                }
                 WM_LBUTTONUP if p.pressed => {
-                    p.reset();
+                    p.dismiss();
                     post(Event::Toggle);
                     return 0;
                 }
                 WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_CANCELMODE | WM_CLOSE => {
-                    p.reset();
+                    p.dismiss();
                     return 0;
                 }
                 _ => {}
@@ -166,13 +210,27 @@ struct Preview {
     left: Option<Instant>,
     shown: Option<Instant>,
     layout: Option<Geometry>,
+    anchor: Option<[i32; 4]>,
     pressed: bool,
     motion: bool,
     dirty: bool,
-    hovered: Option<i32>,
+    hover: Hover,
+    relayout: bool,
+    dismissed: bool,
     wheel: i32,
 }
 impl Preview {
+    fn dismiss(&mut self) {
+        if self.entered.is_some() {
+            self.dismissed = true;
+            self.pressed = false;
+            self.shown = None;
+            self.layout = None;
+            unsafe {
+                ShowWindow(self.window, SW_HIDE);
+            }
+        }
+    }
     fn reset(&mut self) {
         if self.entered.take().is_some() {
             unsafe {
@@ -183,29 +241,53 @@ impl Preview {
         self.left = None;
         self.shown = None;
         self.layout = None;
+        self.anchor = None;
         self.pressed = false;
-        self.hovered = None;
+        self.hover = Hover::default();
+        self.relayout = false;
+        self.dismissed = false;
+        self.dirty = false;
         self.wheel = 0;
     }
 
     fn poll(&mut self) -> bool {
+        let Some(anchor) = dpi::icon_anchor(self.host) else {
+            return false;
+        };
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) == 0 } {
+            return false;
+        }
+        let pressed = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+            .into_iter()
+            .any(|key| unsafe { GetAsyncKeyState(key as i32) } < 0);
+        self.update(Instant::now(), anchor, pt, pressed, |a, rows| {
+            Some((Geometry::on_monitor(a, rows)?, motion_enabled()))
+        })
+    }
+
+    fn update(
+        &mut self,
+        now: Instant,
+        anchor: RECT,
+        pt: POINT,
+        pressed: bool,
+        layout: impl FnOnce(RECT, &[Badge]) -> Option<(Geometry, bool)>,
+    ) -> bool {
         let Some(entered) = self.entered else {
             return false;
         };
-        let mut anchor = RECT::default();
-        let mut pt = POINT::default();
-        let key = NOTIFYICONIDENTIFIER {
-            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
-            hWnd: self.host,
-            uID: 1,
-            ..Default::default()
-        };
-        if unsafe { Shell_NotifyIconGetRect(&key, &mut anchor) < 0 || GetCursorPos(&mut pt) == 0 } {
-            return false;
-        }
-        let now = Instant::now();
         let on_icon = unsafe { PtInRect(&anchor, pt) != 0 };
         let inside = self.layout.as_ref().is_some_and(|g| g.inside(pt));
+        if !inside {
+            self.pressed = false;
+        }
+        if !inside && pressed && !self.dismissed {
+            self.dismiss();
+        }
+        if self.dismissed {
+            return on_icon;
+        }
         let mut opacity = 1.;
         if !inside && !on_icon {
             if self.shown.is_none() {
@@ -226,9 +308,25 @@ impl Preview {
             return true;
         }
         let opening = self.shown.is_none();
-        if opening {
-            self.layout = Geometry::on_monitor(anchor, &self.rows);
-            self.motion = motion_enabled();
+        let rect = [anchor.left, anchor.top, anchor.right, anchor.bottom];
+        let moved = self.anchor != Some(rect);
+        if opening || self.relayout || moved {
+            let first = self.layout.as_ref().map_or(0, |g| g.first);
+            let Some((mut geo, motion)) = layout(anchor, &self.rows) else {
+                return false;
+            };
+            geo.first = first.min(geo.max);
+            if moved && !self.host.is_null() {
+                unsafe { PostMessageW(self.host, WAKE, 0, 0) };
+            }
+            self.anchor = Some(rect);
+            self.layout = Some(geo);
+            // A new count invalidates the glyph cache, not pointer motion.
+            if opening || motion != self.motion {
+                self.hover = Hover::default();
+            }
+            self.relayout = false;
+            self.motion = motion;
             self.dirty = true;
         }
         let Some(g) = &self.layout else {
@@ -241,12 +339,12 @@ impl Preview {
             self.shown = Some(now);
             1.
         };
-        let hovered = if inside { g.ball(pt) } else { None };
-        let moving = age < 0.75 || opacity < 1.;
-        if self.dirty || moving || hovered != self.hovered {
-            self.hovered = hovered;
+        let hovered = g.ball(pt).map(|i| (g.first + i) as usize);
+        let changed = self.hover.update(hovered, age, self.motion);
+        let moving = age < 0.75 || opacity < 1. || self.hover.moving(age);
+        if self.dirty || moving || changed {
             self.dirty = false;
-            let Some(canvas) = g.render(&self.rows, age, hovered) else {
+            let Some(canvas) = g.render(&self.rows, age, &self.hover) else {
                 return false;
             };
             let alpha = (255. * opacity * ease(age / 0.14)).round() as u8;
@@ -297,16 +395,9 @@ impl Preview {
 fn ease(t: f32) -> f32 {
     1. - (1. - t.clamp(0., 1.)).powi(3)
 }
-fn spring(t: f32) -> f32 {
-    if t >= 1. {
-        1.
-    } else {
-        let t = t.max(0.);
-        1. - (-12. * t).exp() * (12. * t).cos()
-    }
-}
 
 struct Geometry {
+    counts: Vec<std::cell::OnceCell<Option<Count>>>,
     origin: POINT,
     slide: POINT,
     scale: f32,
@@ -318,22 +409,15 @@ struct Geometry {
 }
 impl Geometry {
     fn on_monitor(anchor: RECT, rows: &[Badge]) -> Option<Self> {
-        #[link(name = "shcore")]
-        unsafe extern "system" {
-            fn GetDpiForMonitor(monitor: HMONITOR, kind: i32, x: *mut u32, y: *mut u32) -> i32;
-        }
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let (mut x, mut y) = (96, 96);
-        unsafe {
-            let m = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
-            if GetMonitorInfoW(m, &mut info) == 0 {
-                return None;
-            }
-            GetDpiForMonitor(m, 0, &mut x, &mut y);
+        let m = unsafe { MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST) };
+        if unsafe { GetMonitorInfoW(m, &mut info) } == 0 {
+            return None;
         }
+        let x = dpi::tray_dpi(Some(m)).unwrap_or(96);
         Self::place(
             anchor,
             info.rcWork,
@@ -344,11 +428,12 @@ impl Geometry {
     }
 
     fn place(a: RECT, w: RECT, scale: f32, rows: &[Badge], light: bool) -> Option<Self> {
-        let diameter = if rows.iter().any(|b| b.count > 99) {
-            32
-        } else {
-            24
-        };
+        let digits = rows
+            .iter()
+            .map(|b| b.count.checked_ilog10().unwrap_or(0) as i32 + 1)
+            .max()
+            .unwrap_or(1);
+        let diameter = 24.max(digits * 8 + 8);
         let pitch = diameter + 6;
         let max_view = (((w.bottom - w.top) as f32 / scale) as i32 - 46) / pitch;
         let visible = max_view.min(rows.len() as i32);
@@ -377,6 +462,9 @@ impl Geometry {
             y: y.clamp(w.top + gap, w.bottom - height - gap),
         };
         Some(Self {
+            counts: (0..rows.len())
+                .map(|_| std::cell::OnceCell::new())
+                .collect(),
             origin,
             slide: POINT { x: dx, y: dy },
             scale,
@@ -409,7 +497,7 @@ impl Geometry {
             .then_some(row as i32)
     }
 
-    fn render(&self, rows: &[Badge], age: f32, hover: Option<i32>) -> Option<Bitmap> {
+    fn render(&self, rows: &[Badge], age: f32, hover: &Hover) -> Option<Bitmap> {
         let px = |v: i32| (v as f32 * self.scale).round() as i32;
         let (w, h) = (self.width(), self.height());
         let mut c = Bitmap::new(px(w + 24), px(h + 24), self.scale)?;
@@ -423,7 +511,8 @@ impl Geometry {
         c.pixels().fill(bg);
         let pitch = self.diameter + 6;
         for i in 0..self.visible {
-            let badge = rows.get((self.first + i) as usize)?;
+            let index = (self.first + i) as usize;
+            let badge = rows.get(index)?;
             let rank = if self.slide.y > 0 {
                 self.visible - 1 - i
             } else {
@@ -437,7 +526,9 @@ impl Geometry {
             let offset = (10. * (1. - t)).round() as i32;
             let cx = 12 + w / 2 + self.slide.x * offset;
             let cy = 10 + w / 2 + i * pitch + self.slide.y * offset;
-            let size = (0.8 + 0.2 * t) * if hover == Some(i) { 1.12 } else { 1. };
+            // Even two transitioning rows share only six logical pixels of gap.
+            let size =
+                ((0.8 + 0.2 * t) * hover.scale(index, age)).min(1. + 6. / self.diameter as f32);
             let r = (self.diameter as f32 * size / 2.).round() as i32;
             let bounds = Area(cx - r, cy - r, cx + r, cy + r);
             let alpha = ease(since / 0.14);
@@ -448,15 +539,14 @@ impl Geometry {
             } else {
                 0xffffff
             };
-            c.label(
-                bounds,
-                &number(badge.count),
-                (12. * size).round() as i32,
-                bitmap::mix(bg, ink, alpha),
-                true,
-            );
+            let count = self
+                .counts
+                .get(index)?
+                .get_or_init(|| Count::new(badge.count, self.scale))
+                .as_ref()?;
+            count.draw(&mut c, (cx, cy), size, bitmap::mix(bg, ink, alpha));
         }
-        // GDI text overwrites alpha. Restore the capsule mask and its shadow.
+        // Apply the capsule mask and its shadow.
         let r = w as f32 / 2.;
         let width = c.w as usize;
         for (i, pixel) in c.pixels().iter_mut().enumerate() {
@@ -478,110 +568,4 @@ impl Geometry {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    fn fixture() -> Vec<Badge> {
-        [
-            ("completion", 2, 0xe85991),
-            ("attention", 1, 0x966500),
-            ("extra", 109, 0x3b7ddd),
-        ]
-        .into_iter()
-        .map(|(id, count, rgb)| Badge {
-            id: id.into(),
-            name: id.into(),
-            count,
-            rgb,
-            pulse: false,
-        })
-        .collect()
-    }
-    #[test]
-    fn capsule_is_offscreen_renderable_in_both_themes_and_high_dpi() {
-        let rows = fixture();
-        let anchor = RECT {
-            left: 806,
-            right: 830,
-            top: 802,
-            bottom: 825,
-        };
-        let work = RECT {
-            left: 0,
-            right: 960,
-            top: 0,
-            bottom: 800,
-        };
-        for light in [false, true] {
-            for dpi in [1., 1.25, 1.5, 2.] {
-                let g = Geometry::place(anchor, work, dpi, &rows, light).unwrap();
-                let mut c = g.render(&rows, 1., None).unwrap();
-                if let Some(dir) = std::env::var_os("DINGDONG_TRAY_QA_DIR") {
-                    let (w, h) = (c.w as u32, c.h as u32);
-                    let raw = c.pixels();
-                    let png = RgbaImage::from_fn(w, h, |x, y| {
-                        let [a, r, g, b] = raw[(y * w + x) as usize].to_be_bytes();
-                        let straight =
-                            |v: u8| ((v as u32 * 255) / (a as u32).max(1)).min(255) as u8;
-                        image::Rgba([straight(r), straight(g), straight(b), a])
-                    });
-                    png.save(std::path::PathBuf::from(dir).join(format!("tray-{light}-{dpi}.png")))
-                        .unwrap();
-                }
-                assert!(g.origin.y + c.h < anchor.top);
-                assert_eq!(g.max, 0);
-                let raw = c.pixels();
-                assert_eq!(raw[0], 0);
-                assert!(raw.contains(&(if light { 0xffffffff } else { 0xff293840 })));
-                for badge in &rows {
-                    assert!(raw.contains(&(0xff000000 | badge.rgb)));
-                }
-                assert!(raw.iter().all(|px| {
-                    let [a, r, g, b] = px.to_be_bytes();
-                    a >= r.max(g).max(b)
-                }));
-            }
-        }
-    }
-    #[test]
-    fn capsule_keeps_overflow_scrollable_on_all_edges() {
-        let rows: Vec<_> = fixture().into_iter().cycle().take(64).collect();
-        let work = RECT {
-            left: 0,
-            right: 800,
-            top: 0,
-            bottom: 600,
-        };
-        for (x, y, dx, dy) in [
-            (-30, 300, -1, 0),
-            (810, 200, 1, 0),
-            (240, -32, 0, -1),
-            (240, 602, 0, 1),
-        ] {
-            let a = RECT {
-                left: x,
-                right: x + 20,
-                top: y,
-                bottom: y + 20,
-            };
-            let mut g = Geometry::place(a, work, 1., &rows, true).unwrap();
-            assert_eq!((g.slide.x, g.slide.y), (dx, dy));
-            assert!(g.max > 0);
-            let center = |row: i32| POINT {
-                x: g.origin.x + 12 + g.width() / 2,
-                y: g.origin.y + 10 + g.width() / 2 + row * (g.diameter + 6),
-            };
-            assert_eq!(g.ball(center(-1)), None);
-            assert_eq!(g.ball(center(0)), Some(0));
-            assert_eq!(g.ball(center(g.visible)), None);
-            g.first = g.max;
-            assert_eq!(g.first + g.visible, 64);
-            let c = g.render(&rows, 1., Some(0)).unwrap();
-            assert!(
-                g.origin.y >= 0
-                    && g.origin.x >= 0
-                    && g.origin.x + c.w <= 800
-                    && g.origin.y + c.h <= 600
-            );
-        }
-    }
-}
+mod tests;

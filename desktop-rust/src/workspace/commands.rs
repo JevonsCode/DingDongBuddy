@@ -7,7 +7,7 @@ mod panel;
 pub(super) use panel::ActionPanel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Command {
+pub(super) enum Command {
     Paste,
     Plain,
     Preview,
@@ -132,7 +132,13 @@ fn contextual(item: &Item, only: bool, template: bool) -> Vec<Action> {
                 "paste plain 无格式",
             ));
         }
-        list.push(Action::new(Copy, "复制", "copy", "Ctrl+Enter", "copy"));
+        list.push(Action::new(
+            Copy,
+            "复制",
+            "copy",
+            keyboard::key_hint("⌘↩", "Ctrl+Enter"),
+            "copy ctrl+enter",
+        ));
         list.push(Action::new(
             Preview,
             "预览",
@@ -216,8 +222,8 @@ fn tools(tab: usize, only: bool, composing: bool) -> Vec<Action> {
             FindActivity,
             "搜索通知",
             "search",
-            "Ctrl+F",
-            "find notifications 查询 历史",
+            keyboard::key_hint("⌘F", "Ctrl+F"),
+            "find notifications 查询 历史 ctrl+f",
         ));
     }
     if tab == 2 {
@@ -241,16 +247,16 @@ fn tools(tab: usize, only: bool, composing: bool) -> Vec<Action> {
                 Compose,
                 "拼接",
                 "compose",
-                "Ctrl+Shift+J",
-                "compose join 合并 多选",
+                keyboard::key_hint("⌘⇧J", "Ctrl+Shift+J"),
+                "compose join 合并 多选 ctrl+shift+j",
             ));
         }
         commands.push(Action::new(
             Filters,
             "筛选",
             "filter",
-            "Ctrl+R",
-            "filter 筛选 来源",
+            keyboard::key_hint("⌘R", "Ctrl+R"),
+            "filter 筛选 来源 ctrl+r",
         ));
     }
     if only {
@@ -339,6 +345,7 @@ pub(super) fn menu_for(
         workspace.item_commands(item)
     };
     menu = menu.min_w(px(174.)).max_h(px(360.)).scrollable(true);
+    let item = Arc::new(item.clone());
     for action in commands {
         if matches!(
             action.kind,
@@ -353,7 +360,7 @@ pub(super) fn menu_for(
                 .icon(Icon::default().path(symbol_path(action.glyph)))
                 .on_click(move |_, w, c| {
                     let _ = owner.update(c, |s, c| {
-                        s.perform(action.kind, Some(selected.clone()), w, c)
+                        s.perform(action.kind, Some((*selected).clone()), w, c)
                     });
                 }),
         );
@@ -367,26 +374,38 @@ impl Workspace {
             .on_click(cx.listener(|s, _, w, c| s.toggle_actions(w, c)))
             .tooltip(|w, c| {
                 gpui_component::tooltip::Tooltip::element(|_, _| {
-                    format!("{} · Ctrl K", crate::locale::ui("操作"))
+                    format!(
+                        "{} · {}",
+                        crate::locale::ui("操作"),
+                        keyboard::key_hint("⌘K", "Ctrl K")
+                    )
                 })
                 .build(w, c)
             })
             .child(icon("details", p.sub, 18.))
     }
     fn item_commands(&self, item: &Item) -> Vec<Action> {
+        let m = self.status.clipboard_mode.modules();
+        if !(if item.section == Section::Library {
+            m.library
+        } else {
+            m.clipboard
+        }) {
+            return vec![];
+        }
         let manual =
             item.kind == "prompt" && self.store.is_manual_template(&item.id).unwrap_or(false);
-        contextual(item, self.status.clipboard_mode.get(), manual)
+        contextual(item, !m.library, manual)
     }
 
-    fn perform(
+    pub(super) fn perform(
         &mut self,
         action: Command,
         selected: Option<Item>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::store::clipboard_edit::EditField;
+        use crate::store::clipboard_edit::{CardChange, EditField};
         use Command::*;
         match action {
             Switch(index) => self.navigate(index, w, cx),
@@ -435,8 +454,39 @@ impl Workspace {
                     UsePrompt => {
                         self.open_prompt_form(&item, w, cx);
                     }
+                    Toggle if item.kind == "skill" => {
+                        let dir = self.store.dir.clone();
+                        let current = item;
+                        let job = cx.background_executor().spawn(async move {
+                            crate::bridge::library_api::toggle_skill(&dir, &current)
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let result = job.await;
+                            let _ = this.update(cx, |s, c| {
+                                if let Err(e) = result {
+                                    let msg = e.to_string();
+                                    s.compose_notice(
+                                        crate::locale::search_term(&msg)
+                                            .unwrap_or(&msg)
+                                            .to_string(),
+                                        c,
+                                    );
+                                }
+                                s.refresh_manager(c);
+                                s.refresh_manager_receipts(c);
+                                s.reload(c);
+                            });
+                        })
+                        .detach();
+                    }
                     Pin | Toggle => {
-                        if let Err(e) = self.store.flip(item.section, &item.id) {
+                        let result = if action == Pin {
+                            self.store
+                                .change_clipboard_card(&item, CardChange::TogglePin)
+                        } else {
+                            self.store.flip(item.section, &item.id)
+                        };
+                        if let Err(e) = result {
                             self.notice = e.to_string();
                         }
                         self.refresh_manager(cx);

@@ -123,6 +123,9 @@ impl Issue {
 }
 impl ResourceManager {
     pub(super) fn refresh_issues(&mut self, c: &mut Context<Self>) {
+        if !self.modules.library {
+            return;
+        }
         if self.issue_check_running {
             self.issue_check_again = true;
             return;
@@ -137,6 +140,10 @@ impl ResourceManager {
                 .await;
             let _ = view.update(c, |s, c| {
                 s.issue_check_running = false;
+                if !Modules::load(&s.store).library {
+                    s.issue_check_again = false;
+                    return;
+                }
                 match result {
                     Ok(report) => {
                         let other = report.items.len().saturating_sub(report.failures);
@@ -190,6 +197,9 @@ impl ResourceManager {
             let _ = view.update(c, |s, c| {
                 s.cleaning = false;
                 s.issue_cleanup = None;
+                if !Modules::load(&s.store).library {
+                    return;
+                }
                 s.cleanup_receipt = match result {
                     Ok(Some(path)) => Some(crate::locale::message(
                         "已清理，备份保存在 {path}",

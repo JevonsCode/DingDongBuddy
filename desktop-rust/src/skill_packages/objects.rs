@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct BlobRef {
     pub hash: String,
     pub bytes: u64,
+    // A property of this manifest entry, never of the shared content blob.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub executable: bool,
 }
 
 #[derive(Debug)]
@@ -373,6 +376,7 @@ pub(super) fn stream(
     Ok(BlobRef {
         hash: format!("{:x}", hasher.finalize()),
         bytes: cumulative,
+        executable: false,
     })
 }
 

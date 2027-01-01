@@ -74,6 +74,18 @@ fn summary(r: &Imported) -> String {
             ("skipped", &r.skipped.to_string()),
         ],
     );
+    if r.skill_versions > 0 {
+        text.push_str(&crate::locale::message(
+            " 已迁移 {count} 个 Skill 版本。",
+            &[("count", &r.skill_versions.to_string())],
+        ));
+    }
+    if r.deferred_skill_histories > 0 {
+        text.push_str(&crate::locale::message(
+            " {count} 份 Skill 历史待检查，修复后可补导。",
+            &[("count", &r.deferred_skill_histories.to_string())],
+        ));
+    }
     if r.missing_images + r.unavailable_skills + r.excluded_resources + warnings > 0 {
         text.push_str(&crate::locale::message(
             " 未导入或需检查：图片 {images}，Skill 包 {packages}，受限资源 {restricted}，设置警告 {warnings}。修复后可在设置中补导。",
@@ -88,6 +100,16 @@ fn summary(r: &Imported) -> String {
                 ("expired", &r.expired_history.to_string()),
             ],
         ));
+    }
+    if r.bundle_history > 0 {
+        text.push_str(&crate::locale::message(
+            " 另导入 {count} 条资源导入记录。",
+            &[("count", &r.bundle_history.to_string())],
+        ));
+    }
+    if let Some(note) = r.bundle_history_note {
+        text.push(' ');
+        text.push_str(crate::locale::ui(note));
     }
     if r.old_activity_disabled {
         text.push_str(crate::locale::ui(" 旧版已关闭动态留存，未读取旧动态。"));
@@ -153,6 +175,10 @@ impl Workspace {
                             });
                         }
                         if report.presentation_count > 0 {
+                            let _ = s
+                                .status
+                                .events
+                                .try_send(crate::platform::Event::ClipboardModeChanged);
                             crate::locale::load(&s.store);
                             s.status.release.update(c, |v, c| v.reload_preferences(c));
                             if let Some(theme) = s.store.setting("theme") {

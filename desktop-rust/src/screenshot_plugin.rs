@@ -94,8 +94,19 @@ impl ScreenshotPlugin {
             state: Arc::new(CaptureState(Mutex::default())),
             error: None,
         };
-        let _ = plugin.apply(shortcuts, settings, || Ok(()));
+        plugin.modules_changed(
+            crate::clipboard_mode::Modules::load(store).plugins(),
+            shortcuts,
+        );
         plugin
+    }
+    pub(crate) fn modules_changed(&mut self, enabled: bool, shortcuts: &Config) {
+        if enabled {
+            let _ = self.apply(shortcuts, self.settings.clone(), || Ok(()));
+        } else {
+            self.state.reset();
+            self.host = None;
+        }
     }
     fn running(&self) -> bool {
         self.host.as_ref().and_then(GlobalHost::active).is_some()
@@ -148,6 +159,10 @@ impl ScreenshotPlugin {
         Ok(())
     }
     fn configure(&mut self, store: &Store, shortcuts: &Config, next: Settings) -> Result<()> {
+        anyhow::ensure!(
+            crate::clipboard_mode::Modules::load(store).plugins(),
+            UNAVAILABLE
+        );
         let data = next.encode()?;
         self.apply(shortcuts, next, || store.set_setting(KEY, &data))
     }

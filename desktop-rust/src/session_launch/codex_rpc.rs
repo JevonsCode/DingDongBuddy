@@ -30,6 +30,32 @@ impl<R: Read, W: Write> Connection<R, W> {
         Ok(())
     }
     pub(crate) fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        let reply = self.exchange(method, params)?;
+        Self::result(reply)
+    }
+    fn result(mut reply: Value) -> Result<Value> {
+        ensure!(reply.get("error").is_none(), "客户端拒绝了该请求");
+        reply
+            .get_mut("result")
+            .map(Value::take)
+            .context("客户端未返回结果")
+    }
+
+    // A non-persisted job has a specific protocol response. Do not infer a
+    // background job from a missing, malformed or otherwise unavailable reply.
+    pub(super) fn inspect_thread(&mut self, id: &str) -> Result<Option<Value>> {
+        let reply = self.exchange("thread/read", json!({"threadId":id,"includeTurns":false}))?;
+        if reply["error"]["message"].as_str().is_some_and(|s| {
+            s.trim().split_once(':').is_some_and(|(kind, value)| {
+                kind.eq_ignore_ascii_case("thread not loaded") && value.trim() == id
+            })
+        }) {
+            return Ok(None);
+        }
+        Self::result(reply).map(Some)
+    }
+
+    fn exchange(&mut self, method: &str, params: Value) -> Result<Value> {
         self.id += 1;
         self.send(&json!({"id":self.id,"method":method,"params":params}))?;
         for _ in 0..64 {
@@ -45,8 +71,7 @@ impl<R: Read, W: Write> Connection<R, W> {
             if reply["id"].as_u64() != Some(self.id) {
                 continue;
             }
-            ensure!(reply.get("error").is_none(), "客户端拒绝了该请求");
-            return reply.get("result").cloned().context("客户端未返回结果");
+            return Ok(reply);
         }
         anyhow::bail!("未收到客户端确认")
     }

@@ -1,5 +1,7 @@
 mod edits;
 mod hooks;
+mod manual;
+pub(crate) use manual::ManualConnection;
 mod persist;
 #[cfg(test)]
 mod tests;
@@ -23,6 +25,30 @@ struct Change {
     before: Option<String>,
     after: Option<String>,
     components: BTreeSet<&'static str>,
+    owners: BTreeMap<String, String>,
+    other_clients: BTreeSet<String>,
+}
+impl Change {
+    fn action(&self) -> &'static str {
+        if self.before.is_none() {
+            "预计创建"
+        } else if self.after.is_none() {
+            "预计删除"
+        } else {
+            "预计更新"
+        }
+    }
+    fn display_path(&self, home: &Path) -> String {
+        self.path
+            .strip_prefix(home)
+            .map(|p| {
+                format!(
+                    "~/{}",
+                    p.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")
+                )
+            })
+            .unwrap_or_else(|_| self.path.display().to_string())
+    }
 }
 #[derive(Default, Clone)]
 struct Plan {
@@ -35,9 +61,10 @@ impl Plan {
     }
     fn mutate(
         &mut self,
+        owner: (&str, &str),
         path: PathBuf,
         component: &'static str,
-        edit: impl FnOnce(&str) -> Result<String>,
+        edit: impl Fn(&str) -> Result<String>,
     ) -> Result<()> {
         if !self.files.contains_key(&path) {
             let raw = persist::read(&path)?;
@@ -48,6 +75,8 @@ impl Plan {
                     after: raw.clone(),
                     before: raw,
                     components: Default::default(),
+                    owners: Default::default(),
+                    other_clients: Default::default(),
                 },
             );
         }
@@ -55,6 +84,16 @@ impl Plan {
         let original = change.after.as_deref().unwrap_or_default();
         let plain = original.strip_prefix('\u{feff}').unwrap_or(original);
         let text = edit(plain)?;
+        // Distinguish an edit already made by another selected client
+        // from a component which was up to date before this batch.
+        let shared_edit = plain == text && change.components.contains(component) && {
+            let before = change.before.as_deref().unwrap_or_default();
+            let before = before.strip_prefix('\u{feff}').unwrap_or(before);
+            edit(before).is_ok_and(|edited| edited != before)
+        };
+        if plain != text || shared_edit {
+            change.owners.insert(owner.0.to_owned(), owner.1.to_owned());
+        }
         if plain != text {
             change.components.insert(component);
         }
@@ -71,24 +110,15 @@ impl Plan {
         };
         Ok(())
     }
-    fn summarize<'a>(&'a self, home: &'a Path) -> impl Iterator<Item = String> + 'a {
-        self.changed().map(move |c| {
-            format!(
-                "{}  {}  ·  {}",
-                if c.before.is_none() {
-                    "创建"
-                } else if c.after.is_none() {
-                    "删除"
-                } else {
-                    "更新"
-                },
-                c.path
-                    .strip_prefix(home)
-                    .map(|p| format!("~/{}", p.display()))
-                    .unwrap_or_else(|_| c.path.display().to_string()),
-                c.components.iter().copied().collect::<Vec<_>>().join("、")
-            )
-        })
+    fn groups(&self) -> BTreeMap<&BTreeMap<String, String>, Vec<&Change>> {
+        let mut groups = BTreeMap::new();
+        for change in self.changed() {
+            groups
+                .entry(&change.owners)
+                .or_insert_with(Vec::new)
+                .push(change);
+        }
+        groups
     }
 }
 struct Catalog {
@@ -124,11 +154,7 @@ impl Catalog {
             Some(&config)
         });
         for entry in repository.entries(false)? {
-            let id = if entry.id == "gemini" {
-                "gemini-cli"
-            } else {
-                &entry.id
-            };
+            let id = crate::agent_adapters::client_id(&entry.id);
             let Some(adapter) = entry.adapter else {
                 targets.insert(id.to_owned(), json!({"configurationError": entry.error.unwrap_or_else(|| "适配器无效".into())}));
                 continue;
@@ -205,6 +231,7 @@ impl Catalog {
         let exe = exe.to_str().context("程序路径格式无效")?;
         let profile = profile.to_str().context("配置路径格式无效")?;
         let remove = operation == Operation::Remove;
+        let owner = (id, d["name"].as_str().unwrap_or(id));
         let client_home = d["home"]["env"]
             .as_str()
             .and_then(std::env::var_os)
@@ -247,7 +274,7 @@ impl Catalog {
                 .copied()
                 .or(files.first())
                 .context("无 MCP 路径")?;
-            plan.mutate(path.clone(), "MCP", |raw| {
+            plan.mutate(owner, path.clone(), "MCP", |raw| {
                 edits::mcp(raw, format, exe, profile, remove)
             })?;
         }
@@ -257,12 +284,15 @@ impl Catalog {
                 .map(resolve)
                 .transpose()?
                 .filter(|p| p.is_file());
-            plan.mutate(preferred.unwrap_or(resolve(file)?), "提示词", |raw| {
-                edits::instructions(raw, remove)
-            })?;
+            plan.mutate(
+                owner,
+                preferred.unwrap_or(resolve(file)?),
+                "提示词",
+                |raw| edits::instructions(raw, remove),
+            )?;
         }
         if let Some(file) = d["permissions"]["file"].as_str() {
-            plan.mutate(resolve(file)?, "工具权限", |raw| {
+            plan.mutate(owner, resolve(file)?, "工具权限", |raw| {
                 edits::permissions(raw, remove)
             })?;
         }
@@ -286,12 +316,14 @@ impl Catalog {
             {
                 // Codex loads both files. Keep external groups in place and
                 // remove only duplicate DingDong handlers from hooks.json.
-                plan.mutate(toml, "Hooks", |raw| hooks::edit_toml(raw, &events, exe))?;
-                plan.mutate(path, "Hooks", |raw| {
+                plan.mutate(owner, toml, "Hooks", |raw| {
+                    hooks::edit_toml(raw, &events, exe)
+                })?;
+                plan.mutate(owner, path, "Hooks", |raw| {
                     hooks::edit_json(raw, &BTreeMap::new(), exe, false)
                 })?;
             } else {
-                plan.mutate(path, "Hooks", |raw| {
+                plan.mutate(owner, path, "Hooks", |raw| {
                     hooks::edit_json(raw, &events, exe, format == "cursor-hooks")
                 })?;
             }

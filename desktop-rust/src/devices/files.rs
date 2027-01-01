@@ -1,4 +1,4 @@
-use super::storage;
+use super::{Modules, storage};
 use crate::store::Store;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -20,6 +20,9 @@ pub(super) const BUNDLE: &str = "dingdong.resource-bundle.v1";
 const CHUNK: usize = 32 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Transfer {
+    // Derived from Job::item on load. Do not infer this from a user-supplied filename.
+    #[serde(skip)]
+    pub bundle: bool,
     pub peer: String,
     pub id: String,
     pub device: String,
@@ -36,6 +39,13 @@ pub(crate) struct Transfer {
     pub time: i64,
 }
 impl Transfer {
+    pub(crate) fn visible(&self, modules: Modules) -> bool {
+        if self.bundle {
+            modules.library
+        } else {
+            modules.clipboard
+        }
+    }
     pub fn terminal(&self) -> bool {
         matches!(self.state.as_str(), "completed" | "sent" | "cancelled")
     }
@@ -53,6 +63,14 @@ struct Job {
     #[serde(skip)]
     sample: Option<(Instant, u64)>,
 }
+fn enabled(modules: Modules, item: Option<&str>) -> bool {
+    if item == Some(BUNDLE) {
+        modules.library
+    } else {
+        modules.clipboard
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
     Offer,
@@ -197,6 +215,7 @@ impl Files {
             .prepare("SELECT data FROM device_file_jobs ORDER BY stamp DESC")?;
         for raw in sql.query_map([], |r| r.get::<_, String>(0))? {
             let mut job: Job = serde_json::from_str(&raw?)?;
+            job.view.bundle = job.item.as_deref() == Some(BUNDLE);
             if matches!(
                 job.view.state.as_str(),
                 "active" | "preparing" | "verifying"
@@ -264,6 +283,8 @@ impl Files {
             version,
             lan,
         } = route;
+        let modules = Modules::read(&store.db)?;
+        ensure!(enabled(modules, item.as_deref()), "item_unavailable");
         let (size, print) = fingerprint(&path)?;
         ensure!(
             size <= CAP || version == 2 && lan,
@@ -272,7 +293,10 @@ impl Files {
         ensure!(
             self.jobs
                 .values()
-                .filter(|j| j.view.sending && !j.view.terminal() && j.view.state != "failed")
+                .filter(|j| j.view.visible(modules)
+                    && j.view.sending
+                    && !j.view.terminal()
+                    && j.view.state != "failed")
                 .count()
                 < 3,
             "已有三项传输进行中"
@@ -291,6 +315,7 @@ impl Files {
         };
         let job = Job {
             view: Transfer {
+                bundle: item.as_deref() == Some(BUNDLE),
                 peer: peer.into(),
                 id: id.clone(),
                 device: device.into(),
@@ -328,6 +353,10 @@ impl Files {
             .jobs
             .get_mut(&key(peer, id, true))
             .context("传输已结束")?;
+        ensure!(
+            enabled(Modules::read(&store.db)?, job.item.as_deref()),
+            "item_unavailable"
+        );
         let view = &job.view;
         ensure!(fingerprint(&job.path)?.1 == job.fingerprint, "源文件已更改");
         let (v, offset) = match step {
@@ -463,21 +492,24 @@ impl Files {
     }
     /// Recheck the current authenticated route when a saved transfer resumes on a new socket.
     pub fn can_send(&mut self, store: &Store, frame: &Frame, verified_lan: bool) -> Result<bool> {
-        if verified_lan
-            || !matches!(
-                frame.value["type"].as_str(),
-                Some("transfer.offer" | "transfer.chunk" | "transfer.finish")
-            )
-        {
-            return Ok(true);
-        }
-        let Some(id) = frame.value["id"].as_str() else {
+        let id = match frame.value["type"].as_str() {
+            Some("transfer.offer" | "transfer.chunk" | "transfer.finish") => &frame.value["id"],
+            Some("file.start" | "file.chunk" | "file.end") => &frame.value["transferId"],
+            _ => return Ok(true),
+        };
+        let Some(id) = id.as_str() else {
             return Ok(false);
         };
         let Some(job) = self.jobs.get_mut(&key(&frame.peer, id, true)) else {
             return Ok(false);
         };
-        if job.view.size <= CAP {
+        if !enabled(Modules::read(&store.db)?, job.item.as_deref())
+            || job.view.terminal()
+            || job.view.state == "paused"
+        {
+            return Ok(false);
+        }
+        if verified_lan || job.view.size <= CAP {
             return Ok(true);
         }
         self.pending.remove(&(frame.peer.clone(), id.into()));
@@ -519,6 +551,25 @@ impl Files {
                 .is_none_or(|r| r.is_empty() || r.len() > 128)
         {
             return Ok(vec![]);
+        }
+        // Only an initial offer carries an item ID. Subsequent frames are
+        // bound to the kind recorded in the authenticated peer's transfer.
+        let item = if matches!(typ, "transfer.offer" | "file.start") {
+            v["itemId"].as_str()
+        } else {
+            self.jobs
+                .get(&key(peer, id, false))
+                .and_then(|job| job.item.as_deref())
+        };
+        if !enabled(Modules::read(&store.db)?, item) {
+            return Ok(if version == 2 {
+                vec![file_frame(
+                    peer,
+                    json!({"type":"transfer.reply","id":id,"request":v["request"],"error":"item_unavailable"}),
+                )]
+            } else {
+                vec![]
+            });
         }
         if !lan
             && matches!(typ, "transfer.chunk" | "transfer.finish")
@@ -609,7 +660,6 @@ impl Files {
             ensure!(
                 version == 2
                     && size <= CAP
-                    && !crate::clipboard_mode::enabled(store)
                     && store.db.query_row(
                         "SELECT EXISTS(SELECT 1 FROM computer_devices WHERE id=? AND paused=0)",
                         [peer],
@@ -632,10 +682,14 @@ impl Files {
             }
             ensure!(j.view.state != "paused" || v["resume"] == true, "paused");
         } else {
+            let modules = Modules::read(&store.db)?;
             ensure!(
                 self.jobs
                     .values()
-                    .filter(|j| !j.view.sending && !j.view.terminal() && j.view.state != "failed")
+                    .filter(|j| j.view.visible(modules)
+                        && !j.view.sending
+                        && !j.view.terminal()
+                        && j.view.state != "failed")
                     .count()
                     < 3,
                 "too_many_transfers"
@@ -645,6 +699,7 @@ impl Files {
                 k.clone(),
                 Job {
                     view: Transfer {
+                        bundle: v["itemId"] == BUNDLE,
                         peer: peer.into(),
                         id: id.into(),
                         device: device.into(),
@@ -762,11 +817,14 @@ impl Files {
             job.view.state == "active" && job.view.bytes == job.view.size,
             "incomplete"
         );
+        ensure!(
+            enabled(Modules::read(&store.db)?, job.item.as_deref()),
+            "item_unavailable"
+        );
         let bundle = job.item.as_deref() == Some(BUNDLE);
         if bundle {
             ensure!(
-                !crate::clipboard_mode::enabled(store)
-                    && job.view.size <= CAP
+                job.view.size <= CAP
                     && store.db.query_row(
                         "SELECT EXISTS(SELECT 1 FROM computer_devices WHERE id=? AND paused=0)",
                         [peer],
@@ -811,6 +869,9 @@ impl Files {
             return Ok(vec![]);
         };
         if job.view.terminal() {
+            return Ok(vec![]);
+        }
+        if action == "resume" && !enabled(Modules::read(&store.db)?, job.item.as_deref()) {
             return Ok(vec![]);
         }
         let part = self.part(job);
@@ -868,29 +929,44 @@ impl Files {
         }
         Ok(())
     }
-    pub fn cancel_bundles(
+    pub fn pause_disabled(
         &mut self,
         store: &Store,
+        modules: Modules,
         queued: &mut std::collections::VecDeque<Frame>,
     ) -> Result<()> {
-        let bundles: Vec<_> = self
+        let blocked: Vec<_> = self
             .jobs
             .values()
-            .filter(|j| j.item.as_deref() == Some(BUNDLE) && !j.view.terminal())
-            .map(|j| (j.view.peer.clone(), j.view.id.clone()))
+            .filter(|j| {
+                !enabled(modules, j.item.as_deref())
+                    && !j.view.terminal()
+                    && !matches!(j.view.state.as_str(), "paused" | "failed")
+            })
+            .map(|j| (j.view.peer.clone(), j.view.id.clone(), j.view.version))
             .collect();
-        for (peer, id) in bundles {
-            queued.retain(|frame| frame.peer != peer || frame.value["id"] != id);
-            queued.extend(self.control(store, &peer, &id, "cancel", false)?);
+        for (peer, id, version) in blocked {
+            queued.retain(|frame| {
+                frame.peer != peer || (frame.value["id"] != id && frame.value["transferId"] != id)
+            });
+            // V2 is resumable. V1 can only cancel the unfinished transfer.
+            let action = if version == 2 && Modules::explicit(&store.db)? {
+                "pause"
+            } else {
+                "cancel"
+            };
+            queued.extend(self.control(store, &peer, &id, action, false)?);
         }
         Ok(())
     }
     pub fn retry(&mut self, store: &Store, peer: &str) -> Result<Vec<Frame>> {
+        let modules = Modules::read(&store.db)?;
         let ids: Vec<_> = self
             .jobs
             .values()
             .filter(|j| {
                 j.view.peer == peer
+                    && enabled(modules, j.item.as_deref())
                     && j.view.sending
                     && j.view.state == "waiting"
                     && j.view.version == 2
@@ -918,11 +994,20 @@ impl Files {
         Ok(changed)
     }
     pub fn clear_history(&mut self, store: &Store) -> Result<()> {
-        store
-            .db
-            .execute("DELETE FROM device_file_jobs WHERE terminal=1", [])?;
-        self.jobs
-            .retain(|_, j| !j.view.terminal() && j.view.state != "failed");
+        let tx = rusqlite::Transaction::new_unchecked(
+            &store.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let modules = Modules::read(&tx)?;
+        tx.execute(
+            "DELETE FROM device_file_jobs WHERE terminal=1 AND
+             CASE WHEN json_extract(data,'$.item')=?1 THEN ?2 ELSE ?3 END",
+            params![BUNDLE, modules.library, modules.clipboard],
+        )?;
+        tx.commit()?;
+        self.jobs.retain(|_, j| {
+            !j.view.visible(modules) || (!j.view.terminal() && j.view.state != "failed")
+        });
         Ok(())
     }
 }

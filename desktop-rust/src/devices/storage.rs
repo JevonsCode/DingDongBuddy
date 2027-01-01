@@ -184,10 +184,11 @@ pub(super) fn receive_file(store: &Store, view: &Transfer, path: &Path) -> Resul
     }
     Ok(store
         .capture_tagged_if(&payload, &format!("来自 {}", view.device), &origin, |db| {
-            Ok(db.execute(
-                "INSERT OR IGNORE INTO device_receipts VALUES(?,?,'file')",
-                params![view.peer, view.id],
-            )? == 1)
+            Ok(super::Modules::read(db)?.clipboard
+                && db.execute(
+                    "INSERT OR IGNORE INTO device_receipts VALUES(?,?,'file')",
+                    params![view.peer, view.id],
+                )? == 1)
         })?
         .is_some())
 }
@@ -207,6 +208,7 @@ pub(super) fn receive_text(store: &Store, peer: &str, name: &str, v: &Value) -> 
                 "device-origin-computer".into(),
             ],
             |db| match request {
+                _ if !super::Modules::read(db)?.clipboard => Ok(false),
                 Some(id) => Ok(db.execute(
                     "INSERT OR IGNORE INTO device_receipts VALUES(?,?,'text')",
                     params![peer, id],

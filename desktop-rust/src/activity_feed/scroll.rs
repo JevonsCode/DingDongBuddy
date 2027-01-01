@@ -121,6 +121,7 @@ impl ActivityFeed {
         ) else {
             return false;
         };
+        self.back_to_top.cancel();
         track.set_offset(point(px(0.), -y));
         cx.notify();
         true

@@ -1,5 +1,5 @@
 //! Old Windows tray artwork and motion. Frames are owned by the tray
-//! thread and built only when the reminder state changes.
+//! thread and built only when the visible state changes.
 use super::*;
 use crate::store::tray::{Badge, TrayState};
 use image::{ImageFormat, RgbaImage, imageops};
@@ -16,6 +16,41 @@ const HOT: &[u8] =
 const ALTERNATE: &[u8] =
     include_bytes!("../../../../../../windows/runner/resources/tray_icon_adaptive_unread2.ico");
 const TIMER_ID: usize = 0xd1d0;
+const IDLE_FRAME_MS: u32 = 1_200;
+
+fn idle_artwork(idle: TrayIdle, light: bool) -> (&'static [u8], Option<&'static [u8]>) {
+    macro_rules! pair {
+        ($stem:literal) => {
+            (
+                include_bytes!(concat!(
+                    "../../../../../../windows/runner/resources/tray_icon_on_",
+                    $stem,
+                    ".ico"
+                )),
+                Some(include_bytes!(concat!(
+                    "../../../../../../windows/runner/resources/tray_icon_on_",
+                    $stem,
+                    "2.ico"
+                ))),
+            )
+        };
+    }
+    match (idle, light) {
+        (TrayIdle::Awake, _) => (if light { NORMAL_LIGHT } else { NORMAL_DARK }, None),
+        (TrayIdle::Resting, true) => pair!("light_rest"),
+        (TrayIdle::Resting, false) => pair!("dark_rest"),
+        (TrayIdle::Sleeping, true) => pair!("light_sleeping"),
+        (TrayIdle::Sleeping, false) => pair!("dark_sleeping"),
+    }
+}
+
+fn visible_idle(badges: &[Badge], idle: TrayIdle) -> TrayIdle {
+    if badges.is_empty() {
+        idle
+    } else {
+        TrayIdle::Awake
+    }
+}
 const MOTION: [(f32, f32); 8] = [
     (-18., -1.),
     (18., 1.),
@@ -146,9 +181,19 @@ fn render(source: &RgbaImage, side: u32, badges: &[Badge]) -> Option<Bitmap> {
     Some(bitmap)
 }
 
-fn frames(badges: &[Badge], side: u32, light: bool, animate: bool) -> Option<Vec<Frame>> {
-    let normal = if light { NORMAL_LIGHT } else { NORMAL_DARK };
-    let source = artwork(if badges.is_empty() { normal } else { HOT })?;
+fn frames(
+    badges: &[Badge],
+    idle: TrayIdle,
+    side: u32,
+    light: bool,
+    animate: bool,
+) -> Option<Vec<Frame>> {
+    let (first, second) = if badges.is_empty() {
+        idle_artwork(idle, light)
+    } else {
+        (HOT, None)
+    };
+    let source = artwork(first)?;
     let frame = |img: &RgbaImage| {
         let icon = render(img, side, badges)?.icon();
         if icon.is_null() {
@@ -158,7 +203,9 @@ fn frames(badges: &[Badge], side: u32, light: bool, animate: bool) -> Option<Vec
         }
     };
     let mut out = vec![frame(&source)?];
-    if animate && badges.iter().any(|b| b.pulse) {
+    if animate && let Some(second) = second {
+        out.push(frame(&artwork(second)?)?);
+    } else if animate && badges.iter().any(|b| b.pulse) {
         let alternate = artwork(ALTERNATE)?;
         for (i, motion) in MOTION.iter().enumerate() {
             let img = if i % 2 == 0 { &source } else { &alternate };
@@ -170,6 +217,16 @@ fn frames(badges: &[Badge], side: u32, light: bool, animate: bool) -> Option<Vec
 
 fn number(n: usize) -> String {
     if n > 99 { "99+".into() } else { n.to_string() }
+}
+
+// Unlike the accessible summary, Explorer's balloon must not duplicate
+// reminders, including the single-group case with no hover window.
+fn native_tip(badges: &[Badge]) -> [u16; 128] {
+    if badges.is_empty() {
+        tooltip(badges)
+    } else {
+        [0; 128]
+    }
 }
 
 fn tooltip(badges: &[Badge]) -> [u16; 128] {
@@ -215,7 +272,7 @@ fn tooltip(badges: &[Badge]) -> [u16; 128] {
 #[derive(Default)]
 pub(in crate::platform::imp::attention) struct Indicator {
     host: HWND,
-    state: Option<(TrayState, &'static str)>,
+    state: Option<(TrayState, &'static str, TrayIdle, u32)>,
     icons: Vec<Frame>,
     index: usize,
     tip: Option<[u16; 128]>,
@@ -244,34 +301,53 @@ impl Indicator {
         self.host = null_mut();
     }
 
-    pub(in crate::platform::imp::attention) fn refresh(&mut self, host: HWND, tray: TrayState) {
-        let next = (tray, crate::locale::language_code());
+    pub(in crate::platform::imp::attention) fn refresh(
+        &mut self,
+        host: HWND,
+        tray: TrayState,
+        idle: TrayIdle,
+    ) {
+        let idle = visible_idle(&tray.badges, idle);
+        let side = dpi::icon_side(host);
+        let next = (tray, crate::locale::language_code(), idle, side);
         if self.host == host && self.state.as_ref() == Some(&next) {
             return;
         }
         let badges = &next.0.badges;
-        let side = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 128) as u32;
         let Some(icons) = frames(
             badges,
+            idle,
             side,
             badges.is_empty() && system_light(),
             motion_enabled(),
         ) else {
             return;
         };
-        let capsule_ready = capsule::sync(host, badges);
+        // A move can change just the icon's pixel size. The hover surface
+        // already laid itself out at the anchor before posting WAKE. Forced
+        // system refreshes clear state first and must still resync both.
+        if self.host != host
+            || self
+                .state
+                .as_ref()
+                .is_none_or(|(old, lang, _, _)| old.badges != *badges || *lang != next.1)
+        {
+            capsule::sync(host, badges);
+        }
         self.stop();
         self.host = host;
         self.icons = icons;
         self.tip_sent = false;
-        self.tip = Some(if capsule_ready {
-            [0; 128]
-        } else {
-            tooltip(badges)
-        });
+        self.tip = Some(native_tip(badges));
         self.state = Some(next);
         if self.icons.len() > 1 {
-            self.advance();
+            // Idle poses start on their first frame. Attention keeps its
+            // immediate first movement followed by the original long pause.
+            if idle == TrayIdle::Awake {
+                self.advance();
+            } else {
+                self.show_timed(IDLE_FRAME_MS);
+            }
         } else if !self.show() {
             self.stop();
         }
@@ -297,8 +373,14 @@ impl Indicator {
         }
         // Explorer recreates its notification area on restart. Try modify
         // first so a theme change cannot duplicate an existing icon.
-        notify(&mut data, |op, icon| unsafe {
-            Shell_NotifyIconW(op, icon) != 0
+        notify(&mut data, |op, icon| {
+            let ok = unsafe { Shell_NotifyIconW(op, icon) } != 0;
+            // Only a successful registration makes the icon rect available.
+            // Recheck once; the size key prevents rebuilding unchanged frames.
+            if ok && op == NIM_ADD {
+                unsafe { PostMessageW(self.host, WAKE, 0, 0) };
+            }
+            ok
         })
     }
 
@@ -307,7 +389,21 @@ impl Indicator {
             return;
         }
         self.index = (self.index + 1) % self.icons.len();
-        let delay = if self.index == 0 { 1500 } else { 80 };
+        let delay = if self
+            .state
+            .as_ref()
+            .is_some_and(|(_, _, idle, _)| *idle != TrayIdle::Awake)
+        {
+            IDLE_FRAME_MS
+        } else if self.index == 0 {
+            1500
+        } else {
+            80
+        };
+        self.show_timed(delay);
+    }
+
+    fn show_timed(&mut self, delay: u32) {
         if motion_enabled()
             && self.show()
             && unsafe { SetTimer(self.host, TIMER_ID, delay, Some(tick)) != 0 }
@@ -417,10 +513,55 @@ mod tests {
             for b in &badges {
                 assert!(marked.pixels().contains(&(0xff000000 | b.rgb)));
             }
-            assert_eq!(frames(&badges, side, false, true).unwrap().len(), 9);
-            assert_eq!(frames(&badges, side, false, false).unwrap().len(), 1);
-            assert_eq!(frames(&badges[..1], side, false, true).unwrap().len(), 1);
-            assert_eq!(frames(&[], side, true, true).unwrap().len(), 1);
+            assert_eq!(
+                frames(&badges, TrayIdle::Resting, side, false, true)
+                    .unwrap()
+                    .len(),
+                9
+            );
+            assert_eq!(
+                frames(&badges, TrayIdle::Sleeping, side, false, false)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                frames(&badges[..1], TrayIdle::Sleeping, side, false, true)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                frames(&[], TrayIdle::Awake, side, true, true)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn idle_poses_use_both_original_frames_and_yield_to_real_notifications() {
+        use TrayIdle::*;
+        let alerts = [badge("attention", 1, 0x966500, true)];
+        for idle in [Resting, Sleeping] {
+            assert_eq!(visible_idle(&[], idle), idle);
+            assert_eq!(visible_idle(&alerts, idle), Awake);
+            assert_ne!(idle_artwork(idle, true), idle_artwork(idle, false));
+            for light in [true, false] {
+                let (first, second) = idle_artwork(idle, light);
+                let one = artwork(first).unwrap();
+                let two = artwork(second.unwrap()).unwrap();
+                assert_ne!(one, two);
+                assert_ne!(one, artwork(idle_artwork(Awake, light).0).unwrap());
+                for side in [16, 20, 24, 32, 48, 64] {
+                    assert_eq!(frames(&[], idle, side, light, true).unwrap().len(), 2);
+                    assert_eq!(frames(&[], idle, side, light, false).unwrap().len(), 1);
+                    let mut a = render(&one, side, &[]).unwrap();
+                    let mut b = render(&two, side, &[]).unwrap();
+                    assert_ne!(a.pixels(), b.pixels());
+                }
+            }
         }
     }
 
@@ -432,6 +573,9 @@ mod tests {
         ];
         badges.extend((0..20).map(|_| badge("custom", 1, 0, false)));
         let tip = tooltip(&badges);
+        assert_eq!(native_tip(&[]), tooltip(&[]));
+        assert_eq!(native_tip(&badges[..1]), [0; 128]);
+        assert_eq!(native_tip(&badges), [0; 128]);
         let text = String::from_utf16(&tip[..tip.iter().position(|v| *v == 0).unwrap()]).unwrap();
         assert!(text.contains("99+") && text.contains("\n2 · "));
         assert!(!String::from_utf16(&tooltip(&[])).unwrap().contains("99+"));

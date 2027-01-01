@@ -84,7 +84,7 @@ pub(crate) fn cache_snapshot(profile: &Path, snapshot: &Snapshot) -> Result<Path
         let target = staged.path().join(name);
         fs::create_dir_all(target.parent().context("Invalid Skill file")?)?;
         let mut f = fs::File::create_new(target)?;
-        snapshot.copy_file(name, &mut f)?;
+        snapshot.write_new_file(name, &mut f)?;
     }
     ensure!(
         Snapshot::inspect_selected(staged.path())?.digest() == snapshot.digest(),
@@ -97,15 +97,20 @@ pub(crate) fn cache_snapshot(profile: &Path, snapshot: &Snapshot) -> Result<Path
     }
     Ok(dest)
 }
+pub(super) fn source_in_use(db: &Connection, source: &str) -> Result<bool> {
+    Ok(!sources(db, &key(&parse(source)?)?)?.is_empty())
+}
 fn sources(db: &Connection, identity: &str) -> Result<Vec<String>> {
     let mut q=db.prepare_cached("SELECT i.id,json_extract(m.document,'$.updateURL') FROM items i JOIN item_meta m USING(section,id) WHERE i.section='library' AND i.kind='skill' AND json_type(m.document,'$.updateURL')='text'")?;
     let mut rows = q.query([])?;
     let mut matches = vec![];
     while let Some(r) = rows.next()? {
         let raw = r.get_ref(1)?.as_str()?;
-        if parse(raw)
-            .and_then(|u| key(&u))
-            .is_ok_and(|k| k == identity)
+        // A remote identity can never match a local directory. Avoid resolving
+        // user-owned filesystem paths when installing the bundled Skill.
+        if let Ok(url) = parse(raw)
+            && (url.scheme() == "file") == identity.starts_with("file:")
+            && key(&url).is_ok_and(|k| k == identity)
         {
             matches.push(r.get(0)?);
         }
@@ -221,7 +226,7 @@ pub(super) fn install_inner(
         {
             return Ok((
                 200,
-                json!({"status":"unchanged","item":document::api(old,true)}),
+                json!({"status":"unchanged","item":document::with_usage(&tx,old,true)?}),
             ));
         }
         let reviewed = rec.history.check_selected(&package)?;
@@ -252,6 +257,7 @@ pub(super) fn install_inner(
     if let Some(tags) = tags {
         doc["tags"] = json!(tags);
     }
+    let was_enabled = doc["enabled"].as_bool().unwrap_or(true);
     if let Some(intent) = edit {
         intent.apply(&mut doc, &name);
     }
@@ -267,16 +273,28 @@ pub(super) fn install_inner(
     doc["updateURL"] = json!(identity.as_str());
     doc["packagePath"] = json!(display_path(&package));
     doc["skillPackageDigest"] = json!(record.history.current_digest());
+    if super::native_delivery::occupied(store, &doc)? {
+        return Ok(super::native_delivery::collision());
+    }
     if created || record.version == 0 {
         crate::legacy::managed_skills::preserve_resource_scope(&tx, &id, &record.bindings)?;
     }
-    skill_store::save_in(&tx, &mut record, WriteAction::Content)
-        .context("write managed Skill history")?;
+    skill_store::save_from_source_in(
+        &tx,
+        &mut record,
+        WriteAction::Content,
+        Some(identity.as_str()),
+    )
+    .context("write managed Skill history")?;
     document::replace_resource(&tx, &doc).context("save Skill resource metadata")?;
     tx.commit()?;
-    super::native_delivery::sync(store, &doc)?;
+    if was_enabled != doc["enabled"].as_bool().unwrap_or(true) {
+        super::native_delivery::sync(store, &doc)?;
+    } else {
+        super::native_delivery::sync_revision(store, &id)?;
+    }
     Ok((
         if created { 201 } else { 200 },
-        json!({"status":if created{"created"}else{"updated"},"item":document::api(&doc,true)}),
+        json!({"status":if created{"created"}else{"updated"},"item":document::with_usage(&store.db,&doc,true)?}),
     ))
 }

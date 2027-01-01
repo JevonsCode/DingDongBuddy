@@ -1,3 +1,5 @@
+pub(crate) mod revision;
+pub(crate) mod text;
 use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -253,10 +255,32 @@ pub(crate) fn ensure_package_schema(db: &rusqlite::Connection) -> Result<()> {
             version INTEGER NOT NULL,
             PRIMARY KEY (section, id),
             FOREIGN KEY (section, id) REFERENCES items (section, id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS detached_skill_versions (
+            id TEXT PRIMARY KEY, section TEXT NOT NULL DEFAULT 'library' CHECK(section='library'),
+            version INTEGER NOT NULL,
+            FOREIGN KEY(section,id) REFERENCES items(section,id) ON DELETE CASCADE
         );",
     )?;
 
     Ok(())
+}
+
+/// Reattaching the same item must not make an older package editor current.
+pub(crate) fn next_version(db: &rusqlite::Connection, id: &str, current: i64) -> Result<i64> {
+    let last = if current > 0 {
+        current
+    } else {
+        db.query_row(
+            "SELECT version FROM detached_skill_versions WHERE id=?1",
+            [id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0)
+    };
+    last.checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("版本记录已变化，请重新打开"))
 }
 
 pub(crate) fn save(
@@ -265,9 +289,9 @@ pub(crate) fn save(
     action: WriteAction,
 ) -> Result<Vec<crate::skill_packages::DeliveryOutcome>> {
     let tx = rusqlite::Transaction::new_unchecked(&store.db, TransactionBehavior::Immediate)?;
-    let (attempted, ledger) = persist_in(&tx, doc, action)?;
+    let (attempted, ledger, version) = persist_in(&tx, doc, action, None)?;
     tx.commit()?;
-    doc.version += 1;
+    doc.version = version;
     doc.ledger = ledger;
     Ok(attempted)
 }
@@ -276,8 +300,17 @@ pub(crate) fn save_in(
     doc: &mut SkillRecord,
     action: WriteAction,
 ) -> Result<Vec<crate::skill_packages::DeliveryOutcome>> {
-    let (attempted, ledger) = persist_in(tx, doc, action)?;
-    doc.version += 1;
+    save_from_source_in(tx, doc, action, None)
+}
+
+pub(crate) fn save_from_source_in(
+    tx: &rusqlite::Transaction<'_>,
+    doc: &mut SkillRecord,
+    action: WriteAction,
+    installed: Option<&str>,
+) -> Result<Vec<crate::skill_packages::DeliveryOutcome>> {
+    let (attempted, ledger, version) = persist_in(tx, doc, action, installed)?;
+    doc.version = version;
     doc.ledger = ledger;
     Ok(attempted)
 }
@@ -285,7 +318,12 @@ fn persist_in(
     tx: &rusqlite::Transaction<'_>,
     doc: &mut SkillRecord,
     action: WriteAction,
-) -> Result<(Vec<crate::skill_packages::DeliveryOutcome>, DeliveryLedger)> {
+    installed: Option<&str>,
+) -> Result<(
+    Vec<crate::skill_packages::DeliveryOutcome>,
+    DeliveryLedger,
+    i64,
+)> {
     ensure_package_schema(tx)?;
 
     let current_version: i64 = tx
@@ -303,10 +341,27 @@ fn persist_in(
         .query_row(params![&doc.id], |row| row.get::<_, String>(0))
         .optional()?;
 
-    if let Some(kind) = existing_item_kind {
+    if let Some(kind) = &existing_item_kind {
         ensure!(kind == "skill", "此条目已被占用，无法复用此 ID");
     }
 
+    if doc.version == 0 && doc.history.revision_digests().len() == 1 && existing_item_kind.is_some()
+    {
+        let profile = doc
+            .history
+            .current()
+            .objects()?
+            .directory()
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("Skill 资料目录不可用"))?
+            .to_owned();
+        if text::attach_previous(tx, &profile, &doc.id, &doc.title, &mut doc.history, true)?
+            && doc.bindings.is_empty()
+        {
+            crate::legacy::managed_skills::preserve_resource_scope(tx, &doc.id, &doc.bindings)?;
+        }
+    }
+    doc.history.note_package_source(&doc.title, installed);
     crate::skill_packages::valid_slug(&doc.slug)?;
     ensure!(!doc.title.is_empty(), "标题不能为空");
 
@@ -321,7 +376,7 @@ fn persist_in(
     let updated = chrono::Utc::now().timestamp_millis();
     if matches!(action, WriteAction::Content) && doc.version > 0 {
         let (bindings_json, ledger_json) = tx.query_row(
-            "SELECT bindings, ledger FROM dingdong_skill_packages_v2 WHERE id = ?",
+            "SELECT bindings, ledger FROM dingdong_skill_packages_v2 WHERE section='library' AND id=?1",
             [&doc.id],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )?;
@@ -333,7 +388,7 @@ fn persist_in(
     {
         let proposed = doc.bindings.iter().find(|b| b.id() == *id).cloned();
         let raw: String = tx.query_row(
-            "SELECT bindings FROM dingdong_skill_packages_v2 WHERE id=?",
+            "SELECT bindings FROM dingdong_skill_packages_v2 WHERE section='library' AND id=?1",
             [&doc.id],
             |r| r.get::<_, String>(0),
         )?;
@@ -383,7 +438,7 @@ fn persist_in(
         params![&doc.id, &doc.title, &body, &source, updated],
     )?;
 
-    let next_version = doc.version + 1;
+    let next_version = next_version(tx, &doc.id, doc.version)?;
     let bindings = serde_json::to_string(&doc.bindings)?;
     let ledger_text = serde_json::to_string(&ledger)?;
 
@@ -419,7 +474,7 @@ fn persist_in(
         &attempted,
     )?;
     crate::store::refresh_search(tx)?;
-    Ok((attempted, ledger))
+    Ok((attempted, ledger, next_version))
 }
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -590,6 +645,55 @@ mod tests {
         let mut stale = doc.clone();
         save(&store, &mut doc, WriteAction::Save).unwrap();
         assert!(save(&store, &mut stale, WriteAction::Save).is_err());
+    }
+
+    #[test]
+    fn restore_keeps_only_the_library_section_targets() -> Result<()> {
+        let root = tempdir()?;
+        let source = root.path().join("demo");
+        fs::create_dir(&source)?;
+        fs::write(source.join("SKILL.md"), "first")?;
+        let store = Store::open(&root.path().join("profile"), false)?;
+        let mut doc = SkillRecord::draft(&store, None, &source)?;
+        let first = doc.history.current_digest().to_owned();
+        ensure_package_schema(&store.db)?;
+        // Insert another section first to catch unqualified lookups by ID.
+        store.db.execute(
+            "INSERT INTO items(section,id,kind,title,body,groups,source,updated)
+             VALUES('clip',?1,'text','Synthetic','Other content','[]','',1)",
+            [&doc.id],
+        )?;
+        store.db.execute(
+            "INSERT INTO dingdong_skill_packages_v2
+             (section,id,slug,source,history,active_digest,bindings,ledger,version)
+             VALUES('clip',?1,'other','',?2,?3,'[]',?4,1)",
+            params![
+                &doc.id,
+                doc.history.to_header()?,
+                &first,
+                serde_json::to_string(&doc.ledger)?
+            ],
+        )?;
+        doc.bind(Binding {
+            agent: "Codex".into(),
+            mode: DeliveryMode::OnDemand,
+            project: Some(root.path().to_path_buf()),
+            folder: None,
+        })?;
+        save(&store, &mut doc, WriteAction::Deliver)?;
+        let targets = doc.bindings.clone();
+        let ledger = serde_json::to_value(&doc.ledger)?;
+        fs::write(source.join("SKILL.md"), "second")?;
+        let review = doc.history.check_selected(&source)?;
+        doc.history.apply_reviewed(&review, review.digest())?;
+        save(&store, &mut doc, WriteAction::Content)?;
+        doc.history.restore(&first)?;
+        save(&store, &mut doc, WriteAction::Content)?;
+        let saved = load(&store, &doc.id)?.unwrap();
+        assert_eq!(saved.body, "first");
+        assert_eq!(saved.bindings, targets);
+        assert_eq!(serde_json::to_value(&saved.ledger)?, ledger);
+        Ok(())
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use crate::clipboard::{self, Payload};
 use anyhow::{Result, anyhow, ensure};
 use std::{
-    ptr::{copy_nonoverlapping, null_mut},
+    ptr::null_mut,
     sync::atomic::{AtomicU32, Ordering},
 };
 use windows_sys::Win32::{
@@ -27,18 +27,44 @@ impl Drop for Open {
         }
     }
 }
+struct Lock(HGLOBAL);
+impl Drop for Lock {
+    fn drop(&mut self) {
+        unsafe {
+            GlobalUnlock(self.0);
+        }
+    }
+}
 struct Block(HGLOBAL);
 impl Block {
     fn new(bytes: &[u8]) -> Result<Self> {
-        ensure!(!bytes.is_empty(), "剪贴板数据为空");
-        let h = Self(unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) });
+        Self::filled(bytes.len(), |dst| dst.copy_from_slice(bytes))
+    }
+    fn text(text: &str) -> Result<Self> {
+        let size = (text.encode_utf16().count() + 1)
+            .checked_mul(2)
+            .ok_or_else(|| anyhow!("无法分配剪贴板内存"))?;
+        Self::filled(size, |dst| {
+            for (pair, unit) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(text.encode_utf16().chain([0]))
+            {
+                *pair = unit.to_le_bytes();
+            }
+        })
+    }
+    fn filled(size: usize, fill: impl FnOnce(&mut [u8])) -> Result<Self> {
+        ensure!(size != 0, "剪贴板数据为空");
+        ensure!(size <= isize::MAX as usize, "无法分配剪贴板内存");
+        // Receivers can read the entire allocation, including any rounded-up tail.
+        let h = Self(unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size) });
         ensure!(!h.0.is_null(), "无法分配剪贴板内存");
         let buffer = unsafe { GlobalLock(h.0) }.cast::<u8>();
         ensure!(!buffer.is_null(), "无法锁定剪贴板内存");
-        unsafe {
-            copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len());
-            GlobalUnlock(h.0);
-        }
+        let _lock = Lock(h.0);
+        fill(unsafe { std::slice::from_raw_parts_mut(buffer, size) });
         Ok(h)
     }
     fn transfer(mut self, format: u32) -> Result<()> {
@@ -70,11 +96,9 @@ fn format_id(name: &str) -> u32 {
         }
     }
 }
-fn bytes(format: u32) -> Option<Vec<u8>> {
-    if format == 0 || unsafe { IsClipboardFormatAvailable(format) } == 0 {
-        return None;
-    }
-    let h = unsafe { GetClipboardData(format) };
+// SAFETY: the source owns this handle for the entire call. No other code may
+// modify the block while it is locked. The callback cannot return a borrowed slice.
+unsafe fn with_bytes<T>(h: HGLOBAL, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
     if h.is_null() {
         return None;
     }
@@ -86,14 +110,10 @@ fn bytes(format: u32) -> Option<Vec<u8>> {
     if p.is_null() {
         return None;
     }
-    let data = unsafe { std::slice::from_raw_parts(p, n).to_vec() };
-    unsafe {
-        GlobalUnlock(h);
-    }
-    Some(data)
+    let _lock = Lock(h);
+    Some(read(unsafe { std::slice::from_raw_parts(p, n) }))
 }
-fn file_paths() -> Option<Vec<String>> {
-    let h = unsafe { GetClipboardData(CF_HDROP as u32) };
+fn file_paths(h: HGLOBAL) -> Option<Vec<String>> {
     if h.is_null() {
         return None;
     }
@@ -139,14 +159,48 @@ fn read_selected(seq: u32, skip_written: bool) -> Result<Read> {
     if sequence() != seq || (skip_written && LAST_WRITTEN.load(Ordering::Acquire) == seq) {
         return Ok(Read::Skip);
     }
+    // Open holds the clipboard for every borrowed format below.
+    Ok(unsafe {
+        read_formats(
+            skip_written,
+            |format| IsClipboardFormatAvailable(format) != 0,
+            |format| GetClipboardData(format),
+        )
+    })
+}
+// SAFETY: get must supply null or a valid, stable block for the requested format
+// until this call returns. This function does not take ownership of any handles.
+unsafe fn read_formats(
+    skip_written: bool,
+    available: impl Fn(u32) -> bool,
+    fetch: impl Fn(u32) -> HGLOBAL,
+) -> Read {
     let excluded = format_id("ExcludeClipboardContentFromMonitorProcessing");
-    if unsafe { IsClipboardFormatAvailable(excluded) } != 0
-        || bytes(format_id("CanIncludeInClipboardHistory"))
-            .is_some_and(|v| v.get(..4) == Some(&[0, 0, 0, 0]))
-    {
-        return Ok(Read::Skip);
+    let history = format_id("CanIncludeInClipboardHistory");
+    // A presence-only marker must never be fetched. If an advertised history
+    // policy cannot be read, do not assume permission to store the content.
+    if excluded == 0 || history == 0 || available(excluded) {
+        return Read::Skip;
     }
-    if let Some(paths) = file_paths()
+    if available(history) {
+        let allowed = unsafe {
+            with_bytes(fetch(history), |v| {
+                v.get(..4).is_some_and(|flag| flag != [0; 4])
+            })
+        };
+        if allowed != Some(true) {
+            return Read::Skip;
+        }
+    }
+    let get = |format| {
+        if format != 0 && available(format) {
+            fetch(format)
+        } else {
+            null_mut()
+        }
+    };
+    let bytes = |format| unsafe { with_bytes(get(format), <[u8]>::to_vec) };
+    if let Some(paths) = file_paths(get(CF_HDROP as u32))
         && let Some(data) = clipboard::files_bytes(&paths)
     {
         let mut formats = vec![(clipboard::FILES.into(), data)];
@@ -160,39 +214,41 @@ fn read_selected(seq: u32, skip_written: bool) -> Result<Read> {
                 }
             }
         }
-        return Ok(Read::Ready(Payload {
+        return Read::Ready(Payload {
             body: paths.join("\n"),
             kind: if images { "image" } else { "file" }.into(),
             formats,
-        }));
+        });
     }
-    let text = bytes(CF_UNICODETEXT as u32).and_then(|v| clipboard::read_utf16(&v));
+    let text = unsafe { with_bytes(get(CF_UNICODETEXT as u32), clipboard::read_utf16) }.flatten();
     // Many browsers offer a bitmap of the text selection as another representation.
     // When they supply text, keep the text and its rich equivalents together.
     if let Some(s) = text
         && !s.trim().is_empty()
     {
         let mut payload = Payload::text(s);
-        for format in [clipboard::HTML, clipboard::RTF] {
-            if let Some(data) = bytes(format_id(format)) {
-                payload.formats.push((format.into(), data));
-            }
+        let html = get(format_id(clipboard::HTML));
+        if let Some(data) = unsafe { with_bytes(html, |v| clipboard::html_buffer(v).to_vec()) } {
+            payload.formats.push((clipboard::HTML.into(), data));
         }
-        return Ok(Read::Ready(payload));
+        // RTF can contain binary runs with embedded NUL bytes.
+        if let Some(data) = bytes(format_id(clipboard::RTF)) {
+            payload.formats.push((clipboard::RTF.into(), data));
+        }
+        return Read::Ready(payload);
     }
     for name in [clipboard::PNG, clipboard::DIBV5, clipboard::DIB] {
         if let Some(data) = bytes(format_id(name)) {
-            return Ok(Read::Ready(Payload {
+            return Read::Ready(Payload {
                 body: "剪贴板图片".into(),
                 kind: "image".into(),
                 formats: vec![(name.into(), data)],
-            }));
+            });
         }
     }
-    Ok(Read::Empty)
+    Read::Empty
 }
-pub fn write(owner: HWND, text: &str, formats: Vec<(String, Vec<u8>)>) -> Result<()> {
-    ensure!(!owner.is_null(), "没有可用的剪贴板窗口");
+fn prepare(text: &str, formats: Vec<(String, Vec<u8>)>) -> Result<Vec<(u32, Block)>> {
     let mut blocks = Vec::new();
     for (name, mut data) in formats {
         if !matches!(
@@ -220,14 +276,16 @@ pub fn write(owner: HWND, text: &str, formats: Vec<(String, Vec<u8>)>) -> Result
         *f == format_id(clipboard::PNG) || *f == CF_DIB as u32 || *f == CF_DIBV5 as u32
     });
     if !text.is_empty() && !has_image {
-        blocks.push((
-            CF_UNICODETEXT as u32,
-            Block::new(&clipboard::utf16_bytes(text))?,
-        ));
+        blocks.push((CF_UNICODETEXT as u32, Block::text(text)?));
     }
     if blocks.is_empty() {
         return Err(anyhow!("这条记录没有可复制的内容"));
     }
+    Ok(blocks)
+}
+pub fn write(owner: HWND, text: &str, formats: Vec<(String, Vec<u8>)>) -> Result<()> {
+    ensure!(!owner.is_null(), "没有可用的剪贴板窗口");
+    let blocks = prepare(text, formats)?;
     let _open = Open::new(owner)?;
     ensure!(unsafe { EmptyClipboard() } != 0, "无法更新系统剪贴板");
     let result = blocks

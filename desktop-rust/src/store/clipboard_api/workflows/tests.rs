@@ -408,6 +408,64 @@ fn actual_loopback_preserves_permissions_queries_aliases_updates_collections_and
 }
 
 #[test]
+fn independent_switches_recheck_database_permissions_before_clipboard_actions() -> Result<()> {
+    use crate::clipboard_mode::Modules;
+    let dir = tempdir()?;
+    let store = Store::open(dir.path(), false)?;
+    fixture(&store)?;
+    store.set_setting(super::super::PERMISSION, "true")?;
+    let (send, recv) = async_channel::unbounded();
+    for bits in 0..8 {
+        let modules = Modules {
+            notifications: bits & 1 != 0,
+            library: bits & 2 != 0,
+            clipboard: bits & 4 != 0,
+        };
+        modules.save(&store)?;
+        let read = Store::reader(dir.path())?;
+        let expected = if modules.clipboard { 200 } else { 403 };
+        let body = json!({});
+        assert_eq!(history::history(&read, &body)?.0, expected);
+        assert_eq!(super::super::summary(&read, false)?.0, expected);
+        assert_eq!(super::super::summary(&read, true)?.0, expected);
+        let (status, insights) = queries::read(&read, "insights", &body)?;
+        assert_eq!(status, expected);
+        if !modules.library {
+            assert!(!insights.to_string().contains("/clipboard/promote"));
+        }
+        let access = modules.clipboard && modules.library;
+        let (status, items) = history::history(&read, &json!({"includeContent": true}))?;
+        assert_eq!(status, if access { 200 } else { 403 });
+        assert_eq!(items.to_string().contains("flutter build windows"), access);
+        if !access {
+            assert_eq!(actions::promote(&store, "normal", &body)?.0, 403);
+            assert_eq!(actions::collect(&store, &body)?.0, 403);
+            assert_eq!(desktop::capture(&store, &body, &send)?.0, 403);
+        }
+        if !modules.clipboard {
+            assert_eq!(
+                actions::patch(&store, "normal", &json!({"title":"blocked"}))?.0,
+                403
+            );
+            assert_eq!(
+                desktop::restore(&store, "normal", false, &body, &send)?.0,
+                403
+            );
+        }
+        assert!(recv.is_empty());
+    }
+    assert_eq!(
+        store.setting(super::super::PERMISSION).as_deref(),
+        Some("true")
+    );
+    assert_eq!(
+        store.body(Section::Clipboard, "normal")?,
+        "flutter build windows"
+    );
+    Ok(())
+}
+
+#[test]
 fn concurrent_patch_merges_tags_and_fallback_history_finds_unindexed_text() -> Result<()> {
     let dir = tempdir()?;
     let store = Store::open(dir.path(), false)?;

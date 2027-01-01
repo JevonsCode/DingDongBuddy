@@ -44,14 +44,25 @@ impl fmt::Debug for DesktopCommand {
     }
 }
 impl DesktopCommand {
-    pub(crate) fn run(self, w: &mut gpui::Window, c: &mut gpui::App) {
+    pub(crate) fn run(
+        self,
+        w: &mut gpui::Window,
+        c: &mut gpui::App,
+        mode: &crate::clipboard_mode::Mode,
+    ) {
+        let modules = mode.modules();
+        if !modules.clipboard || (!modules.library && matches!(&self, Self::Read { .. })) {
+            return;
+        }
         match self {
             Self::Read { until, reply } if Instant::now() < until => {
                 #[cfg(windows)]
                 {
+                    let mode = mode.clone();
                     c.background_executor()
                         .spawn(async move {
-                            if Instant::now() >= until {
+                            let modules = mode.modules();
+                            if Instant::now() >= until || !modules.library || !modules.clipboard {
                                 return;
                             }
                             let result =
@@ -108,7 +119,7 @@ pub(super) fn capture(
 ) -> Result<Reply> {
     let a = Access::read(&store.db)?;
     if !a.allowed {
-        return Ok(forbidden(a.only));
+        return Ok(a.denied());
     }
     let include = match super::query::flag(query, "includeSensitiveClipboard") {
         Ok(v) => v,
@@ -136,12 +147,12 @@ pub(super) fn capture(
     };
     let source = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "本机".to_owned());
     let Some(id) = store.capture_if(&payload, &source, |db| Ok(Access::read(db)?.allowed))? else {
-        return Ok(forbidden(Access::read(&store.db)?.only));
+        return Ok(Access::read(&store.db)?.denied());
     };
     let tx = store.db.unchecked_transaction()?;
     let mut a = Access::read(&tx)?;
     if !a.allowed {
-        return Ok(forbidden(a.only));
+        return Ok(a.denied());
     }
     a.content = true;
     a.sensitive = include;
@@ -221,6 +232,9 @@ pub(super) fn restore(
 ) -> Result<Reply> {
     let tx = store.db.unchecked_transaction()?;
     let a = Access::read(&tx)?;
+    if a.disabled {
+        return Ok(disabled());
+    }
     let alias = if snippet {
         match terms::normalized_alias(input) {
             Some(s) => Some(s),
@@ -311,6 +325,10 @@ pub(super) fn restore(
         }
     }
     drop(tx);
+    // Recheck after decoding large images, before queuing native I/O.
+    if !crate::clipboard_mode::Modules::read(&store.db)?.clipboard {
+        return Ok(disabled());
+    }
     let (reply, rx) = mpsc::sync_channel(1);
     if sender
         .try_send(Event::ClipboardIo(DesktopCommand::Write {
@@ -333,6 +351,9 @@ pub(super) fn restore(
     }
     let tx = store.db.unchecked_transaction()?;
     let access = Access::read(&tx)?;
+    if access.disabled {
+        return Ok(disabled());
+    }
     let mut out = json!({"status":"restored","id":id,"contentCharacterCount":chars});
     if let Some(name) = alias {
         out["alias"] = json!(name);

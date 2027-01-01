@@ -86,7 +86,11 @@ pub(super) fn initialize(db: &mut Connection, progress: Option<&IndexProgress>) 
         }
         tx.commit()?;
     }
-    db.execute_batch("CREATE INDEX IF NOT EXISTS cards_manual_order ON list_cards(section,pin_key,CASE WHEN pin_key=0 AND sort_key=9223372036854775807 THEN -9223372036854775808 ELSE sort_key END,time_key,id);
+    super::clip_computers::backfill(db)?;
+    // Cover status totals and exact group lookups without indexing clipboard rows.
+    db.execute_batch("CREATE INDEX IF NOT EXISTS library_flags ON list_cards(section,kind,enabled,pin_key) WHERE section='library';
+CREATE INDEX IF NOT EXISTS library_group ON list_labels(trim(label),rid) WHERE section='library' AND category='group';
+CREATE INDEX IF NOT EXISTS cards_manual_order ON list_cards(section,pin_key,CASE WHEN pin_key=0 AND sort_key=9223372036854775807 THEN -9223372036854775808 ELSE sort_key END,time_key,id);
 CREATE INDEX IF NOT EXISTS cards_manual_type ON list_cards(section,kind,pin_key,CASE WHEN pin_key=0 AND sort_key=9223372036854775807 THEN -9223372036854775808 ELSE sort_key END,time_key,id);")?;
     Ok(())
 }
@@ -125,32 +129,65 @@ impl Store {
         let mut result = HashSet::new();
         let mut short = Vec::new();
         let mut long = Vec::new();
-        for term in terms.iter().filter(|v| !v.is_empty()) {
+        let needles: Vec<_> = terms
+            .iter()
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
+            .collect();
+        if needles.is_empty() {
+            return Ok(result);
+        }
+        // The index worker moves rows between the queue and FTS atomically.
+        // Keep both reads in one snapshot, reusing the caller's transaction.
+        let _snapshot = self
+            .db
+            .is_autocommit()
+            .then(|| self.db.unchecked_transaction())
+            .transpose()?;
+        for term in &needles {
             let (table, token) = text_token(term);
             if table == "search_short" {
-                short.push((term, token));
+                short.push(token);
             } else {
-                long.push((term, token));
+                long.push(token);
             }
         }
         for (table, terms) in [("search_short", short), ("search_long", long)] {
             if terms.is_empty() {
                 continue;
             }
-            let sql = format!("SELECT c.id FROM {table} JOIN list_cards c ON c.rid={table}.rowid WHERE {table} MATCH ?1 AND c.section='library' AND c.kind<>'mcp'
-                UNION ALL SELECT i.id {PENDING_FROM} WHERE i.section='library' AND i.kind<>'mcp' AND EXISTS (SELECT 1 FROM json_each(?2) needle WHERE instr({SEARCH_TEXT},needle.value)>0)");
+            let sql = format!(
+                "SELECT c.id FROM {table} JOIN list_cards c ON c.rid={table}.rowid WHERE {table} MATCH ?1 AND c.section='library' AND c.kind<>'mcp'"
+            );
             let mut stmt = self.db.prepare_cached(&sql)?;
             for chunk in terms.chunks(64) {
-                let query = chunk
-                    .iter()
-                    .map(|(_, t)| t.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" OR ");
-                let raw =
-                    serde_json::to_string(&chunk.iter().map(|(raw, _)| *raw).collect::<Vec<_>>())?;
-                for item in stmt.query_map(params![query, raw], |r| r.get::<_, String>(0))? {
+                for item in stmt.query_map([chunk.join(" OR ")], |r| r.get::<_, String>(0))? {
                     result.insert(item?);
                 }
+            }
+        }
+        // Fold each pending document once across both token sizes and all chunks.
+        // Borrow just the current SQLite row and build no matcher on a ready index.
+        let mut stmt = self.db.prepare_cached(&format!(
+            "SELECT i.id,{SEARCH_TEXT} {PENDING_FROM} WHERE pc.section='library' AND i.kind<>'mcp'"
+        ))?;
+        let mut rows = stmt.query([])?;
+        let matcher = std::cell::LazyCell::new(|| {
+            if needles.len() == 1 {
+                return None;
+            }
+            let literals = needles.iter().map(|s| regex::escape(s)).collect::<Vec<_>>();
+            regex::Regex::new(&literals.join("|")).ok()
+        });
+        while let Some(row) = rows.next()? {
+            let text = row.get_ref(1)?.as_str()?;
+            let matches = match &*matcher {
+                Some(pattern) => pattern.is_match(text),
+                // A single literal or a matcher exceeding the regex size limit.
+                None => needles.iter().any(|s| text.contains(*s)),
+            };
+            if matches {
+                result.insert(row.get(0)?);
             }
         }
         Ok(result)
@@ -211,6 +248,7 @@ fn refresh_reporting(db: &Connection, progress: Option<&IndexProgress>) -> Resul
         SELECT ?3,?1,'source',s.value FROM items i LEFT JOIN item_meta m USING(section,id),
          json_each(CASE WHEN coalesce(json_array_length(m.sources),0)>0 THEN m.sources ELSE json_array(i.source) END) s
          WHERE i.section=?1 AND i.id=?2 AND s.type='text' AND s.value!=''")?;
+    let mut origins = db.prepare_cached(&super::clip_computers::project_one())?;
     let mut terms = ShortTerms::default();
     let mut ins_index =
         db.prepare_cached("INSERT OR REPLACE INTO search_long(rowid,body) VALUES(?1,?2)")?;
@@ -244,6 +282,7 @@ fn refresh_reporting(db: &Connection, progress: Option<&IndexProgress>) -> Resul
                 insert_groups.execute(params![section, id, rid])?;
                 insert_sources.execute(params![section, id, rid])?;
                 if section == "clip" || section == "archive" {
+                    origins.execute(params![section, id])?;
                     super::clipboard_api::project(db, &section, &id, rid)?;
                     if stored_clip_matcher.is_none() {
                         stored_clip_matcher = Some(super::clip_rules::current_matcher(db)?);
@@ -274,6 +313,26 @@ pub struct ListCursor {
     time: i64,
     id: String,
 }
+impl ListCursor {
+    pub(crate) fn new(
+        section: Section,
+        id: String,
+        sort: i64,
+        pinned: bool,
+        copies: u32,
+        updated: i64,
+    ) -> Self {
+        Self {
+            section,
+            id,
+            sort,
+            pin: -i64::from(pinned),
+            copies: -i64::from(copies),
+            time: updated.saturating_neg(),
+        }
+    }
+}
+
 pub struct ListPage {
     pub rows: Vec<Item>,
     pub next: Option<ListCursor>,
@@ -284,6 +343,7 @@ pub struct Filters {
     pub category: String,
     /// Orthogonal to group / pinned / archive in the compact clipboard view.
     pub clip_kind: String,
+    pub computer: String,
     pub source: String,
     pub sources: Vec<String>,
     pub rule_id: String,
@@ -346,6 +406,26 @@ impl Store {
             END
         )";
 
+    // An ordered section walk is efficient for common terms, but will read
+    // every card to prove there is no match. Probe at most 257 FTS rowids
+    // (never the text) to choose the cheaper plan. The probe is only a hint:
+    // the page statement rechecks the entire search in its own snapshot.
+    fn sparse_matches(&self, query: &str) -> Result<bool> {
+        let text = query.trim();
+        if text.is_empty() || text.contains('\0') {
+            return Ok(false);
+        }
+        let (table, token) = text_token(&text.to_lowercase());
+        let sql = format!(
+            "SELECT NOT EXISTS (SELECT 1 FROM search_text_pending LIMIT 1 OFFSET 256)
+             AND NOT EXISTS (SELECT 1 FROM {table} WHERE {table} MATCH ? LIMIT 1 OFFSET 256)"
+        );
+        Ok(self
+            .db
+            .prepare_cached(&sql)?
+            .query_row([token], |r| r.get(0))?)
+    }
+
     pub(crate) fn page_query(
         &self,
         section: Section,
@@ -364,7 +444,12 @@ impl Store {
         let counts = filters.copies_first && !library;
         let mut binds = Vec::<Value>::new();
         let mut sql=String::from("SELECT c.id,c.kind,c.title,c.preview,c.groups_text,c.source,c.updated,c.pinned,c.enabled,c.copies,c.sort_key,c.section
-            FROM list_cards c WHERE ");
+            FROM list_cards c ");
+        if self.sparse_matches(&filters.text)? {
+            // NOT INDEXED still permits exact INTEGER PRIMARY KEY (rid) lookups.
+            sql.push_str("NOT INDEXED ");
+        }
+        sql.push_str("WHERE ");
         if history_group {
             sql.push_str("(c.section='archive' OR (c.section='clip' AND NOT EXISTS(SELECT 1 FROM item_meta a WHERE a.section='archive' AND a.origin=c.id)))");
         } else {
@@ -379,7 +464,9 @@ impl Store {
         };
         filters.append_text(&mut sql, &mut binds, scope);
         if let Some(label) = group {
-            if history_group {
+            if library {
+                sql.push_str(" AND c.kind IN ('prompt','skill','mcp') AND c.rid IN (SELECT rid FROM list_labels WHERE section='library' AND category='group' AND trim(label)=?)");
+            } else if history_group {
                 sql.push_str(" AND c.rid IN (SELECT rid FROM list_labels WHERE section IN ('clip','archive') AND category='group' AND label=?)");
             } else {
                 sql.push_str(" AND c.rid IN (SELECT rid FROM list_labels WHERE section=? AND category='group' AND label=?)");
@@ -392,6 +479,9 @@ impl Store {
                 ":configurable" if library => {
                     sql.push_str(" AND c.kind IN ('prompt','skill','mcp')")
                 }
+                ":configurable-enabled" if library => {
+                    sql.push_str(" AND c.enabled=1 AND c.kind IN ('prompt','skill','mcp')")
+                }
                 ":configurable-pinned" if library => {
                     sql.push_str(" AND c.pin_key=-1 AND c.kind IN ('prompt','skill','mcp')")
                 }
@@ -401,6 +491,10 @@ impl Store {
                     binds.push(kind.to_owned().into());
                 }
             }
+        }
+        if !library && !filters.computer.is_empty() {
+            sql.push_str(" AND c.rid IN (SELECT rid FROM list_labels WHERE section IN ('clip','archive') AND category IN ('origin-computer','origin-device') AND label=?)");
+            binds.push(filters.computer.clone().into());
         }
         if !library && !filters.clip_kind.is_empty() {
             sql.push_str(" AND c.kind=?");
@@ -541,14 +635,14 @@ impl Store {
                 enabled: r.get(8)?,
                 copies: r.get(9)?,
             };
-            cursor = Some(ListCursor {
-                sort: r.get(10)?,
-                section: item.section,
-                pin: -i64::from(item.pinned),
-                copies: -i64::from(item.copies),
-                time: item.updated.saturating_neg(),
-                id: item.id.clone(),
-            });
+            cursor = Some(ListCursor::new(
+                item.section,
+                item.id.clone(),
+                r.get(10)?,
+                item.pinned,
+                item.copies,
+                item.updated,
+            ));
             result.push(item);
         }
         Ok(ListPage {

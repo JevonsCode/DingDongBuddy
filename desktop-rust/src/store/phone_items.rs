@@ -22,7 +22,9 @@ impl Store {
             "手机文本长度无效"
         );
         let tx = Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
-        if !host::accept_once(&tx, phone, request)? {
+        if !crate::clipboard_mode::Modules::read(&tx)?.clipboard
+            || !host::accept_once(&tx, phone, request)?
+        {
             return Ok(false);
         }
         let kind = classify::classify(text);

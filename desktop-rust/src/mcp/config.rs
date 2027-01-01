@@ -546,7 +546,7 @@ fn project_dir(project: &Path) -> Res<std::path::PathBuf> {
         .canonicalize()
         .map_err(|_| "无法解析项目路径".into())
 }
-fn proposed_content(
+pub(crate) fn proposed_content(
     existing: Option<&[u8]>,
     server: &Server,
     client: Client,
@@ -560,19 +560,13 @@ fn proposed_content(
         &entry(server, client)?,
     )
 }
-pub(crate) fn preview(server: &Server, client: Client, project: &Path) -> Res<String> {
-    let project = project_dir(project)?;
-    let (_, target) = target_for(client, &project, false)?;
-    let existing = read_bounded(&target, 4 * 1024 * 1024)?;
-    let state = match proposed_content(existing.as_deref(), server, client)? {
-        None => "配置已一致",
-        Some(_) if existing.is_some() => "预计更新",
-        Some(_) => "预计创建",
-    };
-    Ok(format!(
-        "{state} {}",
-        target.strip_prefix(&project).unwrap_or(&target).display()
-    ))
+pub(crate) fn manual_target(
+    client: Client,
+    project: &Path,
+) -> Res<(std::path::PathBuf, std::path::PathBuf)> {
+    let base = project_dir(project)?;
+    let (_, target) = target_for(client, &base, false)?;
+    Ok((base, target))
 }
 pub fn install(server: &Server, client: Client, project: &Path) -> Res<String> {
     let project = project_dir(project)?;

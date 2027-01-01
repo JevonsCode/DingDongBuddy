@@ -1,4 +1,5 @@
 mod codex;
+pub(crate) use codex::{ThreadFlags, notification_flags};
 pub(crate) mod codex_rpc;
 mod native;
 #[cfg(test)]

@@ -8,6 +8,7 @@ pub(crate) const CHOICE: &str = "legacy.upgrade.v1";
 const FILES: &[&str] = &[
     "clipboard-history.sqlite",
     "resource-library.json",
+    crate::resource_transfer::HISTORY_FILE,
     "agent-activity.json",
     "trigger-groups.json",
     "shared_preferences.json",
@@ -178,7 +179,7 @@ pub(super) fn protect_history(tx: &Transaction<'_>, report: &mut Imported) -> Re
 
 // Called only while the destination's IMMEDIATE transaction still owns the
 // writer slot. A second connection reads the last committed state, including WAL.
-pub(super) fn backup(profile: &Path) -> Result<()> {
+pub(crate) fn backup(profile: &Path) -> Result<()> {
     let root = profile.join("Migration Backups");
     fs::create_dir_all(&root)?;
     let _guard = crate::skill_packages::pin_selected_directory(&root)?;

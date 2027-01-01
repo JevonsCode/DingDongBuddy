@@ -5,6 +5,8 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use std::{rc::Rc, time::Duration};
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod installer;
 
 pub(crate) struct ReleasePanel {
     store: Rc<Store>,
@@ -15,15 +17,21 @@ pub(crate) struct ReleasePanel {
     feed: Option<Feed>,
     error: String,
     checked: Option<String>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    installed: bool,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    job: Option<installer::Job>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    finished: bool,
 }
 impl ReleasePanel {
     pub(crate) fn new(store: Rc<Store>, appearance: Appearance, cx: &mut Context<Self>) -> Self {
         let feed = store
             .setting("release-feed-cache")
-            .and_then(|s| serde_json::from_str(&s).ok());
+            .and_then(|s| releases::cached(&s));
         let checked = store.setting("release-last-check");
         let include_beta = store.setting(releases::BETA).as_deref() == Some("true");
-        let consent = store.setting(releases::CONSENT).as_deref() != Some("disabled");
+        let consent = crate::lifecycle::consent(&store.db).unwrap_or(false);
         let mut panel = Self {
             store,
             appearance,
@@ -32,6 +40,12 @@ impl ReleasePanel {
             consent,
             feed,
             checked,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            installed: releases::windows_update::installed(),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            job: None,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            finished: false,
             error: String::new(),
         };
         panel.sync_lifecycle(cx);
@@ -53,6 +67,9 @@ impl ReleasePanel {
         panel
     }
     fn sync_lifecycle(&self, cx: &mut Context<Self>) {
+        if !self.consent || crate::lifecycle::isolated() {
+            return;
+        }
         let dir = self.store.dir.clone();
         cx.background_executor()
             .spawn(async move {
@@ -60,20 +77,39 @@ impl ReleasePanel {
             })
             .detach();
     }
+    fn installing(&self) -> bool {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            self.job.is_some() || self.finished
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            false
+        }
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    fn handed_off(&self) -> bool {
+        false
+    }
     fn check(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.installing() {
             return;
         }
         self.busy = true;
         self.error.clear();
         let language = crate::locale::language_code();
+        let beta = self.include_beta;
         cx.spawn(async move |weak, c| {
             let result = c
                 .background_executor()
-                .spawn(async move { releases::fetch(language) })
+                .spawn(async move { releases::fetch(language, beta) })
                 .await;
             let _ = weak.update(c, |s, c| {
                 s.busy = false;
+                if s.include_beta != beta {
+                    s.check(c);
+                    return;
+                }
                 let checked = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
                 if let Err(err) = s.store.set_setting("release-last-check", &checked) {
                     s.error = err.to_string();
@@ -99,8 +135,12 @@ impl ReleasePanel {
         cx.notify();
     }
     pub(crate) fn reload_preferences(&mut self, cx: &mut Context<Self>) {
-        self.include_beta = self.store.setting(releases::BETA).as_deref() == Some("true");
-        self.consent = self.store.setting(releases::CONSENT).as_deref() != Some("disabled");
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        self.cancel_download();
+        if !self.handed_off() {
+            self.include_beta = self.store.setting(releases::BETA).as_deref() == Some("true");
+        }
+        self.consent = crate::lifecycle::consent(&self.store.db).unwrap_or(false);
         cx.notify();
     }
     pub(crate) fn available(&self) -> bool {
@@ -200,8 +240,8 @@ impl Render for ReleasePanel {
                         ))
                     }),
             )
-            .child(check);
-        let preview = cfg!(feature = "preview") || releases::VERSION.contains("-dev.");
+            .when(!self.installing(), |v| v.child(check.flex_none()));
+        let preview = crate::lifecycle::isolated();
         let controls = form_card(p)
             .child(described_form_row(
                 p,
@@ -217,10 +257,7 @@ impl Render for ReleasePanel {
                     consent,
                     p,
                     cx.listener(move |s, _, _, c| {
-                        if let Err(err) = s.store.set_setting(
-                            releases::CONSENT,
-                            if consent { "disabled" } else { "enabled" },
-                        ) {
+                        if let Err(err) = crate::lifecycle::set_consent(&s.store.db, !consent) {
                             s.error = err.to_string();
                         } else {
                             s.consent = !consent;
@@ -235,30 +272,53 @@ impl Render for ReleasePanel {
                 "允许安装测试版（Beta）",
                 "同时检查测试版。测试版可能不够稳定。",
                 true,
-                switch_control(
-                    "release-beta",
-                    beta,
-                    p,
-                    cx.listener(move |s, _, _, c| {
-                        if let Err(err) = s
-                            .store
-                            .set_setting(releases::BETA, if beta { "false" } else { "true" })
-                        {
-                            s.error = err.to_string();
-                        } else {
-                            s.include_beta = !beta;
-                        }
-                        c.notify();
-                        c.refresh_windows();
-                    }),
-                ),
+                if self.handed_off() {
+                    row()
+                        .h(px(32.))
+                        .px(px(3.))
+                        .opacity(0.5)
+                        .child(switch_track(beta, p))
+                        .into_any_element()
+                } else {
+                    switch_control(
+                        "release-beta",
+                        beta,
+                        p,
+                        cx.listener(move |s, _, _, c| {
+                            if s.handed_off() {
+                                return;
+                            }
+                            if let Err(err) = s
+                                .store
+                                .set_setting(releases::BETA, if beta { "false" } else { "true" })
+                            {
+                                s.error = err.to_string();
+                            } else {
+                                s.include_beta = !beta;
+                                #[cfg(all(windows, target_arch = "x86_64"))]
+                                s.cancel_download();
+                                s.error.clear();
+                                if s.include_beta
+                                    && !std::env::args_os().any(|arg| arg == "--profile")
+                                {
+                                    s.check(c);
+                                }
+                            }
+                            c.notify();
+                            c.refresh_windows();
+                        }),
+                    )
+                    .into_any_element()
+                },
             ));
-        let mut view = column()
-            .gap(px(16.))
-            .child(status)
-            .when(!self.error.is_empty(), |v| {
-                v.child(label(self.error.clone(), 12., p.danger))
-            });
+        let mut view = column().gap(px(16.)).child(status);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(progress) = self.update_actions(p, cx) {
+            view = view.child(form_card(p).p(px(14.)).child(progress));
+        }
+        view = view.when(!self.error.is_empty(), |v| {
+            v.child(label(self.error.clone(), 12., p.danger))
+        });
         if available
             && let Some(target) = target
             && !target.notes.is_empty()

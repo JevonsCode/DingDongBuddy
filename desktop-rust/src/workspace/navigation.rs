@@ -16,6 +16,7 @@ fn notice_shadow(p: Palette) -> BoxShadow {
 
 impl Workspace {
     pub(super) fn workspace_tabs(&self, p: Palette, w: &Window, cx: &mut Context<Self>) -> Div {
+        let modules = self.status.clipboard_mode.modules();
         let names = ["动态", "资源库", "剪贴板"].map(crate::locale::ui);
         let keys = self.status.shortcuts.borrow();
         let show_key = self.shortcut_modifiers != 0
@@ -24,7 +25,9 @@ impl Workspace {
                 .workspaces
                 .iter()
                 .any(|key| key.modifiers() == self.shortcut_modifiers);
-        let width = ((f32::from(w.viewport_size().width) - 2. * SIDE_INSET) / 3.).clamp(34., 150.);
+        let width = ((f32::from(w.viewport_size().width) - 2. * SIDE_INSET)
+            / modules.count().max(1) as f32)
+            .clamp(34., 150.);
         let size = 13.;
         let with_icons = names.iter().all(|name| {
             crate::panel::fitted_line(name, px((width - 40.).max(1.)), size, FontWeight::NORMAL, w)
@@ -36,7 +39,7 @@ impl Workspace {
                     != *name
             });
         let pos = self.thumb();
-        if (pos - self.tab as f32).abs() > 0.001 {
+        if (pos - modules.position(self.tab)).abs() > 0.001 {
             w.request_animation_frame();
         }
         let mut tabs = row().relative().flex_shrink_0().h(px(TAB_HEIGHT)).child(
@@ -51,6 +54,9 @@ impl Workspace {
         );
         let requests = self.mascot.read(cx).requests;
         for (i, name) in names.into_iter().enumerate() {
+            if !modules.allows(i) {
+                continue;
+            }
             let active = self.tab == i;
             let suspended = !active
                 && ((i == 1 && self.inline_prompt.is_some())
@@ -90,9 +96,10 @@ impl Workspace {
                     .justify_center()
                     .rounded(px(crate::design::LIST_RADIUS))
                     .cursor_pointer()
-                    .when(!active && (pos - self.tab as f32).abs() < 0.001, |r| {
-                        r.hover(move |v| v.bg(rgb(p.field)))
-                    })
+                    .when(
+                        !active && (pos - modules.position(self.tab)).abs() < 0.001,
+                        |r| r.hover(move |v| v.bg(rgb(p.field))),
+                    )
                     .on_click(cx.listener(move |s, _, w, c| s.navigate(i, w, c)))
                     .when(
                         icons_only || suspended || show_key || (i == 0 && requests > 0),
@@ -140,6 +147,7 @@ impl Workspace {
     pub(super) fn list_toolbar(&self, p: Palette, w: &Window, cx: &mut Context<Self>) -> Div {
         let library = self.tab == 1;
         let history = self.content.read(cx);
+        let total = history.library.total;
         let count = (!history.loading && history.len > 0)
             .then(|| crate::locale::item_count(history.len, history.has_more()));
         let monitoring = self.status.monitoring.get();
@@ -221,6 +229,13 @@ impl Workspace {
                                                 s.set_filter(f.to_owned(), c)
                                             }),
                                         )
+                                        .when(ix == 0 && w.viewport_size().width >= px(400.), |b| {
+                                            b.gap(px(4.)).child(super::library_filters::badge(
+                                                total,
+                                                self.filter.is_empty(),
+                                                p,
+                                            ))
+                                        })
                                         .px(px(if compact { 2. } else { 6. }))
                                         .rounded_full()
                                     }),
@@ -253,6 +268,7 @@ impl Workspace {
                     })
                     .child(self.actions_button(p, cx)),
             )
+            .when(library, |el| el.child(self.library_filters(p, w, cx)))
             .when(!library && filters, |el| {
                 el.child(self.history_filters(p, w, cx))
             })
@@ -264,7 +280,7 @@ impl Workspace {
             self.cancelled_draft.is_some() && self.notice == crate::locale::ui("已取消拼接");
         row()
             .absolute()
-            .bottom(px(if self.status.clipboard_mode.get() {
+            .bottom(px(if self.status.clipboard_mode.modules().count() < 2 {
                 10.
             } else {
                 TAB_HEIGHT + 2. * TAB_PADDING + 1. + SIDE_INSET

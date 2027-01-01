@@ -22,6 +22,7 @@ pub(crate) struct TimingEditor {
     start: Entity<InputState>,
     end: Entity<InputState>,
     notice: String,
+    conflict: bool,
 }
 impl EventEmitter<TimingDone> for TimingEditor {}
 impl EventEmitter<DialogRequest> for TimingEditor {}
@@ -51,6 +52,7 @@ impl TimingEditor {
             start,
             end,
             notice: String::new(),
+            conflict: false,
         }
     }
     pub(crate) fn set_attention_only(&mut self, value: bool, cx: &mut Context<Self>) {
@@ -91,7 +93,52 @@ impl TimingEditor {
                     || parse_minute(&self.end.read(c).value()).ok()
                         != Some(self.base.quiet_hours.end_minute))
     }
+    pub(crate) fn reload(&mut self, discard: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let current = match self.store.reminder_timing() {
+            Ok(value) => value,
+            Err(error) => {
+                self.notice = error.to_string();
+                cx.notify();
+                return;
+            }
+        };
+        if !discard && current == self.base {
+            if self.conflict {
+                self.conflict = false;
+                self.notice.clear();
+                cx.notify();
+            }
+            return;
+        }
+        if !discard && self.dirty(cx) {
+            self.conflict = true;
+            self.notice.clear();
+            cx.notify();
+            return;
+        }
+        self.base = current.clone();
+        self.draft = current;
+        self.restore_times(w, cx);
+        self.notice.clear();
+        self.conflict = false;
+        cx.notify();
+    }
+    fn restore_times(&self, w: &mut Window, cx: &mut Context<Self>) {
+        for (input, minutes) in [
+            (&self.start, self.base.quiet_hours.start_minute),
+            (&self.end, self.base.quiet_hours.end_minute),
+        ] {
+            let next = format_minute(minutes);
+            if input.read(cx).value().as_ref() != next {
+                input.update(cx, |v, c| v.set_value(next, w, c));
+            }
+        }
+    }
     pub(crate) fn save(&mut self, cx: &mut Context<Self>) {
+        if self.conflict {
+            cx.notify();
+            return;
+        }
         let result = (|| {
             let mut value = self.draft.clone();
             if value.quiet_hours.enabled {
@@ -100,24 +147,34 @@ impl TimingEditor {
                 value.quiet_hours.end_minute = parse_minute(self.end.read(cx).value().as_ref())?;
             }
             if self.embedded && self.base == value {
-                return Ok(());
+                return Ok(false);
             }
             self.store.save_reminder_timing(&self.base, &value)?;
             // Keep the saved times in the draft too. Disabling quiet hours after a
             // successful edit must not write the original times back to storage.
             self.draft = value.clone();
             self.base = value;
-            Ok::<(), anyhow::Error>(())
+            Ok::<bool, anyhow::Error>(true)
         })();
         match result {
-            Ok(()) if self.embedded => {
+            Ok(saved) => {
                 self.notice.clear();
+                if saved {
+                    cx.emit(TimingDone);
+                }
                 cx.notify();
             }
-            Ok(()) => cx.emit(TimingDone),
             Err(error) => {
-                let message = error.to_string();
-                self.notice = crate::locale::search_term(&message).map_or(message, str::to_owned);
+                self.conflict = self
+                    .store
+                    .reminder_timing()
+                    .is_ok_and(|current| current != self.base);
+                self.notice = if self.conflict {
+                    String::new()
+                } else {
+                    let message = error.to_string();
+                    crate::locale::search_term(&message).map_or(message, str::to_owned)
+                };
                 cx.notify();
             }
         }
@@ -165,7 +222,12 @@ impl Render for TimingEditor {
                     "quiet-hours",
                     quiet.enabled,
                     p,
-                    cx.listener(|s, _, _, c| {
+                    cx.listener(|s, _, w, c| {
+                        // Disabling saves the last valid times. Do not let an
+                        // invalid, now hidden input block re-enabling them.
+                        if s.embedded && !s.draft.quiet_hours.enabled && !s.conflict {
+                            s.restore_times(w, c);
+                        }
                         s.draft.quiet_hours.enabled = !s.draft.quiet_hours.enabled;
                         s.changed(c);
                     }),
@@ -251,6 +313,22 @@ impl Render for TimingEditor {
                         .into_any_element()
                 }
             })
+            .when(self.conflict, |v| {
+                v.child(
+                    row()
+                        .flex_none()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(label("其他窗口已更新时段。当前草稿未保存。", 12., p.danger))
+                        .child(button(
+                            "reload-timing",
+                            "放弃草稿并重新读取",
+                            false,
+                            p,
+                            cx.listener(|s, _, w, c| s.reload(true, w, c)),
+                        )),
+                )
+            })
             .when(!self.notice.is_empty(), |v| {
                 v.child(label(self.notice.clone(), 12., p.danger))
             })
@@ -267,13 +345,25 @@ impl Render for TimingEditor {
                             p,
                             cx.listener(|_, _, _, c| c.emit(DialogRequest::Cancel)),
                         ))
-                        .child(button(
-                            "save-timing",
-                            "保存",
-                            true,
-                            p,
-                            cx.listener(|s, _, _, c| s.save(c)),
-                        )),
+                        .when(self.conflict, |r| {
+                            r.child(
+                                row()
+                                    .h(px(32.))
+                                    .px(px(11.))
+                                    .rounded(px(9.))
+                                    .bg(rgb(p.field))
+                                    .child(label("保存", 13., p.dim)),
+                            )
+                        })
+                        .when(!self.conflict, |r| {
+                            r.child(button(
+                                "save-timing",
+                                "保存",
+                                true,
+                                p,
+                                cx.listener(|s, _, _, c| s.save(c)),
+                            ))
+                        }),
                 )
             })
     }

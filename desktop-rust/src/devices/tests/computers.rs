@@ -100,6 +100,162 @@ fn fixture(dir: &Path, id: &str, name: &str) -> Result<(Store, SocketAddrV4)> {
     store.set_setting("device.localName", name)?;
     Ok((store, addr.to_string().parse()?))
 }
+#[test]
+fn hidden_device_history_survives_visible_clear_and_reload() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path(), false)?;
+    storage::init(&store.db)?;
+    let mut files = files::Files::load(&store)?;
+    for (filename, item) in [
+        ("dingdong-resources.json", None),
+        ("fixture.json", Some(files::BUNDLE.to_string())),
+    ] {
+        let path = dir.path().join(filename);
+        fs::write(&path, b"synthetic payload")?;
+        let frame = files.start(
+            &store,
+            files::Route {
+                peer: "fixture",
+                device: "PC",
+                version: 2,
+                lan: true,
+            },
+            path,
+            item,
+        )?;
+        files.control(
+            &store,
+            "fixture",
+            frame.value["id"].as_str().unwrap(),
+            "cancel",
+            false,
+        )?;
+    }
+    drop(files);
+    let mut files = files::Files::load(&store)?;
+    assert_eq!(files.views().len(), 2);
+    for mask in 0..8 {
+        let modules = Modules {
+            notifications: mask & 1 != 0,
+            library: mask & 2 != 0,
+            clipboard: mask & 4 != 0,
+        };
+        assert_eq!(allows_peer(modules, true), mask & 6 != 0);
+        assert_eq!(allows_peer(modules, false), mask & 5 != 0);
+        for job in files.views() {
+            assert_eq!(job.name, "dingdong-resources.json");
+            assert_eq!(
+                job.visible(modules),
+                if job.bundle {
+                    modules.library
+                } else {
+                    modules.clipboard
+                }
+            );
+        }
+    }
+    Modules {
+        library: false,
+        ..Modules::default()
+    }
+    .save(&store)?;
+    files.clear_history(&store)?;
+    assert_eq!(files.views().len(), 1);
+    assert!(files.views()[0].bundle);
+    drop(files);
+    let mut files = files::Files::load(&store)?;
+    assert_eq!(files.views().len(), 1);
+    assert!(files.views()[0].bundle);
+    Modules {
+        clipboard: false,
+        ..Modules::default()
+    }
+    .save(&store)?;
+    files.clear_history(&store)?;
+    assert!(files.views().is_empty());
+    assert_eq!(
+        fs::read(dir.path().join("dingdong-resources.json"))?,
+        b"synthetic payload"
+    );
+    Ok(())
+}
+
+#[test]
+fn queued_files_pause_only_for_their_own_module_and_never_cross_routes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path(), false)?;
+    storage::init(&store.db)?;
+    let mut files = files::Files::load(&store)?;
+    let route = || files::Route {
+        peer: "fixture",
+        device: "PC",
+        version: 2,
+        lan: true,
+    };
+    let path = dir.path().join("example.txt");
+    fs::write(&path, b"synthetic payload")?;
+    let clip = files.start(&store, route(), path.clone(), Some("clip".into()))?;
+    let bundle = files.start(&store, route(), path.clone(), Some(files::BUNDLE.into()))?;
+    let offer = json!({"type":"transfer.offer","id":"incoming","request":"one","name":"fixture.txt","size":8,"fingerprint":"test","resume":true});
+    assert_eq!(
+        files.handle(&store, "peer", "PC", true, &offer)?[0].value["offset"],
+        0
+    );
+    let modules = Modules {
+        clipboard: false,
+        ..Modules::default()
+    };
+    modules.save(&store)?;
+    assert!(!files.can_send(&store, &clip, true)?);
+    assert!(files.can_send(&store, &bundle, true)?);
+    assert!(files.start(&store, route(), path.clone(), None).is_err());
+    let chunk =
+        json!({"type":"transfer.chunk","id":"incoming","request":"two","itemId":files::BUNDLE});
+    assert_eq!(
+        files.handle(&store, "peer", "PC", true, &chunk)?[0].value["error"],
+        "item_unavailable"
+    );
+    let mut queued = VecDeque::new();
+    files.pause_disabled(&store, modules, &mut queued)?;
+    assert_eq!(
+        files.views().iter().filter(|j| j.state == "paused").count(),
+        2
+    );
+    assert!(
+        files
+            .control(
+                &store,
+                "fixture",
+                clip.value["id"].as_str().unwrap(),
+                "resume",
+                false
+            )?
+            .is_empty()
+    );
+    Modules {
+        library: false,
+        ..Modules::default()
+    }
+    .save(&store)?;
+    assert!(!files.can_send(&store, &bundle, true)?);
+    assert!(
+        files
+            .start(&store, route(), path.clone(), Some(files::BUNDLE.into()))
+            .is_err()
+    );
+    let resumed = files.control(
+        &store,
+        "fixture",
+        clip.value["id"].as_str().unwrap(),
+        "resume",
+        false,
+    )?;
+    assert_eq!(resumed.len(), 1);
+    assert!(files.can_send(&store, &resumed[0], true)?);
+    assert_eq!(fs::read(path)?, b"synthetic payload");
+    Ok(())
+}
+
 fn count(app: &Controller) -> usize {
     app.snapshot()
         .peers

@@ -34,7 +34,7 @@ impl CatalogCache {
     pub fn reply(
         &mut self,
         scope: &str,
-        active: Value,
+        mut active: Value,
         known: Option<&str>,
         delta: bool,
         presentation: &Value,
@@ -50,7 +50,7 @@ impl CatalogCache {
                     .iter()
                     .find(|e| e.scope == scope && known == Some(e.hash.as_str()))
             {
-                change = Some(diff(&base.manifest, &next, &active));
+                change = Some(diff(&base.manifest, &next, &mut active));
             }
             self.entries.retain(|e| e.scope != scope || e.hash != hash);
             self.entries.push_back(Snapshot {
@@ -66,9 +66,13 @@ impl CatalogCache {
             return json!({"status":"ok","unchanged":true,"hash":hash});
         }
         if let Some(change) = change {
-            return json!({"status":"ok","mode":"delta","baseHash":known,"hash":hash,"delta":change});
+            let mut response = json!({"status":"ok","mode":"delta","baseHash":known,"hash":hash});
+            response["delta"] = change;
+            return response;
         }
-        json!({"status":"ok","active":active,"hash":hash})
+        let mut response = json!({"status":"ok","hash":hash});
+        response["active"] = active;
+        response
     }
 }
 fn manifest(active: &Value) -> Option<Manifest> {
@@ -88,7 +92,7 @@ fn manifest(active: &Value) -> Option<Manifest> {
     }
     Some(output)
 }
-fn diff(previous: &Manifest, current: &Manifest, active: &Value) -> Value {
+fn diff(previous: &Manifest, current: &Manifest, active: &mut Value) -> Value {
     let mut upsert = Map::new();
     let mut remove = Map::new();
     let mut order = Map::new();
@@ -105,7 +109,7 @@ fn diff(previous: &Manifest, current: &Manifest, active: &Value) -> Value {
             .iter()
             .enumerate()
             .filter(|(_, (id, v))| old.get(id).copied() != Some(v))
-            .map(|(index, _)| active[key][index].clone())
+            .map(|(index, _)| active[key][index].take())
             .collect::<Vec<_>>();
         let removed = from
             .iter()
@@ -125,12 +129,36 @@ fn diff(previous: &Manifest, current: &Manifest, active: &Value) -> Value {
             );
         }
     }
-    json!({"upsert":upsert,"remove":remove,"order":order})
+    let mut delta = json!({"remove":remove,"order":order});
+    delta["upsert"] = Value::Object(upsert);
+    delta
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_and_delta_replies_transfer_large_prompt_buffers() {
+        let mut cache = CatalogCache::default();
+        let mut known = None;
+        for stamp in ["first", "second"] {
+            let active = json!({"prompts":[{"id":"p","content":stamp.repeat(100_000)}]});
+            let body = active["prompts"][0]["content"].as_str().unwrap().as_ptr();
+            let expected = version(&("session", &active, &Value::Null));
+            let out = cache.reply("session", active, known.as_deref(), true, &Value::Null);
+            let list = if known.is_some() {
+                &out["delta"]["upsert"]
+            } else {
+                &out["active"]
+            };
+            assert_eq!(
+                list["prompts"][0]["content"].as_str().unwrap().as_ptr(),
+                body
+            );
+            assert_eq!(out["hash"], &expected[..12]);
+            known = Some(expected[..12].to_owned());
+        }
+    }
     #[test]
     fn acknowledgement_delta_order_and_scope() {
         let mut cache = CatalogCache::default();

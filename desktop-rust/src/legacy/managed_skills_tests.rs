@@ -718,3 +718,215 @@ fn flat_fallback_never_accepts_an_external_hint_or_bypasses_a_digest() -> Result
     assert_eq!((report.unavailable_skills, report.skill_packages), (3, 0));
     Ok(())
 }
+
+fn flutter_history(old: &Path) -> Result<(PathBuf, PathBuf)> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let root = old.join("Skill History");
+    fs::create_dir_all(root.join("manifests"))?;
+    fs::create_dir_all(root.join("snapshots"))?;
+    let store = |v: Value| -> Result<String> {
+        let bytes = serde_json::to_vec(&v)?;
+        let key = sha256_hex(&bytes);
+        fs::write(root.join(format!("snapshots/{key}.json")), bytes)?;
+        Ok(key)
+    };
+    let plain = store(
+        json!({"document":"draft","title":"Draft","sourceUrl":null,"hasPackage":false,"directories":[],"files":{}}),
+    )?;
+    let package = |body: &str, bytes: &[u8], exec: bool| {
+        json!({
+        "document":body,"title":"Sample","sourceUrl":"https://example.invalid/not-imported",
+        "hasPackage":true,"directories":["assets","references","references/empty"],
+        "files":{"SKILL.md":{"executable":false,"data":STANDARD.encode(body)},
+                 "assets/p.bin":{"executable":exec,"data":STANDARD.encode(bytes)}}})
+    };
+    let mut previous = package("earlier", &[0, 255, 1], true);
+    previous["sourceUrl"] = json!("https://github.com/sample/tide/tree/main/skills/demo");
+    let earlier = store(previous)?;
+    let head = store(package("body", RAW_PAYLOAD, false))?;
+    let entry = |n: usize, source: &str, key: &str| json!({"number":n,"source":source,"snapshotId":key,"createdAt":format!("2026-12-0{n}T01:02:03.000Z")});
+    let mut again = entry(4, "restored", &head);
+    again["restoredFrom"] = json!(2);
+    let index = json!({"resourceId":"r","format":1,"versions":[entry(1,"initial",&plain),entry(2,"online",&head),entry(3,"manual",&earlier),again]});
+    let path = root.join(format!("manifests/{}.json", sha256_hex(b"r")));
+    fs::write(&path, serde_json::to_vec(&index)?)?;
+    Ok((path, root.join(format!("snapshots/{earlier}.json"))))
+}
+
+#[test]
+fn flutter_versions_keep_order_duplicate_restores_and_survive_removing_source() -> Result<()> {
+    let base = tempfile::tempdir()?;
+    let old = base.path().join("old");
+    let profile = base.path().join("profile");
+    let (row, _) = make(&old, "r", false);
+    write_library(&old, &[row]);
+    flutter_history(&old)?;
+    let source = crate::legacy::upgrade::Source::selected(old.clone());
+    let first = source.run(&profile)?;
+    assert_eq!(
+        (
+            first.skill_packages,
+            first.skill_versions,
+            first.deferred_skill_histories
+        ),
+        (1, 4, 0)
+    );
+    assert_eq!(source.run(&profile)?.skill_versions, 0);
+    fs::rename(&old, base.path().join("removed"))?;
+    let store = crate::store::Store::open(&profile, false)?;
+    let mut doc = crate::skill_store::load(&store, "r")?.unwrap();
+    assert_eq!(doc.version, 2);
+    assert!(doc.bindings.is_empty());
+    assert_eq!(doc.body, "body");
+    let h = &mut doc.history;
+    assert_eq!(h.revision_digests().len(), 4);
+    assert_eq!(h.revision_digests()[1], h.revision_digests()[3]);
+    assert_eq!(h.revision(0)?.body()?, "draft");
+    assert_eq!(
+        h.imported_at(2).unwrap().to_rfc3339(),
+        "2026-12-03T01:02:03+00:00"
+    );
+    let earlier = h.revision_digests()[2].clone();
+    assert!(h.restore(&earlier)?);
+    let mut bytes = Vec::new();
+    h.current().copy_file("assets/p.bin", &mut bytes)?;
+    assert_eq!(bytes, [0, 255, 1]);
+    assert_eq!(h.current().body()?, "earlier");
+    assert!(h.current().empty_directories().contains("references/empty"));
+    let header = h.to_header()?;
+    assert!(!header.contains("example.invalid"));
+    let saved: Value = serde_json::from_str(&header)?;
+    assert_eq!(saved["flutter"][2]["executable"], json!(["assets/p.bin"]));
+    assert_eq!(saved["events"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        fs::read(base.path().join("existing-project/native/previous/keep"))?,
+        b"preexisting target"
+    );
+    Ok(())
+}
+
+#[test]
+fn flutter_versions_corruption_is_atomic_and_repair_does_not_reimport_package() -> Result<()> {
+    let base = tempfile::tempdir()?;
+    let old = base.path().join("old");
+    let profile = base.path().join("profile");
+    let (row, _) = make(&old, "r", false);
+    write_library(&old, &[row]);
+    let (path, prior) = flutter_history(&old)?;
+    let source = crate::legacy::upgrade::Source::selected(old.clone());
+    let bytes = fs::read(&prior)?;
+    fs::write(&prior, b"{}")?;
+    let first = source.run(&profile)?;
+    assert_eq!(
+        (
+            first.skill_packages,
+            first.skill_versions,
+            first.deferred_skill_histories
+        ),
+        (1, 0, 1)
+    );
+    fs::write(&prior, bytes)?;
+    let original: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    for (pointer, value) in [
+        ("/resourceId", json!("other")),
+        ("/versions/0/number", json!(2)),
+        ("/versions/3/restoredFrom", json!(4)),
+        ("/versions/1/snapshotId", json!("../x")),
+        (
+            "/versions/3/snapshotId",
+            original["versions"][2]["snapshotId"].clone(),
+        ),
+    ] {
+        let mut bad = original.clone();
+        *bad.pointer_mut(pointer).unwrap() = value;
+        fs::write(&path, serde_json::to_vec(&bad)?)?;
+        let report = source.run(&profile)?;
+        assert_eq!(
+            (report.deferred_skill_histories, report.skill_versions),
+            (1, 0),
+            "{pointer}"
+        );
+    }
+    fs::write(&path, serde_json::to_vec(&original)?)?;
+    {
+        let store = crate::store::Store::open(&profile, false)?;
+        assert_eq!(
+            crate::skill_store::load(&store, "r")?
+                .unwrap()
+                .history
+                .revision_digests()
+                .len(),
+            1
+        );
+        store.db.execute(
+            "UPDATE items SET title='Local title',pinned=1 WHERE section='library' AND id='r'",
+            [],
+        )?;
+    }
+    let fixed = source.run(&profile)?;
+    assert_eq!(
+        (
+            fixed.skill_packages,
+            fixed.skill_versions,
+            fixed.deferred_skill_histories
+        ),
+        (0, 4, 0)
+    );
+    let store = crate::store::Store::open(&profile, false)?;
+    let doc = crate::skill_store::load(&store, "r")?.unwrap();
+    assert_eq!(doc.title, "Local title");
+    assert_eq!(doc.history.revision_digests().len(), 4);
+    Ok(())
+}
+#[test]
+fn upgrade_restore_only_the_selected_github_source_and_block_duplicates() -> Result<()> {
+    use crate::bridge::library_api::document;
+    use crate::skill_store::{
+        load,
+        revision::{Expected, Restored, restore},
+    };
+    let base = tempfile::tempdir()?;
+    let old = base.path().join("old");
+    let profile = base.path().join("profile");
+    let (row, _) = make(&old, "r", false);
+    write_library(&old, &[row]);
+    flutter_history(&old)?;
+    let first = crate::legacy::upgrade::Source::selected(old.clone()).run(&profile)?;
+    assert_eq!(first.skill_versions, 4);
+    fs::rename(old, base.path().join("offline"))?;
+    let store = crate::store::Store::open(&profile, false)?;
+    let get = || Ok::<_, anyhow::Error>(document::get(&store.db, "r")?.unwrap());
+    let pack = load(&store, "r")?.unwrap();
+    assert!(get()?["updateURL"].is_null());
+    let url = "https://github.com/sample/tide/tree/main/skills/demo";
+    assert_eq!(pack.history.update_source(2), Some(url));
+    assert_eq!(pack.history.update_source(3), Some(""));
+    assert!(pack.history.comparison_snapshot(2)?.files()["assets/p.bin"].executable);
+    let Restored::Package(prev) = restore(&store, Expected::Package(&pack), 2)? else {
+        panic!()
+    };
+    assert_eq!(get()?["updateURL"], url);
+    let snap = Snapshot::inspect_selected(Path::new(get()?["packagePath"].as_str().unwrap()))?;
+    assert_eq!(snap.digest(), prev.history.current_digest());
+    assert_eq!(snap.files()["assets/p.bin"].executable, cfg!(unix));
+    let Restored::Package(local) = restore(&store, Expected::Package(&prev), 3)? else {
+        panic!()
+    };
+    assert!(get()?["updateURL"].is_null());
+    document::insert_resource(
+        &store.db,
+        &json!({"id":"other","type":"skill","title":"Other","content":"test","updatedAt":"2026-12-03T01:02:03Z",
+        "updateURL":"https://github.com/SAMPLE/tide/blob/dev/skills/demo/SKILL.md"}),
+    )?;
+    let before = get()?;
+    assert!(
+        restore(&store, Expected::Package(&local), 2)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("已关联其他 Skill")
+    );
+    assert_eq!(get()?, before);
+    assert_eq!(load(&store, "r")?.unwrap().version, local.version);
+    Ok(())
+}

@@ -100,6 +100,9 @@ pub(crate) fn summary(
     groups: bool,
 ) -> anyhow::Result<(u16, serde_json::Value)> {
     let tx = store.db.unchecked_transaction()?;
+    if !crate::clipboard_mode::Modules::read(&tx)?.clipboard {
+        return Ok(super::workflows::disabled());
+    }
     let section = if groups { "archive" } else { "clip" };
 
     let overview = overview_data(&tx, section)?;

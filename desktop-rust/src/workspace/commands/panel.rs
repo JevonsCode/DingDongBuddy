@@ -27,9 +27,7 @@ impl Workspace {
             && !data.loading
             && data.error.is_none()
         {
-            self.selected
-                .as_deref()
-                .and_then(|id| data.index_of(id))
+            self.selected_index(data)
                 .filter(|ix| self.pending_selection.is_none() && self.visible_rows().contains(ix))
                 .and_then(|ix| data.get(ix))
                 .cloned()
@@ -40,11 +38,18 @@ impl Workspace {
             .as_ref()
             .map(|item| self.item_commands(item))
             .unwrap_or_default();
+        let modules = self.status.clipboard_mode.modules();
         entries.extend(tools(
             self.tab,
-            self.status.clipboard_mode.get(),
+            modules == crate::clipboard_mode::Modules::legacy(true),
             self.current_composer().is_some(),
         ));
+        entries.retain(|entry| match entry.kind {
+            Command::Switch(tab) => modules.allows(tab),
+            Command::Reminders | Command::FindActivity => modules.notifications,
+            Command::Folder => modules.library,
+            _ => true,
+        });
         if self.filters_open
             && let Some(filter) = entries.iter_mut().find(|v| v.kind == Command::Filters)
         {
@@ -171,7 +176,7 @@ impl ActionPanel {
         }
         match e.keystroke.key.as_str() {
             "escape" => self.finish(None, w, c),
-            "k" if e.keystroke.modifiers.control => self.finish(None, w, c),
+            "k" if keyboard::command_modifier(e.keystroke.modifiers) => self.finish(None, w, c),
             "enter" if self.search.read(c).focus_handle(c).is_focused(w) => {
                 if let Some(item) = self.matches.get(self.current) {
                     self.finish(Some(item.kind), w, c);

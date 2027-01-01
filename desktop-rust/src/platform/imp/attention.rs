@@ -40,6 +40,14 @@ fn update(edit: impl FnOnce(&mut State) -> bool) {
     }
 }
 
+pub(crate) fn set_tray_idle(value: TrayIdle) {
+    update(|s| {
+        let changed = std::mem::replace(&mut s.idle, value) != value;
+        // Store the latest fallback even while a notification owns the icon.
+        changed && s.tray.badges.is_empty()
+    });
+}
+
 pub fn set_tray_state(value: crate::store::tray::TrayState) {
     update(|s| {
         if s.tray == value {
@@ -118,11 +126,11 @@ struct Surface {
 
 impl Surface {
     fn refresh(&mut self, host: HWND) {
-        let (tray, revision, card, dark) = {
+        let (tray, idle, revision, card, dark) = {
             let s = state();
-            (s.tray.clone(), s.revision, s.card.clone(), s.dark)
+            (s.tray.clone(), s.idle, s.revision, s.card.clone(), s.dark)
         };
-        self.tray.refresh(host, tray);
+        self.tray.refresh(host, tray, idle);
         if self.revision == revision && self.dark == dark {
             return;
         }

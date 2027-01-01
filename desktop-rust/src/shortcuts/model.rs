@@ -186,17 +186,17 @@ impl Chord {
     pub fn reserved_workspace(&self) -> bool {
         let mods = self.modifiers();
 
-        if mods == MOD_CTRL && self.key == "F" {
+        if mods == PRIMARY
+            && (matches!(self.key.as_str(), "F" | "R")
+                || (MAC && matches!(self.key.as_str(), "Q" | "W")))
+        {
             return true;
         }
-        if mods == MOD_CTRL && self.key == "R" {
-            return true;
-        }
-        if mods == MOD_ALT && self.key == "F4" {
+        if !MAC && mods == MOD_ALT && self.key == "F4" {
             return true;
         }
 
-        if mods & MOD_CTRL != 0
+        if mods & PRIMARY != 0
             && self.key.len() == 1
             && matches!(self.key.as_bytes()[0], b'1'..=b'9')
         {
@@ -345,6 +345,16 @@ pub(crate) fn parse_global(input: &str) -> Result<Chord> {
     Ok(chord)
 }
 pub(crate) fn parse_workspaces(input: &str) -> Result<[Chord; 3]> {
+    decode_workspaces(input, false)
+}
+
+pub(crate) fn saved_workspaces(input: &str) -> Result<[Chord; 3]> {
+    // Beta allowed custom Command chords on macOS. Keep an existing user's
+    // explicit choices on upgrade without offering these keys for new bindings.
+    decode_workspaces(input, MAC)
+}
+
+fn decode_workspaces(input: &str, allow_beta: bool) -> Result<[Chord; 3]> {
     let value = serde_json::from_str::<serde_json::Value>(input)?;
     let obj = value.as_object().ok_or_else(|| anyhow!("必须是对象"))?;
     let mut result = [Chord::default(), Chord::default(), Chord::default()];
@@ -356,7 +366,15 @@ pub(crate) fn parse_workspaces(input: &str) -> Result<[Chord; 3]> {
             if chord.modifiers() == 0 {
                 return Err(anyhow!("至少需要一个修饰键"));
             }
-            if chord.reserved_workspace() {
+            if chord.reserved_workspace()
+                && !(allow_beta
+                    && chord.primary
+                    && !chord.secondary
+                    && matches!(
+                        chord.key.as_str(),
+                        "Q" | "W" | "F" | "R" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+                    ))
+            {
                 return Err(anyhow!("工作区快捷键不能占用保留键"));
             }
             result[i] = chord;

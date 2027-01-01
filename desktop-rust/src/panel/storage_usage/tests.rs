@@ -12,6 +12,55 @@ fn count(store: &Store, sql: &str) -> Result<u64> {
 }
 
 #[test]
+fn usage_counts_utf8_and_binary_bytes_once_across_sections() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path(), false)?;
+    let body = "测试\0🌐".repeat(32_768);
+    let id = "样本";
+    let before = measure(dir.path())?;
+    store.set_setting("用量测试", &body)?;
+    for section in ["clip", "archive"] {
+        store.db.execute(
+            "INSERT INTO items(section,id,kind,title,body,groups,source,updated)
+             VALUES(?,?,'image','快照',?,'[]','QA',1)",
+            params![section, id, body],
+        )?;
+    }
+    store.db.execute_batch(
+        "INSERT INTO item_meta(section,id,document,tags,sources,origin)
+         VALUES('clip','样本','{}','[]','[]','来源');
+         INSERT INTO thumbnails VALUES('clip','样本',zeroblob(128));
+         INSERT INTO clipboard_formats VALUES('clip','样本','PNG',zeroblob(65536)),
+                                              ('clip','样本','DIB',zeroblob(777));
+         INSERT INTO activity(id,source,message,stamp) VALUES(1,'QA','完成🌐',1);
+         INSERT INTO activity_context(id,document) VALUES(1,'{}');",
+    )?;
+    let after = measure(dir.path())?;
+    assert!(after.database_error.is_none());
+    let item = id.len() + "image快照[]QA".len() + body.len();
+    for (category, bytes) in [
+        (
+            Category::Images,
+            item + "{}[][]来源PNGDIB".len() + 128 + 65536 + 777,
+        ),
+        (Category::Archive, item),
+        (Category::Activity, "QA完成🌐{}".len()),
+        (Category::Configuration, "用量测试".len() + body.len()),
+    ] {
+        let amount = after.get(category);
+        assert_eq!(
+            amount.bytes - before.get(category).bytes,
+            bytes as u64,
+            "{category:?}"
+        );
+        if category != Category::Configuration {
+            assert_eq!(amount.count, 1, "{category:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn unreadable_database_keeps_physical_totals_and_disables_unmeasured_categories() -> Result<()> {
     let profile = tempfile::tempdir()?;
     fs::write(
@@ -27,6 +76,50 @@ fn unreadable_database_keeps_physical_totals_and_disables_unmeasured_categories(
     assert!(!report.available(Category::Images));
     assert!(report.available(Category::AdapterHistory));
     assert_eq!(report.get(Category::AdapterHistory).bytes, 14);
+    Ok(())
+}
+
+#[test]
+fn adapter_cleanup_rechecks_disabled_modules_before_removing_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path(), false)?;
+    let history = dir.path().join("Agent Adapter History");
+    fs::create_dir(&history)?;
+    let revision = history.join("synthetic.yaml");
+    fs::write(&revision, b"synthetic")?;
+    crate::clipboard_mode::Modules::legacy(true).save(&store)?;
+    assert!(clear(dir.path(), Category::AdapterHistory).is_err());
+    assert_eq!(fs::read(&revision)?, b"synthetic");
+    crate::clipboard_mode::Modules::default().save(&store)?;
+    clear(dir.path(), Category::AdapterHistory)?;
+    assert!(!revision.exists());
+    Ok(())
+}
+
+#[test]
+fn disabled_history_rejects_already_open_cleanup_confirmation() -> Result<()> {
+    use crate::clipboard_mode::Modules;
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path(), false)?;
+    store.capture("retained synthetic entry", "text", "QA")?;
+    let disabled = Modules {
+        clipboard: false,
+        ..Default::default()
+    };
+    disabled.save(&store)?;
+    assert!(!Category::Text.visible(disabled));
+    assert!(Category::Activity.visible(disabled));
+    assert!(clear(dir.path(), Category::Text).is_err());
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM items WHERE section='clip'")?,
+        1
+    );
+    Modules::default().save(&store)?;
+    clear(dir.path(), Category::Text)?;
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM items WHERE section='clip'")?,
+        0
+    );
     Ok(())
 }
 

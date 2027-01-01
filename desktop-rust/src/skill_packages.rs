@@ -60,7 +60,7 @@ fn category(path: &str) -> Category {
     }
 }
 
-fn diff(old: &Snapshot, new: &Snapshot) -> Vec<FileChange> {
+pub(crate) fn diff(old: &Snapshot, new: &Snapshot) -> Vec<FileChange> {
     let mut keys: std::collections::BTreeSet<&String> = std::collections::BTreeSet::new();
     for key in old.files().keys() {
         keys.insert(key);
@@ -163,12 +163,15 @@ impl Review {
 pub struct PackageHistory {
     current: Snapshot,
     events: Vec<String>,
+    flutter: Vec<snapshot::flutter::Origin>,
 }
 
 #[derive(serde::Deserialize)]
 struct HistoryHeader {
     format: u8,
     events: Vec<String>,
+    #[serde(default)]
+    flutter: Vec<snapshot::flutter::Origin>,
 }
 
 impl PackageHistory {
@@ -179,12 +182,20 @@ impl PackageHistory {
     }
 
     pub fn import_into(objects: &Objects, root: &Path) -> io::Result<Self> {
-        let snapshot = Snapshot::read_into(objects, root)?;
+        Self::initial(Snapshot::read_into(objects, root)?)
+    }
+
+    pub(crate) fn bundled(objects: &Objects, files: &[(&str, &[u8])]) -> io::Result<Self> {
+        Self::initial(Snapshot::from_bytes(objects, files)?)
+    }
+
+    fn initial(snapshot: Snapshot) -> io::Result<Self> {
         snapshot.persist_manifest()?;
         let digest = snapshot.digest();
         Ok(Self {
             current: snapshot,
             events: vec![digest],
+            flutter: Vec::new(),
         })
     }
 
@@ -198,6 +209,14 @@ impl PackageHistory {
 
     pub fn revision_digests(&self) -> &[String] {
         &self.events
+    }
+
+    pub(crate) fn revision(&self, index: usize) -> io::Result<Snapshot> {
+        let digest = self
+            .events
+            .get(index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown Skill revision"))?;
+        Snapshot::load_manifest(self.current.objects()?, digest)
     }
 
     pub fn check_selected(&self, path: &Path) -> io::Result<Review> {
@@ -245,6 +264,11 @@ impl PackageHistory {
             return Ok(false);
         }
         let historical = Snapshot::load_manifest(self.current.objects()?, digest)?;
+        // A valid manifest alone cannot guarantee that all attachments still
+        // exist. Verify the entire target before changing the active revision.
+        for path in historical.files().keys() {
+            historical.copy_file(path, &mut io::sink())?;
+        }
         self.current = historical;
         self.events.push(digest.to_string());
         Ok(true)
@@ -255,10 +279,13 @@ impl PackageHistory {
         struct Header<'a> {
             format: u32,
             events: &'a [String],
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            flutter: &'a Vec<snapshot::flutter::Origin>,
         }
         let header = Header {
             format: 2,
             events: &self.events,
+            flutter: &self.flutter,
         };
         serde_json::to_string(&header).map_err(io::Error::other)
     }
@@ -268,6 +295,7 @@ impl PackageHistory {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if header.format != 2
             || header.events.is_empty()
+            || header.flutter.len() > header.events.len()
             || !header.events.iter().all(|event| objects::valid_hash(event))
         {
             return Err(io::Error::new(
@@ -280,6 +308,7 @@ impl PackageHistory {
         Ok(Self {
             current,
             events: header.events,
+            flutter: header.flutter,
         })
     }
 }
@@ -323,6 +352,14 @@ pub(crate) fn open_selected_file(selected: &Path, name: &str) -> std::io::Result
 
 pub(crate) fn pin_selected_directory(root: &Path) -> io::Result<Vec<std::fs::File>> {
     snapshot::pin_directory(root)
+}
+
+/// User-selected projects must never acquire a managed package marker.
+pub(crate) fn pin_config_directory(root: &Path) -> io::Result<Vec<std::fs::File>> {
+    let guards = pin_selected_directory(root)?;
+    #[cfg(windows)]
+    let guards = snapshot::permit_child_writes(guards, root)?;
+    Ok(guards)
 }
 
 pub(crate) fn writable_owned_child(

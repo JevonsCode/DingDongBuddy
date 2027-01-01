@@ -165,6 +165,7 @@ impl Page {
     pub(crate) fn editor_min_size(&self) -> Size<Pixels> {
         let (width, height) = match self {
             Self::New | Self::Edit(_) => (492., 440.),
+            Self::Delete(Section::Library, _) => (385., 268.),
             Self::Scope(_) => (372., 380.),
             Self::OrganizeClip(_) => (374., 462.),
             Self::ClipOrganizer | Self::SavePrompt(_) => (398., 420.),
@@ -188,7 +189,7 @@ impl Panel {
         self.confirm_edit(Action::RemoveArchive, w, cx);
     }
 
-    fn editor_changed(&self, cx: &App) -> bool {
+    pub(super) fn editor_changed(&self, cx: &App) -> bool {
         if self.embedded_editor {
             return false;
         }
@@ -273,7 +274,9 @@ impl Panel {
             match pending.action {
                 Action::Close => w.remove_window(),
                 Action::Cancel => self.cancel_inline(w, cx),
-                Action::Replace(next) => self.replace(*next, w, cx),
+                Action::Replace(next) => {
+                    self.replace(*next, w, cx);
+                }
                 Action::RemoveArchive => self.save_clip(true, w, cx),
             }
         }
@@ -306,6 +309,9 @@ impl Panel {
     }
 
     pub(crate) fn request_replace(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
+        if self.removing {
+            return;
+        }
         // These single-instance pages own their navigation and drafts. A
         // second visit should only bring the existing view to the front.
         if self.dialog.confirming()
@@ -336,10 +342,11 @@ impl Panel {
     }
 
     pub(crate) fn request_close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .clip_organizer
-            .as_ref()
-            .is_some_and(|editor| editor.read(cx).saving())
+        if self.removing
+            || self
+                .clip_organizer
+                .as_ref()
+                .is_some_and(|editor| editor.read(cx).saving())
         {
             return;
         }
@@ -377,6 +384,7 @@ impl Panel {
             Page::New | Page::Edit(_) | Page::SavePrompt(_) | Page::Scope(_) => {
                 self.resource_paging(e, cx)
             }
+            Page::ClipRecord(_) => self.record_key(e, w, cx),
             Page::Detail(_) => self
                 .mcp_view
                 .as_ref()
@@ -429,7 +437,10 @@ impl Panel {
         }
         let inline = (!self.embedded_editor || matches!(self.page, Page::New | Page::Edit(_)))
             && (self.page.guards_close()
-                || matches!(self.page, Page::AgentAdapters | Page::Detail(_)));
+                || matches!(
+                    self.page,
+                    Page::AgentAdapters | Page::Detail(_) | Page::ClipRecord(_)
+                ));
         // This version of gpui-component binds document navigation to the
         // macOS keyboard shortcuts only. Reuse its actions on Windows so
         // selection, scrolling and UTF-16 offsets stay under input control.
@@ -516,11 +527,6 @@ impl Panel {
             && (save || key == "escape")
         {
             return organizer.update(cx, |s, c| s.key(save, w, c));
-        }
-        if key == "escape" && self.show_qr {
-            self.show_qr = false;
-            cx.notify();
-            return true;
         }
         false
     }

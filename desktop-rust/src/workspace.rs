@@ -1,10 +1,14 @@
 pub(crate) mod clipboard_row;
 mod commands;
 mod compose;
+pub(crate) mod computer_filter;
 mod favorites;
 mod filters;
 mod header;
+mod history_keys;
+use history_keys::HistoryKeys;
 mod keyboard;
+mod library_filters;
 pub(crate) mod mascot;
 mod navigation;
 mod onboarding;
@@ -13,11 +17,12 @@ mod today;
 mod tray_exposure;
 mod upgrade;
 use crate::{
+    clipboard_mode::Modules,
     design::*,
-    paged_list::PagedList,
+    paged_list::{PagedList, RowKey},
     panel::{Page, Panel},
     platform,
-    store::{Filters, Item, Section, Store},
+    store::{Filters, Item, Section, Store, clip_groups::GroupView},
 };
 use gpui::{prelude::*, *};
 use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
@@ -52,6 +57,7 @@ enum Transfer {
 }
 
 pub struct Workspace {
+    applied_modules: Modules,
     language: &'static str,
     pub store: Rc<Store>,
     pub tab: usize,
@@ -59,31 +65,35 @@ pub struct Workspace {
     pub theme: Appearance,
     search: Entity<InputState>,
     query: String,
+    clipboard_search: String,
     filter: String,
     clip_kind: String,
+    computer: computer_filter::ComputerFilter,
     filters_open: bool,
     content: Entity<PagedList>,
-    pending_selection: Option<usize>,
+    pending_selection: Option<(usize, ScrollStrategy)>,
     keyboard_selection: bool,
     actions: Option<Entity<commands::ActionPanel>>,
     scroll: UniformListScrollHandle,
+    back_to_top: BackToTop,
     sources: Vec<String>,
     source: String,
     sort_copies: bool,
     rule_id: String,
     rule_options: Vec<(String, String)>,
     groups: Vec<String>,
-    selected: Option<String>,
-    control_down: bool,
+    selected: Option<RowKey>,
+    history_keys: HistoryKeys,
+    group_strip: history_keys::GroupStrip,
     composer: Option<compose::Composer>,
     cancelled_draft: Option<compose::Composer>,
     shortcut_modifiers: u32,
-    find_started: Option<Instant>,
+    find_hold: Option<(HistoryKeys, Task<()>)>,
     pages: HashMap<&'static str, (WindowHandle<Root>, WeakEntity<Panel>)>,
     motion_from: f32,
     motion_at: Instant,
     notice: String,
-    copied: Option<(Section, String, i64)>,
+    copied: Option<(RowKey, i64)>,
     notice_expiry: Option<Task<()>>,
     inline_prompt: Option<Entity<crate::template_form::TemplateForm>>,
     activity_view: Entity<crate::activity_feed::ActivityFeed>,
@@ -111,12 +121,14 @@ impl Workspace {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|n| *n < 3)
             .unwrap_or(0);
-        let mode = crate::clipboard_mode::Mode::new(crate::clipboard_mode::enabled(&store));
-        let tab = if mode.get() { 2 } else { default_tab };
+        let modules = Modules::load(&store);
+        let mode = crate::clipboard_mode::Mode::new(modules);
+        let tab = modules.active(default_tab).unwrap_or(default_tab);
         let search = cx.new(|c| InputState::new(w, c).placeholder(search_prompt(tab)));
         // AppKit can update or cancel marked text without an InputEvent::Change.
         cx.observe(&search, |s, state, cx| {
             if sync_search_query(&mut s.query, state.read(cx).text()) {
+                s.find_hold = None;
                 // A wider query can still contain the previously selected
                 // item at a different index. Start fresh, but keep the draft.
                 s.reset_selection();
@@ -127,29 +139,40 @@ impl Workspace {
         let theme = store.setting("theme").unwrap_or_else(|| "light".into());
         let loaded_port_preference =
             crate::api_port::preference(&store).unwrap_or(crate::api_port::DEFAULT);
-        let monitoring = store.setting("monitoring").as_deref() == Some("true");
+        let monitoring = modules.monitoring(&store);
         let content = cx.new(|_| PagedList::new(store.dir.clone(), Section::Clipboard));
         cx.observe(&content, |s, list, c| {
             let data = list.read(c);
-            if !data.loading {
-                if let Some(ix) = s.pending_selection
-                    && let Some(item) = data.get(ix)
+            if !data.loading
+                && let Some(e) = &data.error
+            {
+                s.notice = e.clone();
+            }
+            if !data.loading
+                && data.error.is_none()
+                && s.tab == 1
+                && let Some(name) = s.filter.strip_prefix(":group:")
+                && !data.library.groups.iter().any(|(key, _)| key == name)
+            {
+                s.set_filter(String::new(), c);
+                return;
+            }
+            if !data.loading && !s.back_to_top.is_returning() {
+                if let Some((ix, direction)) = s.pending_selection
+                    && !data.fetching_row(ix)
                 {
-                    s.selected = Some(item.id.clone());
+                    // A shorter or empty final page must not block further keys.
                     s.pending_selection = None;
-                    s.scroll.scroll_to_item(ix, ScrollStrategy::Bottom);
-                } else if s.selected.is_none()
-                    || s.selected
-                        .as_ref()
-                        .is_some_and(|id| data.index_of(id).is_none())
-                {
+                    if let Some(item) = data.get(ix) {
+                        s.selected = Some(RowKey::new(item));
+                        s.scroll.scroll_to_item(ix, direction);
+                    }
+                }
+                if s.selected_index(data).is_none() {
                     s.selected = data
                         .get(s.first_visible(c))
                         .or_else(|| data.get(0))
-                        .map(|i| i.id.clone());
-                }
-                if let Some(e) = &data.error {
-                    s.notice = e.clone();
+                        .map(RowKey::new);
                 }
             }
             c.notify();
@@ -174,14 +197,17 @@ impl Workspace {
             cx.new(|c| mascot::Mascot::new(store.dir.clone(), appearance.clone(), mode.get(), c));
         cx.observe(&mascot, |_, _, c| c.notify()).detach();
         let header_issues =
-            cx.new(|c| header::HeaderIssues::new(store.dir.clone(), !mode.get(), c));
+            cx.new(|c| header::HeaderIssues::new(store.dir.clone(), modules.library, c));
         cx.observe(&header_issues, |_, _, c| c.notify()).detach();
         cx.observe(&release, |_, _, c| c.notify()).detach();
         let opacity = crate::design::saved_opacity(&store);
         let devices =
             cx.new(|c| crate::device_panel::DeviceModel::new(&store, shortcut_events.clone(), c));
         let mut previous = devices.read(cx).connected_count();
-        cx.observe(&devices, move |_, model, c| {
+        cx.observe(&devices, move |s, model, c| {
+            if s.computer.sync(model.read(c)) && s.tab == 2 {
+                s.reload(c);
+            }
             let count = model.read(c).connected_count();
             if count != previous {
                 previous = count;
@@ -231,6 +257,10 @@ impl Workspace {
             if window.is_window_active() {
                 s.refresh_first_use(c);
             } else {
+                s.history_keys = HistoryKeys::Other;
+                s.shortcut_modifiers = 0;
+                s.find_hold = None;
+                c.notify();
                 #[cfg(target_os = "macos")]
                 {
                     crate::platform::forget_window();
@@ -240,6 +270,7 @@ impl Workspace {
         })
         .detach();
         let mut this = Self {
+            applied_modules: modules,
             welcome,
             store,
             language: "",
@@ -248,14 +279,17 @@ impl Workspace {
             focus: cx.focus_handle(),
             theme: appearance,
             query: String::new(),
+            clipboard_search: String::new(),
             filter: String::new(),
             clip_kind: String::new(),
+            computer: Default::default(),
             filters_open: false,
             content,
             pending_selection: None,
             keyboard_selection: false,
             actions: None,
             scroll: UniformListScrollHandle::default(),
+            back_to_top: Default::default(),
             sources: Vec::new(),
             source: String::new(),
             sort_copies: false,
@@ -263,13 +297,14 @@ impl Workspace {
             rule_options: Vec::new(),
             groups: vec![],
             selected: None,
-            control_down: false,
+            history_keys: HistoryKeys::Other,
+            group_strip: Default::default(),
             composer: None,
             cancelled_draft: None,
             shortcut_modifiers: 0,
-            find_started: None,
+            find_hold: None,
             pages: HashMap::new(),
-            motion_from: tab as f32,
+            motion_from: modules.position(tab),
             motion_at: Instant::now(),
             notice: String::new(),
             copied: None,
@@ -304,6 +339,9 @@ impl Workspace {
         if monitoring {
             this.observe_pasteboard(cx);
         }
+        if tab == 2 {
+            this.filter = GroupView::Popup.load(&this.store);
+        }
         this.reload(cx);
         this.refresh_first_use(cx);
         this
@@ -311,6 +349,14 @@ impl Workspace {
     pub fn colors(&self, w: &Window) -> Palette {
         self.theme.colors(w)
     }
+    fn selected_index(&self, data: &PagedList) -> Option<usize> {
+        data.index_of(self.selected.as_ref()?)
+    }
+
+    fn is_selected(&self, item: &Item) -> bool {
+        self.selected.as_ref().is_some_and(|key| key.matches(item))
+    }
+
     fn section(&self) -> Section {
         if self.tab == 1 {
             Section::Library
@@ -319,40 +365,47 @@ impl Workspace {
         }
     }
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        self.check_composition(cx);
-        if self.filters_open || self.has_history_filter() {
-            if self.tab == 2 {
-                self.rule_options = self
-                    .store
-                    .clip_rules()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|rule| rule.enabled)
-                    .map(|rule| (rule.id.clone(), rule.display_name().to_owned()))
-                    .collect();
-                if !self.rule_options.iter().any(|(id, _)| id == &self.rule_id) {
-                    self.rule_id.clear();
-                }
-            }
-            self.groups = self.store.groups(self.section()).unwrap_or_default();
-            self.sources = if self.tab == 2 {
-                self.store.history_sources(&self.filter).unwrap_or_default()
-            } else {
-                vec![]
-            };
+        let modules = self.status.clipboard_mode.modules();
+        if !modules.allows(self.tab) {
+            cx.notify();
+            return;
+        }
+        if modules.clipboard {
+            self.check_composition(cx);
+        }
+        if self.tab == 1 {
+            self.content.update(cx, |list, _| list.invalidate_library());
+        } else if self.tab == 2 && (self.filters_open || self.has_history_filter()) {
+            let groups = self.store.groups(Section::Clipboard);
+            self.refresh_history_options(groups);
         }
         self.refresh_activity(cx);
         self.load_list(false, cx);
     }
     pub fn refresh_activity(&self, cx: &mut Context<Self>) {
-        if self.tab == 0 {
+        if self.tab == 0 && self.status.clipboard_mode.modules().notifications {
             self.activity_view.update(cx, |s, c| s.refresh(c));
         }
+    }
+    #[cfg(windows)]
+    pub(crate) fn preview_tray_sleep(&self, c: &mut Context<Self>) {
+        self.mascot.update(c, |m, c| m.preview_sleep(c));
     }
     pub(crate) fn captured_mascot(&self, cx: &mut Context<Self>) {
         self.mascot.update(cx, |m, c| m.captured(c));
     }
+    pub(crate) fn refresh_on_show(&mut self, cx: &mut Context<Self>) {
+        if self.tab == 1 || self.current_composer().is_some_and(|d| !d.is_empty()) {
+            self.reload(cx);
+        } else {
+            self.refresh_activity(cx);
+        }
+    }
     pub fn open_tray(&mut self, toggle: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.status.clipboard_mode.modules().count() == 0 {
+            self.present(Page::Settings, w, cx);
+            return;
+        }
         self.tray_ack.take();
         let ids = if self.status.clipboard_mode.get() {
             Vec::new()
@@ -373,6 +426,9 @@ impl Workspace {
             w.focus(&self.focus);
             true
         };
+        if opening {
+            self.refresh_on_show(cx);
+        }
         let Some(epoch) = epoch.filter(|_| opening) else {
             return;
         };
@@ -445,15 +501,17 @@ impl Workspace {
     }
     pub fn reminders_changed(&self, cx: &mut Context<Self>) {
         self.refresh_activity(cx);
-        if let Some((_, panel)) = self.pages.get("reminders") {
-            let panel = panel.clone();
-            cx.defer(move |c| {
-                let _ = panel.update(c, |s, c| s.refresh_reminders(c));
-            });
+        for slot in ["settings", "reminders"] {
+            if let Some((_, panel)) = self.pages.get(slot) {
+                let panel = panel.clone();
+                cx.defer(move |c| {
+                    let _ = panel.update(c, |s, c| s.refresh_reminders(c));
+                });
+            }
         }
     }
     pub fn refresh_manager_receipts(&self, cx: &mut Context<Self>) {
-        if !self.status.clipboard_mode.get() {
+        if self.status.clipboard_mode.modules().library {
             self.header_issues.update(cx, |v, c| v.fresh_failures(c));
         }
         if let Some((_, panel)) = self.pages.get("manager") {
@@ -463,6 +521,21 @@ impl Workspace {
             });
         }
     }
+    pub(crate) fn groups_changed(&mut self, cx: &mut Context<Self>) {
+        self.reload(cx);
+        self.refresh_manager(cx);
+        self.refresh_group_editor(cx);
+    }
+
+    fn refresh_group_editor(&self, cx: &mut Context<Self>) {
+        if let Some((_, panel)) = self.pages.get("clip-organization") {
+            let panel = panel.clone();
+            cx.defer(move |c| {
+                let _ = panel.update(c, |s, c| s.refresh_group_editor(c));
+            });
+        }
+    }
+
     pub fn refresh_manager(&self, cx: &mut Context<Self>) {
         if let Some((_, panel)) = self.pages.get("manager") {
             let panel = panel.clone();
@@ -472,25 +545,39 @@ impl Workspace {
         }
     }
     fn load_list(&mut self, typing: bool, cx: &mut Context<Self>) {
-        if self.tab > 0 {
+        if self.tab > 0 && self.status.clipboard_mode.modules().allows(self.tab) {
             let sec = self.section();
             let filters = Filters {
                 text: self.query.clone(),
-                category: self.filter.clone(),
+                category: if sec == Section::Library && self.filter.is_empty() {
+                    ":configurable".into()
+                } else {
+                    self.filter.clone()
+                },
                 clip_kind: self.clip_kind.clone(),
+                computer: self.computer.selected.clone(),
                 source: self.source.clone(),
                 rule_id: self.rule_id.clone(),
                 copies_first: self.sort_copies,
                 ..Default::default()
             };
-            self.content
-                .update(cx, |model, c| model.reset(sec, filters, typing, c));
+            // A pending keyboard jump is an offset within the old query only.
+            let changed = self.content.update(cx, |model, c| {
+                let before = model.revision();
+                model.reset(sec, filters, typing, c);
+                before != model.revision()
+            });
+            if changed {
+                self.pending_selection = None;
+            }
         }
         cx.notify();
     }
     fn thumb(&self) -> f32 {
         let t = (self.motion_at.elapsed().as_secs_f32() / 0.18).min(1.);
-        self.motion_from + (self.tab as f32 - self.motion_from) * (1. - (1. - t).powi(3))
+        self.motion_from
+            + (self.status.clipboard_mode.modules().position(self.tab) - self.motion_from)
+                * (1. - (1. - t).powi(3))
     }
     // A tab switch suspends a draft. Its content is never serialized or
     // accessible to the shortcut handlers on the other two pages.
@@ -514,7 +601,7 @@ impl Workspace {
         cx.notify();
     }
     pub fn navigate(&mut self, tab: usize, w: &mut Window, cx: &mut Context<Self>) {
-        if self.tab == tab || (self.status.clipboard_mode.get() && tab != 2) {
+        if self.tab == tab || !self.status.clipboard_mode.modules().allows(tab) {
             return;
         }
         if self.tab == 0 {
@@ -523,9 +610,13 @@ impl Workspace {
         self.motion_from = if platform::motion_enabled() {
             self.thumb()
         } else {
-            tab as f32
+            self.status.clipboard_mode.modules().position(tab)
         };
         self.motion_at = Instant::now();
+        if self.tab == 2 && self.status.clipboard_mode.modules().clipboard {
+            self.clipboard_search = std::mem::take(&mut self.query);
+        }
+        self.find_hold = None;
         self.tab = tab;
         self.pending_paste.take();
         self.actions = None;
@@ -536,16 +627,25 @@ impl Workspace {
             form.update(cx, |s, c| s.resume(w, c));
         }
         self.source.clear();
+        self.computer.selected.clear();
         self.sort_copies = false;
         self.reset_selection();
-        self.filter.clear();
+        self.filter = if tab == 2 {
+            GroupView::Popup.load(&self.store)
+        } else {
+            String::new()
+        };
         self.clip_kind.clear();
-        self.query.clear();
+        self.query = if tab == 2 {
+            std::mem::take(&mut self.clipboard_search)
+        } else {
+            String::new()
+        };
         self.filters_open = false;
         self.rule_id.clear();
         self.search.update(cx, |q, c| {
             q.set_placeholder(search_prompt(tab), w, c);
-            q.set_value("", w, c);
+            q.set_value(self.query.clone(), w, c);
         });
         self.close_page("detail", cx);
         self.reload(cx);
@@ -554,7 +654,7 @@ impl Workspace {
         }
     }
     pub(crate) fn handle_global_shortcut(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.capture_registered_shortcut(cx) {
+        if !self.status.clipboard_mode.modules().clipboard || self.capture_registered_shortcut(cx) {
             return;
         }
 
@@ -585,58 +685,115 @@ impl Workspace {
             .unwrap_or(false)
     }
     pub(crate) fn close_item_detail(&mut self, item: &Item, cx: &mut App) -> bool {
-        let matches = self
-            .pages
-            .get("detail")
-            .and_then(|(_, panel)| panel.upgrade())
-            .is_some_and(|panel| panel.read(cx).previews_item(item));
-        matches && self.close_page("detail", cx)
+        let mut closed = false;
+        for key in ["detail", "clip-record"] {
+            if self
+                .pages
+                .get(key)
+                .and_then(|(_, panel)| panel.upgrade())
+                .is_some_and(|panel| panel.read(cx).previews_item(item))
+            {
+                closed |= self.close_page(key, cx);
+            }
+        }
+        closed
     }
 
     pub fn close_page(&mut self, key: &str, cx: &mut App) -> bool {
+        if key == "detail" {
+            self.close_page("qr", cx);
+        }
         if let Some((h, _)) = self.pages.remove(key) {
             return h.update(cx, |_, w, _| w.remove_window()).is_ok();
         }
         false
     }
+    pub(crate) fn can_change_modules(&self, next: Modules, cx: &App) -> bool {
+        self.pages.iter().all(|(&key, (_, view))| {
+            key == "settings"
+                || view
+                    .upgrade()
+                    .is_none_or(|v| !v.read(cx).would_suspend_draft(next, cx))
+        })
+    }
+
     pub(crate) fn apply_clipboard_mode(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let on = crate::clipboard_mode::enabled(&self.store);
+        let modules = Modules::load(&self.store);
+        let previous = self.applied_modules;
+        self.applied_modules = modules;
+        self.status.clipboard_mode.set_modules(modules);
         self.tray_ack.take();
-        self.status.clipboard_mode.set(on);
-        if on {
+        self.actions = None;
+        self.pending_paste.take();
+        self.notice.clear();
+        if !modules.clipboard {
+            self.clipboard_search.clear();
+            if self.tab == 2 {
+                self.query.clear();
+                self.search.update(cx, |q, c| q.set_value("", w, c));
+            }
+        }
+        if previous.clipboard != modules.clipboard {
+            self.status.shortcuts.borrow_mut().clipboard_changed(
+                &self.store,
+                self.status.events.clone(),
+                modules.clipboard,
+            );
+        }
+        if previous.plugins() != modules.plugins() {
+            self.status
+                .selection
+                .update(cx, |v, c| v.modules_changed(modules.plugins(), c));
+            self.status
+                .screenshot
+                .borrow_mut()
+                .modules_changed(modules.plugins(), &self.status.shortcuts.borrow().config);
+        }
+        self.monitoring_changed(modules.monitoring(&self.store), cx);
+        if !modules.notifications {
             self.welcome.scan = None;
             self.welcome.detected_update = None;
-        } else {
+        } else if !previous.notifications {
             self.refresh_first_use(cx);
         }
-        self.mascot.update(cx, |m, c| m.mode_changed(on, c));
-        if on {
-            self.inline_prompt = None;
-            let restricted = self
-                .pages
-                .iter()
-                .filter_map(|(&key, (_, view))| {
-                    view.upgrade()
-                        .filter(|v| !v.read(cx).available_in_clipboard_mode())
-                        .map(|_| key)
-                })
-                .collect::<Vec<_>>();
-            for key in restricted {
-                self.close_page(key, cx);
-            }
-            self.navigate(2, w, cx);
+        if previous.notifications != modules.notifications {
+            self.mascot
+                .update(cx, |m, c| m.mode_changed(!modules.notifications, c));
+        }
+        let restricted = self
+            .pages
+            .iter()
+            .filter_map(|(&key, (_, view))| {
+                view.upgrade()
+                    .filter(|v| {
+                        key != "manager"
+                            && !v.read(cx).available(modules)
+                            && !v.read(cx).would_suspend_draft(modules, cx)
+                    })
+                    .map(|_| key)
+            })
+            .collect::<Vec<_>>();
+        for key in restricted {
+            self.close_page(key, cx);
+        }
+        if let Some(tab) = modules.active(self.tab) {
+            self.navigate(tab, w, cx);
+            self.motion_from = modules.position(tab);
         } else {
+            platform::hide(w);
+        }
+        if modules.library && !previous.library {
             self.header_issues.update(cx, |s, c| s.load(c));
         }
         self.status
             .devices
-            .update(cx, |v, c| v.clipboard_mode_changed(on, c));
+            .update(cx, |v, c| v.clipboard_mode_changed(modules, c));
         self.refresh_manager(cx);
         self.reload(cx);
         cx.refresh_windows();
     }
     pub fn present(&mut self, mut page: Page, w: &mut Window, cx: &mut Context<Self>) {
-        if self.status.clipboard_mode.get() && !page.available_in_clipboard_mode() {
+        if !page.available(self.status.clipboard_mode.modules()) {
             return;
         }
         if matches!(page, Page::AgentApi)
@@ -665,7 +822,12 @@ impl Workspace {
             _ => None,
         };
         if let Some((section, item)) = data {
-            match self.store.body(section, &item.id) {
+            let result = if section == Section::Library {
+                self.store.body(section, &item.id)
+            } else {
+                self.store.card_body(item)
+            };
+            match result {
                 Ok(body) => item.body = body,
                 Err(e) => {
                     self.notice = e.to_string();
@@ -687,6 +849,9 @@ impl Workspace {
         self.pages.retain(|_, (_, v)| v.upgrade().is_some());
         let key = page.slot();
         let detail = key == "detail";
+        if detail {
+            self.close_page("qr", cx);
+        }
         if let Some((handle, view)) = self.pages.get(key)
             && let Some(panel) = view.upgrade()
             && handle
@@ -745,6 +910,28 @@ impl Workspace {
         match result {
             Ok(handle) => {
                 if let Some(weak) = weak {
+                    if matches!(key, "detail" | "qr")
+                        && let Some(view) = weak.upgrade()
+                    {
+                        // Native close, Escape and artwork clicks all release the view.
+                        // Programmatic dismissal/replacement unlinks it first.
+                        cx.observe_release(&view, move |s, _, c| {
+                            if !s
+                                .pages
+                                .get(key)
+                                .is_some_and(|(h, _)| h.window_id() == handle.window_id())
+                            {
+                                return;
+                            }
+                            s.pages.remove(key);
+                            if key == "detail" {
+                                s.close_page("qr", c);
+                            } else if let Some((parent, _)) = s.pages.get("detail") {
+                                let _ = parent.update(c, |_, w, _| w.activate_window());
+                            }
+                        })
+                        .detach();
+                    }
                     self.pages.insert(key, (handle, weak));
                 }
             }
@@ -766,6 +953,10 @@ impl Workspace {
         on: bool,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.status.clipboard_mode.modules().clipboard,
+            "剪贴板已关闭"
+        );
         if let Err(error) = self
             .store
             .set_setting("monitoring", if on { "true" } else { "false" })
@@ -774,17 +965,20 @@ impl Workspace {
             cx.notify();
             return Err(error);
         }
+        self.monitoring_changed(on, cx);
+        cx.refresh_windows();
+        cx.notify();
+        Ok(())
+    }
+    fn monitoring_changed(&mut self, on: bool, _cx: &mut Context<Self>) {
         self.status.monitoring.set(on);
         #[cfg(target_os = "macos")]
         if on && self.capture_task.is_none() {
-            self.observe_pasteboard(cx);
+            self.observe_pasteboard(_cx);
         }
         if !on {
             self.capture_task.take();
         }
-        cx.refresh_windows();
-        cx.notify();
-        Ok(())
     }
     #[cfg(target_os = "macos")]
     fn observe_pasteboard(&mut self, cx: &mut Context<Self>) {
@@ -842,6 +1036,7 @@ impl Workspace {
     #[cfg(windows)]
     pub fn capture(&mut self, cx: &mut Context<Self>) {
         use crate::windows_clipboard::{self, Read};
+        let enabled = self.status.monitoring.session();
         let stamp = windows_clipboard::sequence();
         let share = self.status.devices.read(cx).shares_captures();
         let folder = self.store.dir.clone();
@@ -852,7 +1047,7 @@ impl Workspace {
                         .timer(std::time::Duration::from_millis(delay))
                         .await;
                 }
-                if windows_clipboard::sequence() != stamp {
+                if !enabled() || windows_clipboard::sequence() != stamp {
                     return;
                 }
                 let read = c
@@ -868,11 +1063,9 @@ impl Workspace {
                                 let store = Store::open(&folder, false)?;
                                 let source =
                                     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "本机".into());
-                                if share {
-                                    store.capture_if(&payload, &source, |_| Ok(true))
-                                } else {
-                                    store.capture_payload(&payload, &source).map(|_| None)
-                                }
+                                store
+                                    .capture_if(&payload, &source, |_| Ok(enabled()))
+                                    .map(|id| id.filter(|_| share))
                             })
                             .await;
                         let _ = this.update(c, |s, c| {
@@ -993,19 +1186,22 @@ impl Workspace {
             return;
         }
         if action == Transfer::Copy {
-            self.selected = Some(item.id.clone());
+            let key = RowKey::new(item);
+            self.selected = Some(key.clone());
+            self.pending_selection = None;
             self.keyboard_selection = true;
             self.compose_notice(crate::locale::ui("已复制").into(), cx);
-            self.copied = Some((item.section, item.id.clone(), item.updated));
+            self.copied = Some((key, item.updated));
         } else {
             self.close_item_detail(item, cx);
             self.paste_back(w, cx);
         }
     }
     fn just_copied(&self, item: &Item) -> bool {
-        self.copied.as_ref().is_some_and(|(section, id, updated)| {
-            *section == item.section && id == &item.id && *updated == item.updated
-        }) && self.notice == crate::locale::ui("已复制")
+        self.copied
+            .as_ref()
+            .is_some_and(|(key, updated)| key.matches(item) && *updated == item.updated)
+            && self.notice == crate::locale::ui("已复制")
     }
     fn paste_back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let attempt = platform::PasteAttempt::new();
@@ -1045,14 +1241,27 @@ impl Workspace {
         true
     }
     fn set_filter(&mut self, f: String, cx: &mut Context<Self>) {
+        if self.tab == 2
+            && let Err(error) = GroupView::Popup.remember(&self.store, &self.filter, &f)
+        {
+            self.notice = error.to_string();
+        }
+        if self.tab == 2 && self.filter != f {
+            self.group_strip.sync(&self.groups, &f, true);
+        }
         self.filter = f;
         self.reset_selection();
-        self.reload(cx)
+        if self.tab == 1 {
+            self.load_list(false, cx);
+        } else {
+            self.reload(cx);
+        }
     }
     fn toggle_filter(&mut self, cx: &mut Context<Self>) {
         if self.tab == 2 {
             self.filters_open = !self.filters_open;
             if self.filters_open {
+                self.group_strip.sync(&self.groups, &self.filter, true);
                 self.reload(cx)
             } else {
                 cx.notify()
@@ -1115,7 +1324,7 @@ impl Workspace {
     }
     fn artwork(
         item: &Item,
-        device: bool,
+        device: Option<&'static str>,
         image: Option<Arc<RenderImage>>,
         p: Palette,
     ) -> AnyElement {
@@ -1127,7 +1336,7 @@ impl Workspace {
         let (ink, fill) = match item.kind.as_str() {
             "sensitive" => (p.danger, p.danger_bg),
             "url" | "email" => (p.accent, p.selection),
-            _ if device => (p.accent, p.selection),
+            _ if device.is_some() => (p.accent, p.selection),
             _ => (p.sub, p.field),
         };
         row()
@@ -1137,11 +1346,9 @@ impl Workspace {
             .bg(rgb(fill))
             .rounded(px(8.))
             .child(icon(
-                if device && item.kind != "sensitive" {
-                    "phone"
-                } else {
-                    kind_icon(&item.kind)
-                },
+                device
+                    .filter(|_| item.kind != "sensitive")
+                    .unwrap_or_else(|| kind_icon(&item.kind)),
                 ink,
                 17.,
             ))
@@ -1157,29 +1364,43 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let picking = self.composer.is_some();
-        let selected = self.composer.as_ref().map_or_else(
-            || self.selected.as_ref() == Some(&item.id),
-            |draft| draft.position(&item).is_some(),
-        );
-        let focused =
-            picking && compose::eligible(&item) && self.selected.as_ref() == Some(&item.id);
+        let current = self.is_selected(&item);
+        let selected = self
+            .composer
+            .as_ref()
+            .map_or(current, |draft| draft.position(&item).is_some());
+        let focused = picking && compose::eligible(&item) && current;
+        let control_id = |part: &str| {
+            SharedString::from(format!("clip-{part}-{}-{}", item.section.key(), item.id))
+        };
         let preview = item.clone();
         let menu = item.clone();
         let owner = cx.weak_entity();
         let clock = (!picking).then(|| item.clock());
         let mut reserved = if picking { 136. } else { 162. };
+        let plain = shortcut.is_some() && self.history_keys == HistoryKeys::Plain && !picking;
+        let hint_width = if plain { 72. } else { 44. };
         if shortcut.is_some() {
-            reserved += 14.;
+            reserved += clipboard_row::SHORTCUT_GUTTER;
+            reserved += if picking {
+                hint_width + 8.
+            } else {
+                hint_width - 30.
+            };
         }
-        // The pin shares the title row only. Keep the second line aligned
-        // with unpinned excerpts, including while choosing items to join.
+        // The corner pin never consumes width in either line.
         let summary_width = (available - px(reserved)).max(px(1.));
-        let title_width = summary_width - px(if item.pinned { 20. } else { 0. });
-        let search = Matches::new(&self.query).for_width(title_width);
+        let search = Matches::new(&self.query).for_width(summary_width);
         let copy = item.clone();
         let page = self.content.read(cx);
-        let details = page.card_details(index, &item.id);
-        let device = item.source.starts_with("来自 ") || details.is_some_and(|v| v.device_origin);
+        let details = page.clipboard_details(index, &item);
+        let device = if details.is_some_and(|v| v.computer_origin) {
+            Some("monitor")
+        } else if item.source.starts_with("来自 ") || details.is_some_and(|v| v.device_origin) {
+            Some("phone")
+        } else {
+            None
+        };
         let picture = page.image_preview(&item);
         let (title, second_line) = if item.kind == "image" {
             clipboard_row::image_lines(&item, details.and_then(|v| v.png_bytes), &search, picture)
@@ -1194,7 +1415,7 @@ impl Workspace {
         let open_item = item.clone();
         let opens = matches!(item.kind.as_str(), "url" | "path" | "file" | "image");
         row()
-            .id(SharedString::from(format!("clip-{}", item.id)))
+            .id(control_id("row"))
             .w_full()
             .h(px(clipboard_row::HEIGHT))
             .gap(px(8.))
@@ -1211,9 +1432,10 @@ impl Workspace {
             })
             .on_click(cx.listener(move |s, event: &ClickEvent, w, c| {
                 w.focus(&s.focus);
+                s.back_to_top.cancel();
                 s.keyboard_selection = false;
                 s.pending_selection = None;
-                s.selected = Some(preview.id.clone());
+                s.selected = Some(RowKey::new(&preview));
                 if s.composer.is_some() {
                     s.pick_clip(&preview, c);
                 } else if event.click_count() >= 2 {
@@ -1225,7 +1447,7 @@ impl Workspace {
             }))
             .child(
                 div()
-                    .id(SharedString::from(format!("clip-leading-{}", item.id)))
+                    .id(control_id("leading"))
                     .flex_shrink_0()
                     .child(leading)
                     .when(opens && !picking, |v| {
@@ -1242,19 +1464,13 @@ impl Workspace {
                     .flex_1()
                     .gap(px(1.))
                     .child(
-                        row()
+                        search
+                            .line(title, 13., p.ink, p)
+                            .min_w_0()
                             .w_full()
-                            .gap(px(6.))
-                            .when(item.pinned, |v| v.child(icon("pin", p.marker(), 13.)))
-                            .child(
-                                search
-                                    .line(title, 13., p.ink, p)
-                                    .min_w_0()
-                                    .flex_1()
-                                    .when(code && wrap, |v| v.font_family("Consolas"))
-                                    .line_clamp(if wrap { 2 } else { 1 })
-                                    .text_ellipsis(),
-                            ),
+                            .when(code && wrap, |v| v.font_family("Consolas"))
+                            .line_clamp(if wrap { 2 } else { 1 })
+                            .text_ellipsis(),
                     )
                     .when_some(second_line, |v, text| {
                         // Use the same budget as highlighted excerpts. A percentage width
@@ -1281,12 +1497,7 @@ impl Workspace {
                             v.child(label(time, 11., p.dim).whitespace_nowrap())
                         })
                         .when(item.copies > 1, |v| {
-                            let count = if item.copies > 99 {
-                                "99+".to_owned()
-                            } else {
-                                format!("×{}", item.copies)
-                            };
-                            v.child(label(count, 11., p.dim))
+                            v.child(label(clipboard_row::copy_count(item.copies), 11., p.dim))
                         }),
                 )
             })
@@ -1297,57 +1508,97 @@ impl Workspace {
                 v.child(
                     row()
                         .flex_shrink_0()
-                        .w(px(44.))
-                        .h(px(29.))
+                        .w(px(hint_width))
+                        .mr(px(clipboard_row::SHORTCUT_GUTTER))
+                        .h(px(if plain { 36. } else { 29. }))
+                        .flex_col()
                         .justify_center()
                         .rounded(px(8.))
                         .bg(rgb(p.accent))
-                        .child(label(format!("Ctrl {n}"), 11., p.on_accent)),
+                        .child(label(self.history_keys.row_label(n), 11., p.on_accent))
+                        .when(plain, |v| {
+                            v.child(label("纯文本", 11., p.on_accent).truncate())
+                        }),
                 )
             })
             .when(has_copy, |v| {
                 // Keep the full 30 px hit target and keyboard focus ring. Use
                 // a quieter glyph so a whole column of actions does not read as content.
                 v.child(
-                    copy_control(
-                        SharedString::from(format!("clip-copy-{}", item.id)),
-                        p,
-                        selected,
-                        copied,
-                    )
-                    .tooltip(move |w, c| {
-                        gpui_component::tooltip::Tooltip::element(move |_, _| {
-                            crate::locale::ui(if copied { "已复制" } else { "复制" })
+                    copy_control(control_id("copy"), p, selected, copied)
+                        .tooltip(move |w, c| {
+                            gpui_component::tooltip::Tooltip::element(move |_, _| {
+                                crate::locale::ui(if copied { "已复制" } else { "复制" })
+                            })
+                            .build(w, c)
                         })
-                        .build(w, c)
-                    })
-                    .on_click(cx.listener(move |s, _, w, c| {
-                        c.stop_propagation();
-                        s.write_item(&copy, w, Transfer::Copy, c);
-                    }))
-                    .child(icon(
-                        if copied { "check" } else { "copy" },
-                        if copied {
-                            p.success
-                        } else if selected {
-                            p.accent
-                        } else {
-                            p.dim
-                        },
-                        15.,
-                    )),
+                        .on_click(cx.listener(move |s, _, w, c| {
+                            c.stop_propagation();
+                            s.write_item(&copy, w, Transfer::Copy, c);
+                        }))
+                        .child(icon(
+                            if copied { "check" } else { "copy" },
+                            if copied {
+                                p.success
+                            } else if selected {
+                                p.accent
+                            } else {
+                                p.dim
+                            },
+                            15.,
+                        )),
                 )
+            })
+            .when(item.pinned, |v| {
+                v.child(clipboard_row::pin_indicator(index, p, shortcut.is_some()))
             })
             .context_menu(move |popup, _, c| commands::menu_for(popup, &menu, &owner, c))
             .into_any_element()
     }
-    fn list(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn return_to_top(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if self.tab != 2 {
+            return;
+        }
+        self.pending_selection = None;
+        self.keyboard_selection = false;
+        self.scroll.0.borrow_mut().deferred_scroll_to_item = None;
+        self.back_to_top.start(&self.scroll);
+        self.selected = self.content.read(c).get(0).map(RowKey::new);
+        w.focus(&self.focus);
+        c.notify();
+    }
+    fn list(&mut self, p: Palette, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.content.read(cx).len == 0 {
             return self.empty_list(p, cx);
         }
         let len = self.content.read(cx).len;
         // GPUI measures one item during both layout and prepaint. Measuring
         // index 0 here reloaded an evicted first page on every deep scroll.
+        let show_top = if self.tab == 2 {
+            let viewport = {
+                let scroll = self.scroll.0.borrow();
+                // Deferred keyboard navigation is applied during list prepaint.
+                if scroll.deferred_scroll_to_item.is_some() {
+                    w.request_animation_frame();
+                }
+                scroll.base_handle.bounds().size.height
+            };
+            let returning = self.back_to_top.is_returning();
+            let show = self.back_to_top.show(&self.scroll, viewport, w);
+            if returning && !self.back_to_top.is_returning() {
+                // Deep scrolling can evict page zero. Resolve the selection only at
+                // rest, never against a transient page in the middle of the flight.
+                // If still loading, the content observer above completes the choice.
+                self.selected = self
+                    .content
+                    .read(cx)
+                    .get(self.first_visible(cx))
+                    .map(RowKey::new);
+            }
+            show
+        } else {
+            false
+        };
         let measure = self.first_visible(cx);
         scroll_region(
             &self.scroll,
@@ -1359,7 +1610,7 @@ impl Workspace {
                     let start = r.start;
                     let end = r.end;
                     s.content.update(c, |v, c| v.ensure_visible(start, end, c));
-                    let shortcuts = if s.control_down {
+                    let shortcuts = if s.history_keys.rows() {
                         s.shortcut_rows()
                     } else {
                         0..0
@@ -1369,9 +1620,9 @@ impl Workspace {
                         let mut frame = div().w_full().h(px(h)).px(px(10.));
                         if let Some(item) = s.content.read(c).get_shared(i) {
                             frame = frame.child(if s.tab == 1 {
-                                s.resource_card(i, (*item).clone(), w, p, c)
+                                s.resource_card(i, item, w, p, c)
                             } else {
-                                let number = (s.control_down && shortcuts.contains(&i))
+                                let number = (s.history_keys.rows() && shortcuts.contains(&i))
                                     .then(|| i - shortcuts.start + 1);
                                 s.clip_card(i, item, number, available, p, c)
                             });
@@ -1391,7 +1642,7 @@ impl Workspace {
         // Let the last clipped line blend into the space above navigation.
         // This overlay has no hit target and leaves the scrollbar exposed.
         .when(
-            !self.status.clipboard_mode.get() && self.current_composer().is_none(),
+            self.status.clipboard_mode.modules().count() > 1 && self.current_composer().is_none(),
             |v| {
                 v.child(
                     div()
@@ -1408,6 +1659,9 @@ impl Workspace {
                 )
             },
         )
+        .when(show_top, |v| {
+            v.child(top_button(p, cx, Self::return_to_top))
+        })
         .into_any_element()
     }
 }
@@ -1431,6 +1685,25 @@ fn search_prompt(tab: usize) -> &'static str {
 
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let modules = self.status.clipboard_mode.modules();
+        if modules.count() == 0 {
+            let p = self.colors(w);
+            return column()
+                .size_full()
+                .bg(rgb(p.surface))
+                .items_center()
+                .justify_center()
+                .gap(px(18.))
+                .child(mascot::portrait(p.dark))
+                .child(button(
+                    "restore-modules",
+                    "设置",
+                    true,
+                    p,
+                    cx.listener(|s, _, w, c| s.present(Page::Settings, w, c)),
+                ))
+                .into_any_element();
+        }
         if self.status.upgrade.visible.get() {
             if !self.focus.contains_focused(w, cx) {
                 w.focus(&self.focus);
@@ -1446,8 +1719,10 @@ impl Render for Workspace {
             self.search
                 .update(cx, |input, c| input.set_placeholder(placeholder, w, c));
         }
-        if self.status.clipboard_mode.get() && self.tab != 2 {
-            self.navigate(2, w, cx);
+        if let Some(tab) = modules.active(self.tab)
+            && self.tab != tab
+        {
+            self.navigate(tab, w, cx);
         }
         let opacity = self.status.opacity.get();
         if self.applied_opacity != Some(opacity) {
@@ -1457,11 +1732,14 @@ impl Render for Workspace {
             self.applied_opacity = Some(opacity);
         }
         let p = self.colors(w);
-        column()
+        let page = column()
             .size_full()
             .relative()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::keyboard))
+            .capture_action(
+                cx.listener(|s, _: &gpui_component::input::Search, w, c| s.focused_find(w, c)),
+            )
             .capture_action(cx.listener(|s, _: &gpui_component::input::MoveDown, w, c| {
                 s.search_move(false, w, c)
             }))
@@ -1478,15 +1756,33 @@ impl Render for Workspace {
                     s.search_move_page(false, w, c)
                 }),
             )
+            .capture_key_up(cx.listener(|s, e: &KeyUpEvent, _, _| {
+                if e.keystroke.key == "f" {
+                    s.find_hold = None;
+                }
+            }))
             .on_modifiers_changed(cx.listener(|s, e: &ModifiersChangedEvent, _, c| {
                 let m = e.modifiers;
-                s.control_down = m.control && !m.platform && !m.shift && !m.alt;
+                s.history_keys = HistoryKeys::current(m);
+                if s.history_keys == HistoryKeys::Groups
+                    && s.tab == 2
+                    && !s.filters_open
+                    && !s.status.upgrade.visible.get()
+                    && !s.welcome.shown(s.status.clipboard_mode.get())
+                    && s.actions.is_none()
+                    && !s.current_composer().is_some_and(|d| d.reviewing())
+                {
+                    s.reveal_groups(c);
+                }
                 s.shortcut_modifiers = u32::from(m.alt)
                     | (u32::from(m.control) << 1)
                     | (u32::from(m.shift) << 2)
                     | (u32::from(m.platform) << 3);
-                if !s.control_down {
-                    s.find_started = None;
+                if s.find_hold
+                    .as_ref()
+                    .is_some_and(|(started, _)| *started != s.history_keys)
+                {
+                    s.find_hold = None;
                 }
                 c.notify();
             }))
@@ -1502,14 +1798,16 @@ impl Render for Workspace {
                     Some(draft) if draft.reviewing() => {
                         v.child(self.compose_preview(draft, p, w, cx))
                     }
-                    _ => v.child(self.list_toolbar(p, w, cx)).child(self.list(p, cx)),
+                    _ => v
+                        .child(self.list_toolbar(p, w, cx))
+                        .child(self.list(p, w, cx)),
                 };
                 v.when_some(self.current_composer(), |v, draft| {
                     v.child(self.compose_bar(draft, p, cx))
                 })
             })
             .when(self.tab == 0, |v| v.child(self.activity(p, w, cx)))
-            .when(!self.status.clipboard_mode.get(), |v| {
+            .when(modules.count() > 1, |v| {
                 v.child(self.workspace_tabs(p, w, cx))
             })
             .when(!self.notice.is_empty(), |v| {
@@ -1523,7 +1821,8 @@ impl Render for Workspace {
                 !self.status.upgrade.visible.get()
                     && self.welcome.shown(self.status.clipboard_mode.get()),
                 |v| v.child(self.welcome_dialog(p, cx)),
-            )
+            );
+        crate::clip_group_menu::with_dialog(page, w, cx)
     }
 }
 

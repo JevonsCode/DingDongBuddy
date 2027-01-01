@@ -156,7 +156,7 @@ pub(super) fn attach(
         };
         let _selected = crate::skill_packages::pin_selected_directory(&path)?;
         let preview = Snapshot::inspect_selected(&path)?;
-        let modes = executable_files(&path, &preview)?;
+        let modes = executable_files(&preview);
         if let Some(expected) = expected {
             ensure!(
                 matches_digest(&preview, &modes, &expected),
@@ -181,7 +181,7 @@ pub(super) fn attach(
         ensure!(
             history.current_digest() == preview.digest()
                 && history.current().body()? == body
-                && executable_files(&path, history.current())? == modes,
+                && executable_files(history.current()) == modes,
             "导入时旧版包已改变"
         );
         let name =
@@ -194,7 +194,7 @@ pub(super) fn attach(
         Ok(Some((path, history, slug)))
     })();
 
-    let (path, history, slug) = match prepared {
+    let (path, mut history, slug) = match prepared {
         Ok(Some(v)) => v,
         Ok(None) => return Ok(PackageImport::Unmanaged),
         Err(e) => return Ok(PackageImport::Unavailable(e.to_string())),
@@ -210,10 +210,18 @@ pub(super) fn attach(
     } else {
         (path, bindings(row))
     };
+    crate::skill_store::text::attach_previous(
+        tx,
+        profile,
+        id,
+        row["title"].as_str().unwrap_or(""),
+        &mut history,
+        false,
+    )?;
     let binding_ids = binding_ids(&bindings)?;
 
     tx.execute(
-        "INSERT INTO dingdong_skill_packages_v2 (section,id,slug,source,history,bindings,ledger,version,active_digest) VALUES (?,?,?,?,?,?,?,1,?)",
+        "INSERT INTO dingdong_skill_packages_v2 (section,id,slug,source,history,bindings,ledger,version,active_digest) VALUES (?,?,?,?,?,?,?,?,?)",
         params![
             "library",
             id,
@@ -222,6 +230,7 @@ pub(super) fn attach(
             history.to_header()?,
             serde_json::to_string(&bindings)?,
             serde_json::to_string(&DeliveryLedger::default())?,
+            crate::skill_store::next_version(tx,id,0)?,
             history.current_digest(),
         ],
     )?;
@@ -238,6 +247,47 @@ pub(super) fn attach(
 
     Ok(PackageImport::Imported)
 }
+
+/// Only augment an imported package whose current revision is still the original.
+/// An unavailable chain can be retried independently of the package import marker.
+pub(super) fn recover_versions(
+    tx: &rusqlite::Transaction<'_>,
+    profile: &Path,
+    selected: &Path,
+    row: &Value,
+) -> Result<Option<usize>> {
+    let id = row["id"].as_str().context("missing Skill ID")?;
+    let body = row["content"].as_str().context("missing Skill body")?;
+    let saved:Option<(String,String)>=tx.prepare_cached(
+        "SELECT p.history,p.active_digest FROM dingdong_skill_packages_v2 p
+         JOIN imported USING(section,id) JOIN items i USING(section,id)
+         JOIN item_meta m USING(section,id) JOIN legacy_managed_skill_import l USING(id)
+         JOIN managed_skill_heads h USING(id)
+         WHERE p.section='library' AND p.id=?1 AND i.kind='skill' AND i.body=?2
+         AND json_extract(m.document,'$.id')=?1 AND json_extract(m.document,'$.type')='skill'
+         AND json_extract(m.document,'$.skillPackageDigest')=p.active_digest
+         AND json_extract(m.document,'$.packagePath')=p.source AND h.digest=p.active_digest
+         AND json_array_length(p.history,'$.events')=1 AND json_type(p.history,'$.flutter') IS NULL")?
+        .query_row(params![id,body],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let Some((saved, digest)) = saved else {
+        return Ok(Some(0));
+    };
+    let prepare = || -> Result<(PackageHistory, usize)> {
+        let objects = Objects::open_profile(profile)?;
+        let mut history = PackageHistory::from_header(&objects, &saved)?;
+        ensure!(history.current_digest() == digest);
+        let n = history.import_flutter(selected, id)?;
+        Ok((history, n))
+    };
+    let Ok((history, n)) = prepare() else {
+        return Ok(None);
+    };
+    if n > 0 {
+        ensure!(tx.execute("UPDATE dingdong_skill_packages_v2 SET history=?2,version=version+1 WHERE section='library' AND id=?1 AND history=?3",params![id,history.to_header()?,saved])?==1);
+    }
+    Ok(Some(n))
+}
+
 fn unchanged_import(tx: &rusqlite::Transaction<'_>, id: &str, row: &Value) -> Result<bool> {
     let saved:Option<String>=tx.query_row(
         "SELECT m.document FROM imported JOIN item_meta m USING(section,id) JOIN items i USING(section,id)
@@ -423,26 +473,13 @@ fn selected_artifact(selected: &Path, row: &Value) -> Result<Option<(PathBuf, St
     )))
 }
 
-#[cfg(unix)]
-fn executable_files(root: &Path, snapshot: &Snapshot) -> Result<BTreeSet<String>> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut modes = BTreeSet::new();
-    for name in snapshot.files().keys() {
-        let path = root.join(name);
-        let file = crate::skill_packages::open_selected_file(
-            path.parent().context("缺少附件目录")?,
-            name.rsplit('/').next().context("缺少附件名称")?,
-        )?;
-        if file.metadata()?.permissions().mode() & 0o111 != 0 {
-            modes.insert(name.to_owned());
-        }
-    }
-    Ok(modes)
-}
-
-#[cfg(not(unix))]
-fn executable_files(_: &Path, _: &Snapshot) -> Result<BTreeSet<String>> {
-    Ok(BTreeSet::new())
+fn executable_files(snapshot: &Snapshot) -> BTreeSet<String> {
+    snapshot
+        .files()
+        .iter()
+        .filter(|(_, entry)| entry.executable)
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 fn matches_digest(snapshot: &Snapshot, modes: &BTreeSet<String>, expected: &str) -> bool {

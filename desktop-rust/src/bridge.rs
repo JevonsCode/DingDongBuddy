@@ -5,7 +5,9 @@ pub(crate) mod library_api;
 mod receipt;
 pub(crate) use receipt::{symbols as footer_symbols, valid_symbol};
 mod scope;
+mod skills;
 pub(crate) use scope::client_id;
+use skills::{Skills, lookup as lookup_skill};
 pub(crate) mod statusline;
 pub(crate) mod stdio;
 #[cfg(test)]
@@ -13,6 +15,7 @@ mod tests;
 pub(crate) mod transport;
 pub(crate) use catalog::version as content_version;
 
+use crate::clipboard_mode::Modules;
 use crate::store::{
     Section, Store,
     resources::{self, Policy},
@@ -62,68 +65,6 @@ fn resource(r: &rusqlite::Row<'_>) -> rusqlite::Result<Resource> {
         version: r.get(9)?,
     })
 }
-fn eligible_skill(item: &Resource, scope: &Scope) -> bool {
-    let client = scope::client_id(&scope.source);
-    if item
-        .policy
-        .native_present
-        .iter()
-        .any(|(a, p)| scope::client_id(a) == client && (p == "user" || scope.same_project(p)))
-    {
-        return false;
-    }
-    if let Some(targets) = &item.policy.package_targets {
-        let client = scope::client_id(&scope.source);
-        return targets.iter().any(|t| {
-            t.on_demand && scope::client_id(&t.agent) == client && scope.same_project(&t.project)
-        });
-    }
-    item.policy
-        .modes
-        .get(&scope::client_id(&scope.source))
-        .is_none_or(|mode| mode == "dynamic")
-}
-fn lookup_skill(
-    s: &Store,
-    req: &Value,
-    ctx: &Scope,
-) -> Result<std::result::Result<Resource, (u16, Value)>> {
-    let id = field(req, &["id"]);
-    let name = field(req, &["name"]);
-    ensure!(!id.is_empty() || !name.is_empty(), "需要 Skill ID 或名称");
-    let groups = resources::groups(&s.db)?;
-    let mut selected = None;
-    let by = if id.is_empty() {
-        "p.skill_name=?1 COLLATE NOCASE"
-    } else {
-        "c.id=?1"
-    };
-    let key = if id.is_empty() { name } else { id };
-    let mut q =
-        s.db.prepare_cached(&format!("{RESOURCE} AND c.kind='skill' AND {by}"))?;
-    for row in q.query_map([key], resource)? {
-        let item = row?;
-        if (!name.is_empty() && !name.eq_ignore_ascii_case(&item.skill_name))
-            || !ctx.allows(&item.policy, &groups)
-            || !eligible_skill(&item, ctx)
-        {
-            continue;
-        }
-        if selected.is_some() {
-            return Ok(Err((
-                409,
-                json!({"status":"error","message":"同名 Skill 匹配多个条目，请指定 ID"}),
-            )));
-        }
-        selected = Some(item);
-    }
-    Ok(selected.ok_or_else(|| {
-        (
-            404,
-            json!({"status":"error","message":"Skill 不在当前可用范围"}),
-        )
-    }))
-}
 impl Bridge {
     fn model_candidates(
         &mut self,
@@ -144,15 +85,26 @@ impl Bridge {
         }
         let groups = resources::groups(&s.db).ok()?;
         let mut stmt=s.db.prepare_cached(&format!("{RESOURCE} AND (c.kind='skill' OR (p.activation='taskMatch' AND p.template=0 AND c.kind IN ('prompt','mcp'))) ORDER BY c.sort_key,c.pin_key,c.time_key,c.id")).ok()?;
-        let mut items = Vec::new();
-        let mut named = std::collections::BTreeSet::new();
+        let mut ordinary = Vec::new();
+        let mut skills = Skills::new(ctx);
         for item in stmt.query_map([], resource).ok()? {
             let item = item.ok()?;
-            if !ctx.allows(&item.policy, &groups)
-                || (item.kind == "skill" && !eligible_skill(&item, ctx))
-            {
+            if !ctx.allows(&item.policy, &groups) {
                 continue;
             }
+            if item.kind == "skill" {
+                skills.push(item);
+            } else {
+                if ordinary.len() == 64 {
+                    return None;
+                }
+                ordinary.push(item);
+            }
+        }
+        drop(stmt);
+        let mut named = std::collections::BTreeSet::new();
+        let mut items = Vec::new();
+        for item in ordinary.into_iter().chain(skills.resolve()) {
             if items.len() == 64 {
                 return None;
             }
@@ -181,7 +133,6 @@ impl Bridge {
                 version: item.version,
             });
         }
-        drop(stmt);
         let mut chosen = self
             .router
             .choose(
@@ -200,16 +151,54 @@ impl Bridge {
         chosen.extend(named);
         Some(chosen)
     }
+    #[cfg(test)]
     pub fn catalog(&mut self, s: &Store, req: &Value) -> Result<Value> {
+        Ok(self.catalog_with_usage(s, req)?.0)
+    }
+    fn catalog_with_usage(&mut self, s: &Store, req: &Value) -> Result<(Value, bool)> {
         ensure!(req.is_object(), "请求需要 JSON 对象");
         let ctx = Scope::from(req);
-        if crate::clipboard_mode::read(&s.db)? {
-            return Ok(crate::clipboard_mode::empty_catalog());
+        let task_title = field(req, &["task"]);
+        let start = (!task_title.is_empty())
+            .then(|| {
+                s.pending_runs
+                    .begin(&ctx.source, &ctx.conversation, &ctx.workspace)
+            })
+            .flatten();
+        let record_task = || {
+            let Some(start) = start.as_deref() else {
+                return;
+            };
+            let _ = s.record_start(
+                start,
+                &ctx.source,
+                &ctx.conversation,
+                &ctx.workspace,
+                task_title,
+                req["knownHash"]
+                    .as_str()
+                    .is_some_and(|hash| !hash.is_empty()),
+            );
+        };
+        let modules = Modules::read(&s.db)?;
+        if !modules.library {
+            if modules.notifications {
+                record_task();
+            }
+            return Ok((crate::clipboard_mode::empty_catalog(), false));
         }
         let chosen = self.model_candidates(s, req, &ctx);
-        let transaction = s.db.unchecked_transaction()?;
-        if crate::clipboard_mode::read(&transaction)? {
-            return Ok(crate::clipboard_mode::empty_catalog());
+        let transaction =
+            rusqlite::Transaction::new_unchecked(&s.db, rusqlite::TransactionBehavior::Immediate)?;
+        // Model routing can finish after a settings change. Recheck before
+        // reading any bodies, even when a client supplies a cached hash.
+        let modules = Modules::read(&transaction)?;
+        if !modules.library {
+            transaction.commit()?;
+            if modules.notifications {
+                record_task();
+            }
+            return Ok((crate::clipboard_mode::empty_catalog(), false));
         }
         let expand = field(req, &["expand"]);
         let groups = resources::groups(&s.db)?;
@@ -221,7 +210,7 @@ impl Bridge {
         let query = scope::terms(&task);
         let text_matches = s.resource_text_candidates(&query)?;
         let mut prompts = Vec::new();
-        let mut skills = Vec::new();
+        let mut delivery = Skills::new(&ctx);
         let mut mcps = Vec::new();
         let mut knowledge = Vec::new();
         let mut q = s.db.prepare_cached(&format!(
@@ -246,11 +235,7 @@ impl Bridge {
                 continue;
             }
             if item.kind == "skill" {
-                if eligible_skill(&item, &ctx)
-                    && chosen.as_ref().is_none_or(|ids| ids.contains(&item.id))
-                {
-                    skills.push(json!({"id":item.id,"name":item.skill_name,"description":item.description,"version":item.version}));
-                }
+                delivery.push(item);
                 continue;
             }
             if item.template || item.activation == "manual" {
@@ -289,13 +274,17 @@ impl Bridge {
                 "knowledge"=>knowledge.push(json!({"id":item.id,"title":item.title})),_=>{}
             }
         }
-        skills.sort_by(|a, b| {
-            a["name"]
-                .as_str()
-                .cmp(&b["name"].as_str())
-                .then(a["id"].as_str().cmp(&b["id"].as_str()))
-        });
-        let mut active = json!({"prompts":prompts,"skills":skills,"mcps":mcps});
+        let skills = delivery.resolve().into_iter()
+            .filter(|item| chosen.as_ref().is_none_or(|ids| ids.contains(&item.id)))
+            .map(|item| json!({"id":item.id,"name":item.skill_name,"description":item.description,"version":item.version}))
+            .collect::<Vec<_>>();
+        // Move the resource arrays. Serializing them again via json! would
+        // duplicate every expanded prompt while the originals are still live.
+        let mut active = json!({});
+        active["prompts"] = Value::Array(prompts);
+        active["skills"] = Value::Array(skills);
+        active["mcps"] = Value::Array(mcps);
+        delivery.diagnostics(&mut active);
         if !knowledge.is_empty() {
             active["knowledge"] = Value::Array(knowledge);
         }
@@ -307,16 +296,11 @@ impl Bridge {
             expand,
         ));
         let presentation = receipt::catalog(s, &ctx.source, &active)?;
+        let tracked = crate::store::usage::record_catalog(&transaction, &active)?;
         transaction.commit()?;
-        let _ = s.observe_task(
-            &ctx.source,
-            &ctx.conversation,
-            &ctx.workspace,
-            field(req, &["task"]),
-            req["knownHash"]
-                .as_str()
-                .is_some_and(|hash| !hash.is_empty()),
-        );
+        if modules.notifications {
+            record_task();
+        }
         let mut answer = self.cache.reply(
             &key,
             active,
@@ -327,7 +311,7 @@ impl Bridge {
         if let (Some(target), Some(fields)) = (answer.as_object_mut(), presentation.as_object()) {
             target.extend(fields.clone());
         }
-        Ok(answer)
+        Ok((answer, tracked))
     }
     pub fn load_skill(&self, s: &Store, req: &Value) -> Result<(u16, Value)> {
         let tx =
@@ -413,6 +397,9 @@ impl Bridge {
         let tx =
             rusqlite::Transaction::new_unchecked(&s.db, rusqlite::TransactionBehavior::Immediate)?;
         let id = field(req, &["id"]);
+        if !Modules::read(&tx)?.library {
+            return Ok((403, json!({"status":"error","message":"Module disabled."})));
+        }
         let name = field(req, &["serverName"]).to_ascii_lowercase();
         let tool = field(req, &["toolName"]);
         ensure!(
@@ -453,7 +440,9 @@ impl Bridge {
             true,
             tool,
         )?;
-        let (count,at):(i64,i64)=s.db.query_row("SELECT sum(count),max(at) FROM resource_evidence WHERE resource_id=? AND event='invoked' AND ok=1",[&item.id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let stats = crate::store::usage::one(&s.db, &item.id)?
+            .ok_or_else(|| anyhow::anyhow!("Resource not found"))?;
+        let (count, at) = (stats.invoked, stats.last_call.unwrap_or_default());
         let mut reply = json!({"status":"ok","mcp":{"id":item.id,"title":item.title,"serverName":name,"toolName":tool,"invocationCount":count,"lastInvokedAt":chrono::DateTime::from_timestamp_millis(at)}});
         receipt::mark(s, &ctx.source, &item.id, "mcp", &mut reply)?;
         tx.commit()?;

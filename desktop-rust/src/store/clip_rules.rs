@@ -46,6 +46,35 @@ pub(crate) fn current_matcher(
     Ok(Some(compiled))
 }
 
+/// Flutter restores the four built-ins on launch when the saved array is
+/// empty. Keep a deliberately empty list during the editing session, including
+/// across worker connections. A nonempty array with every switch off is valid.
+pub(super) fn restore_empty_on_launch(store: &Store) -> Result<()> {
+    fn empty(db: &Connection) -> Result<bool> {
+        let value: Option<String> = db
+            .query_row("SELECT value FROM settings WHERE key=?1", [KEY], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(value.is_some_and(|raw| {
+            raw.trim()
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .is_some_and(|s| s.trim().is_empty())
+        }))
+    }
+    if !empty(&store.db)? {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(&store.db, TransactionBehavior::Immediate)?;
+    if empty(&tx)? {
+        persist_config(&tx, &defaults())?;
+        tx.execute("INSERT OR IGNORE INTO imported(section,id) VALUES('clip-settings','clipboard-category-rules.json')",[])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn persist_config(db: &Connection, rules: &[CategoryRule]) -> Result<()> {
     if rules == defaults() {
         db.execute("DELETE FROM settings WHERE key=?", [KEY])?;

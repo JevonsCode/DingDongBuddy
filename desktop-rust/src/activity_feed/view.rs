@@ -1,6 +1,13 @@
 use super::*;
 
 impl ActivityFeed {
+    fn return_to_top(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.back_to_top.start(&self.track());
+        if let Some(focus) = &self.list_focus {
+            w.focus(focus);
+        }
+        c.notify();
+    }
     fn card(&mut self, ix: usize, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let page = ix / PAGE;
         if !self.refreshing && self.error.is_none() {
@@ -447,9 +454,14 @@ impl Render for ActivityFeed {
             });
         }
         let view = cx.entity();
+        let track = self.track();
+        let show_top = self
+            .back_to_top
+            .show(&track, self.state.viewport_bounds().size.height, w);
+        let focus = self.list_focus.get_or_insert_with(|| cx.focus_handle());
         frame.child(
             scroll_region(
-                &self.track(),
+                &track,
                 list(self.state.clone(), move |ix, _, c| {
                     view.update(c, |s, c| s.card(ix, p, c))
                 })
@@ -457,8 +469,12 @@ impl Render for ActivityFeed {
                 .min_h_0()
                 .w_full(),
             )
+            .track_focus(focus)
             .mr(px(-10.))
             .pr(px(10.))
+            .when(show_top, |v| {
+                v.child(top_button(p, cx, Self::return_to_top))
+            })
             .w_auto(),
         )
     }

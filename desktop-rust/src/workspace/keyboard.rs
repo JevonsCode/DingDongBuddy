@@ -1,5 +1,27 @@
 use super::*;
 
+// Command is the native Mac action modifier. The old panel also accepted
+// Control for search and filtering. Numbered rows and groups stay distinct.
+pub(super) fn command_modifier(m: Modifiers) -> bool {
+    command_modifier_for(m, cfg!(target_os = "macos"))
+}
+
+fn command_modifier_for(m: Modifiers, mac: bool) -> bool {
+    if mac {
+        !m.alt && m.control != m.platform
+    } else {
+        m.control && !m.platform && !m.alt
+    }
+}
+
+pub(super) const fn key_hint(mac: &'static str, windows: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        mac
+    } else {
+        windows
+    }
+}
+
 impl Workspace {
     pub(super) fn keyboard(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         if self.status.upgrade.visible.get() {
@@ -32,7 +54,7 @@ impl Workspace {
                         .iter()
                         .position(|configured| configured.matches(&chord))
                 });
-        if let Some(index) = workspace.filter(|i| *i == 2 || !self.status.clipboard_mode.get()) {
+        if let Some(index) = workspace.filter(|i| self.status.clipboard_mode.modules().allows(*i)) {
             cx.stop_propagation();
             self.navigate(index, w, cx);
             return;
@@ -45,9 +67,9 @@ impl Workspace {
             }
             return;
         }
-        if m.control
+        let command = command_modifier(m);
+        if command
             && m.shift
-            && !m.alt
             && k == "i"
             && !self.status.clipboard_mode.get()
             && !self.composing_text(w, cx)
@@ -58,7 +80,7 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
-        if m.control && !m.alt && !m.shift && k == "k" && !self.composing_text(w, cx) {
+        if command && !m.shift && k == "k" && !self.composing_text(w, cx) {
             if !e.is_held {
                 self.toggle_actions(w, cx);
             }
@@ -67,7 +89,7 @@ impl Workspace {
         }
         if self.tab == 0 {
             // Avoid invoking paste or filters on a list hidden behind Inbox.
-            if k == "f" && m.control && !m.alt && !m.shift {
+            if k == "f" && command && !m.shift {
                 self.activity_view.update(cx, |s, c| s.find(w, c));
                 cx.stop_propagation();
             } else if self.activity_view.update(cx, |s, c| s.page_key(e, c)) {
@@ -94,26 +116,19 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
-        if m.control && k == "f" {
+        let keys = HistoryKeys::current(m);
+        if self.tab == 2 && self.group_key(e, searching, keys, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if command && !m.shift && k == "f" {
             if !e.is_held {
-                self.find_started = Some(Instant::now());
-            }
-            let clear = self
-                .find_started
-                .is_some_and(|t| t.elapsed().as_secs() >= 2);
-            self.search.update(cx, |q, c| {
-                q.focus(w, c);
-                if clear {
-                    q.set_value("", w, c);
-                }
-            });
-            if clear {
-                self.find_started = None;
+                self.start_find(keys, w, cx);
             }
             cx.stop_propagation();
             return;
         }
-        if self.tab == 2 && m.control && !m.alt && !m.shift && k == "r" {
+        if self.tab == 2 && command && !m.shift && k == "r" {
             if !e.is_held {
                 self.cycle_history_filter(cx);
             }
@@ -134,6 +149,13 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
+        if self.tab == 2 && !m.modified() && k == "home" && self.focus.is_focused(w) {
+            if !e.is_held {
+                self.return_to_top(w, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if !m.modified()
             && matches!(k, "pageup" | "pagedown")
             && (searching || self.focus.is_focused(w))
@@ -142,11 +164,7 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
-        let number = if m.control && !m.alt && !m.shift && !m.platform {
-            k.parse::<usize>().ok().filter(|n| (1..=9).contains(n))
-        } else {
-            None
-        };
+        let number = keys.row_number(k, self.tab == 2);
         if searching && k != "enter" && number.is_none() {
             return;
         }
@@ -154,6 +172,20 @@ impl Workspace {
             cx.stop_propagation();
         }
         let data = self.content.read(cx);
+        if self.tab == 1
+            && m.alt
+            && !m.control
+            && !m.platform
+            && !m.shift
+            && let Ok(n) = k.parse::<usize>()
+            && n > 0
+            && let Some((name, _)) = data.library.groups.get(n - 1)
+        {
+            let filter = format!(":group:{name}");
+            cx.stop_propagation();
+            self.set_filter(filter, cx);
+            return;
+        }
         if data.loading
             || data.error.is_some()
             || data.len == 0
@@ -172,34 +204,25 @@ impl Workspace {
             if self.current_composer().is_some() {
                 self.pick_clip(&item, cx);
             } else {
-                self.write_item(&item, w, Transfer::Paste, cx);
+                let action = if keys == HistoryKeys::Plain {
+                    Transfer::PastePlain
+                } else {
+                    Transfer::Paste
+                };
+                self.write_item(&item, w, action, cx);
             }
             return;
-        }
-        if m.alt
-            && let Ok(n) = k.parse::<usize>()
-            && n > 0
-        {
-            let groups = self.store.groups(self.section()).unwrap_or_default();
-            if let Some(group) = groups.get(n - 1) {
-                self.filters_open = true;
-                self.set_filter(format!(":group:{group}"), cx);
-                return;
-            }
         }
         if k == "up" || k == "down" {
             self.move_selection(k == "up", cx);
             cx.stop_propagation();
             return;
         }
-        if e.is_held || m.alt || m.platform {
+        let copy_key = command && !m.shift && k == "enter";
+        if e.is_held || m.alt || (m.platform && !copy_key) {
             return;
         }
-        let Some(index) = self
-            .selected
-            .as_deref()
-            .and_then(|id| self.content.read(cx).index_of(id))
-        else {
+        let Some(index) = self.selected_index(data) else {
             return;
         };
         if !matches!(k, "enter" | "space") || self.pending_selection.is_some() {
@@ -218,7 +241,7 @@ impl Workspace {
             match k {
                 "space" | "enter" if self.current_composer().is_some() => self.pick_clip(&item, cx),
                 "space" if self.tab == 2 => self.present(Page::Detail(item), w, cx),
-                "enter" if self.tab == 1 || m.control => {
+                "enter" if self.tab == 1 || command => {
                     self.write_item(&item, w, Transfer::Copy, cx)
                 }
                 "enter" if m.shift && !matches!(item.kind.as_str(), "file" | "image") => {
@@ -228,6 +251,54 @@ impl Workspace {
                 _ => return,
             }
             cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn focused_find(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // A focused input maps Ctrl/Cmd-F to Search before it bubbles to
+        // keyboard(). Handle that action only for the workspace search field.
+        if self.tab == 0
+            || self.actions.is_some()
+            || self.current_prompt().is_some()
+            || self.status.upgrade.visible.get()
+            || self.welcome.shown(self.status.clipboard_mode.get())
+            || !self.search.read(cx).focus_handle(cx).is_focused(w)
+            || self.composing_text(w, cx)
+        {
+            return;
+        }
+        let m = w.modifiers();
+        if command_modifier(m) && !m.shift {
+            self.start_find(HistoryKeys::current(m), w, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn start_find(&mut self, keys: HistoryKeys, w: &mut Window, cx: &mut Context<Self>) {
+        if self.find_hold.is_some() {
+            return;
+        }
+        self.search.update(cx, |q, c| q.focus(w, c));
+        // Autorepeat may be disabled. Dropping the task on F-up,
+        // modifier release, tab change, edits or blur cancels it.
+        if !self.query.is_empty() {
+            self.find_hold = Some((
+                keys,
+                cx.spawn_in(w, async move |owner, window| {
+                    window
+                        .background_executor()
+                        .timer(std::time::Duration::from_secs(2))
+                        .await;
+                    let _ = owner.update_in(window, |s, w, c| {
+                        if s.search.read(c).focus_handle(c).is_focused(w)
+                            && !s.composing_text(w, c)
+                            && s.actions.is_none()
+                        {
+                            s.search.update(c, |q, c| q.set_value("", w, c));
+                        }
+                    });
+                }),
+            ));
         }
     }
 
@@ -298,9 +369,7 @@ impl Workspace {
         }
         let visible = self.visible_rows();
         let ix = self
-            .selected
-            .as_deref()
-            .and_then(|id| data.index_of(id))
+            .selected_index(data)
             .filter(|i| visible.contains(i))
             .unwrap_or_else(|| {
                 if up {
@@ -332,11 +401,7 @@ impl Workspace {
             return;
         }
         let visible = self.visible_rows();
-        let focused = self
-            .selected
-            .as_deref()
-            .and_then(|id| data.index_of(id))
-            .filter(|i| visible.contains(i));
+        let focused = self.selected_index(data).filter(|i| visible.contains(i));
         let target = match (focused, up) {
             (None, true) => visible.end.saturating_sub(1).min(data.len - 1),
             (None, false) => visible.start.min(data.len - 1),
@@ -350,35 +415,30 @@ impl Workspace {
         self.select_at(target, up, cx);
     }
     fn select_at(&mut self, target: usize, up: bool, cx: &mut Context<Self>) {
+        self.back_to_top.cancel();
         self.keyboard_selection = true;
         self.pending_selection = None;
         let data = self.content.read(cx);
-        if target >= data.len && data.has_more() {
-            self.pending_selection = Some(target);
-            let last = data.len.saturating_sub(1);
-            self.content
-                .update(cx, |v, c| v.ensure_visible(last, last + 1, c));
-            return;
-        }
+        let direction = if up {
+            ScrollStrategy::Top
+        } else {
+            ScrollStrategy::Bottom
+        };
         if let Some(item) = data.get(target) {
-            self.selected = Some(item.id.clone());
-            self.scroll.scroll_to_item(
-                target,
-                if up {
-                    ScrollStrategy::Top
-                } else {
-                    ScrollStrategy::Bottom
-                },
-            );
+            self.selected = Some(RowKey::new(item));
+            self.scroll.scroll_to_item(target, direction);
             cx.notify();
         } else {
-            self.pending_selection = Some(target);
-            self.content
-                .update(cx, |v, c| v.ensure_visible(target, target + 1, c));
+            let visible = target.min(data.len.saturating_sub(1));
+            self.pending_selection = self.content.update(cx, |v, c| {
+                v.ensure_visible(visible, visible + 1, c);
+                v.fetching_row(target).then_some((target, direction))
+            });
         }
     }
 
     pub(super) fn reset_selection(&mut self) {
+        self.back_to_top.cancel();
         self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
         self.selected = None;
         self.pending_selection = None;
@@ -386,16 +446,15 @@ impl Workspace {
     }
 
     pub(super) fn clear_filters(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.filter.clear();
         self.clip_kind.clear();
         self.rule_id.clear();
         self.source.clear();
+        self.computer.selected.clear();
         self.sort_copies = false;
         self.filters_open = false;
         self.query.clear();
         self.search.update(cx, |q, c| q.set_value("", w, c));
-        self.reset_selection();
-        self.reload(cx);
+        self.set_filter(String::new(), cx);
     }
 }
 
@@ -409,7 +468,29 @@ fn centre_rows(offset: f32, height: f32, stride: f32, limit: usize) -> std::ops:
 
 #[cfg(test)]
 mod tests {
-    use super::centre_rows;
+    use super::{Modifiers, centre_rows, command_modifier_for};
+
+    #[test]
+    fn search_and_filter_accept_the_old_mac_control_alias_but_not_option() {
+        for (control, platform, alt, mac, windows) in [
+            (true, false, false, true, true),
+            (false, true, false, true, false),
+            (false, false, true, false, false),
+            (false, true, true, false, false),
+            (true, true, false, false, false),
+            (false, false, false, false, false),
+        ] {
+            let m = Modifiers {
+                control,
+                platform,
+                alt,
+                ..Default::default()
+            };
+            assert_eq!(command_modifier_for(m, true), mac);
+            assert_eq!(command_modifier_for(m, false), windows);
+        }
+    }
+
     #[test]
     fn number_keys_are_limited_to_nine_visible_centres() {
         assert_eq!(centre_rows(0., 0., 72., 9), 0..0);

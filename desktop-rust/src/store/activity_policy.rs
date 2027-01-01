@@ -13,14 +13,91 @@ pub(crate) struct Policy {
     pub items: i64,
     pub hours: i64,
 }
-impl Policy {
-    pub fn read(db: &Connection) -> Result<Self> {
-        let mut policy = Self {
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
             remember: true,
             group: true,
             items: 500,
             hours: 24,
-        };
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Limits {
+    pub items: i64,
+    pub hours: i64,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self::from(Policy::default())
+    }
+}
+impl From<Policy> for Limits {
+    fn from(p: Policy) -> Self {
+        Self {
+            items: p.items,
+            hours: p.hours,
+        }
+    }
+}
+impl Limits {
+    pub(crate) fn checked(items: Option<i64>, hours: Option<i64>) -> Result<Self, &'static str> {
+        Ok(Self {
+            items: items
+                .filter(|n| (1..=5000).contains(n))
+                .ok_or("详细记录上限可设为 1 到 5000")?,
+            hours: hours
+                .filter(|n| (1..=MAX_HOURS).contains(n))
+                .ok_or("计数时间范围可设为 1 到 8760 小时")?,
+        })
+    }
+    pub(crate) fn read(db: &Connection) -> Result<Self> {
+        Ok(Policy::read(db)?.into())
+    }
+    pub(crate) fn save(
+        self,
+        db: &Connection,
+        expected: Self,
+        confirmed: Option<usize>,
+    ) -> Result<super::retention::Update> {
+        use super::retention::Update;
+        Self::checked(Some(self.items), Some(self.hours)).map_err(anyhow::Error::msg)?;
+        let tx = rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            Self::read(&tx)? == expected,
+            "保留设置已更改，请重新打开设置"
+        );
+        let mut affected = 0;
+        if self.items != expected.items {
+            affected = usize::try_from(tx.query_row(
+                "SELECT max(0,count(*)-?1) FROM activity",
+                [self.items],
+                |r| r.get::<_, i64>(0),
+            )?)?;
+            if affected > 0 && confirmed != Some(affected) {
+                return Ok(Update::Review(affected));
+            }
+            if affected > 0 {
+                trim(&tx, self.items, chrono::Utc::now().timestamp_millis())?;
+            }
+        }
+        for (key, value, prior) in [
+            (ITEMS, self.items, expected.items),
+            (HOURS, self.hours, expected.hours),
+        ] {
+            if prior != value {
+                tx.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value.to_string()])?;
+            }
+        }
+        tx.commit()?;
+        Ok(Update::Saved(affected))
+    }
+}
+
+impl Policy {
+    pub fn read(db: &Connection) -> Result<Self> {
+        let mut policy = Self::default();
         let mut q =
             db.prepare_cached("SELECT key,value FROM settings WHERE key IN (?1,?2,?3,?4)")?;
         let mut rows = q.query(params![REMEMBER, GROUP, ITEMS, HOURS])?;
@@ -711,6 +788,37 @@ mod tests {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         assert_eq!(counts, (2, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn activity_limit_review_recounts_and_preserves_privacy_and_counts() -> Result<()> {
+        use crate::store::retention::Update;
+        let folder = tempfile::tempdir()?;
+        let s = Store::open(folder.path(), false)?;
+        let base = Limits::read(&s.db)?;
+        let next = Limits {
+            items: 1,
+            hours: 48,
+        };
+        let add = |uid: &str| {
+            s.notify(&json!({"source":"Codex","conversationId":uid,"deliveryId":uid,"message":uid}))
+        };
+        add("one")?;
+        add("two")?;
+        assert_eq!(next.save(&s.db, base, None)?, Update::Review(1));
+        assert_eq!(Limits::read(&s.db)?, base);
+        add("three")?;
+        save(&s.db, REMEMBER, "false")?;
+        assert_eq!(next.save(&s.db, base, Some(1))?, Update::Review(2));
+        assert_eq!(s.activity_page(None, 10)?.len(), 3);
+        assert_eq!(next.save(&s.db, base, Some(2))?, Update::Saved(2));
+        assert_eq!(s.activity_page(None, 10)?.len(), 1);
+        assert_eq!(s.recent_count()?, 3);
+        assert!(!Policy::read(&s.db)?.remember);
+        assert!(base.save(&s.db, base, None).is_err());
+        assert_eq!(Limits::read(&s.db)?, next);
+        assert_eq!(base.save(&s.db, next, None)?, Update::Saved(0));
         Ok(())
     }
 

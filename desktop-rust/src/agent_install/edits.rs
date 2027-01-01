@@ -233,6 +233,9 @@ pub(super) fn mcp(
             doc[key] = json!({});
         }
         let table = doc[key].as_object_mut().context("MCP 配置字段必须是对象")?;
+        if remove && !table.contains_key("dingdong") {
+            return Ok(());
+        }
         if let Some(value) = server_entry(table.get("dingdong"), format, exe, profile, remove)? {
             table.insert("dingdong".into(), value);
         } else {
@@ -271,6 +274,9 @@ pub(super) fn permissions(raw: &str, remove: bool) -> Result<String> {
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .context("permissions.allow 必须是数组")?;
+        if remove && allow.is_empty() {
+            return Ok(());
+        }
         for tool in TOOLS {
             let name = json!(format!("mcp__dingdong__{tool}"));
             if remove {

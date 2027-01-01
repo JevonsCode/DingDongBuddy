@@ -10,6 +10,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::Path,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -21,7 +22,7 @@ fn key(row: &Entry) -> Key {
 #[derive(Default)]
 struct Snapshot {
     rows: Vec<Entry>,
-    history: BTreeMap<String, Vec<Revision>>,
+    history: BTreeMap<String, Vec<Arc<Revision>>>,
 }
 impl Snapshot {
     fn read(repo: &Repository) -> Result<Self> {
@@ -29,7 +30,8 @@ impl Snapshot {
         let mut history = BTreeMap::new();
         for entry in &rows {
             if !history.contains_key(&entry.id) {
-                history.insert(entry.id.clone(), repo.history(&entry.id)?);
+                let versions = repo.history(&entry.id)?.into_iter().map(Arc::new).collect();
+                history.insert(entry.id.clone(), versions);
             }
         }
         Ok(Self { rows, history })
@@ -77,10 +79,16 @@ enum Action {
     New,
     Remove,
     TakeDisk,
-    Restore(usize),
+    Restore(Arc<Revision>),
     Trust(super::hook::Receipt),
     Status,
     Close,
+}
+
+enum Change {
+    Save(String),
+    Restore(Arc<Revision>),
+    Remove,
 }
 
 pub(crate) struct AdapterView {
@@ -100,7 +108,7 @@ pub(crate) struct AdapterView {
     epoch: u64,
     message: String,
     confirm: Option<Action>,
-    comparison: Option<usize>,
+    comparison: Option<Arc<Revision>>,
     hook: super::hook::Status,
     checking_hook: bool,
 }
@@ -236,9 +244,34 @@ impl AdapterView {
                                     || a.error != b.error
                             });
                         s.snapshot = snapshot;
+                        // A refresh can evict the oldest entry without changing
+                        // the current YAML. Never follow a slot to a new version.
+                        let expired = matches!(&s.confirm, Some(Action::Restore(rev))
+                            if changed || !s.revisions().contains(rev));
+                        if expired {
+                            s.confirm = None;
+                        }
+                        if expired
+                            || !take
+                                && s.comparison
+                                    .as_ref()
+                                    .is_some_and(|rev| !s.revisions().contains(rev))
+                        {
+                            s.comparison = None;
+                            s.message =
+                                crate::locale::ui(super::repository::REVISION_CHANGED).into();
+                        }
                         if take || (!s.creating && !s.dirty(c) && (changed || s.selected.is_none()))
                         {
                             let first = fresh.or_else(|| s.snapshot.rows.first().cloned());
+                            if let Some(entry) = &first
+                                && let Some(index) =
+                                    s.snapshot.rows.iter().position(|row| {
+                                        row.id == entry.id && row.file == entry.file
+                                    })
+                            {
+                                s.list_scroll.scroll_to_item(index);
+                            }
                             s.show(first, w, c);
                         } else if !s.creating && changed {
                             s.external = true;
@@ -305,7 +338,7 @@ impl AdapterView {
                     .position(|r| Some(key(r)) == selected)
             })
             .unwrap_or(0);
-        let page = (f32::from(self.list_scroll.bounds().size.height) / 54.)
+        let page = (f32::from(self.list_scroll.bounds().size.height) / render::ENTRY_STEP)
             .floor()
             .max(1.) as usize;
         let next = match key_name {
@@ -340,7 +373,7 @@ impl AdapterView {
             self.request(Action::Status, w, c);
         } else if !self.busy && (self.creating || self.dirty(c)) {
             let text = self.editor.read(c).value().to_string();
-            self.write(Some(text), w, c);
+            self.write(Change::Save(text), w, c);
         }
         true
     }
@@ -368,6 +401,7 @@ impl AdapterView {
                     number += 1;
                 }
                 self.show(None, w, c);
+                self.list_scroll.set_offset(Point::default());
                 self.editing = true;
                 self.creating = true;
                 self.baseline = format!(
@@ -378,14 +412,10 @@ impl AdapterView {
                     f.focus(w, c);
                 });
             }
-            Action::Remove => self.write(None, w, c),
+            Action::Remove => self.write(Change::Remove, w, c),
             Action::Close => w.remove_window(),
             Action::Trust(receipt) => self.inspect_hook(Some(receipt), c),
-            Action::Restore(index) => {
-                if let Some(rev) = self.revisions().get(index) {
-                    self.write(Some(rev.document.clone()), w, c);
-                }
-            }
+            Action::Restore(rev) => self.write(Change::Restore(rev), w, c),
         }
         c.notify();
     }
@@ -411,14 +441,14 @@ impl AdapterView {
         .detach();
         c.notify();
     }
-    fn revisions(&self) -> &[Revision] {
+    fn revisions(&self) -> &[Arc<Revision>] {
         self.selected
             .as_ref()
             .and_then(|v| self.snapshot.history.get(&v.id))
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
-    fn write(&mut self, document: Option<String>, w: &mut Window, c: &mut Context<Self>) {
+    fn write(&mut self, change: Change, w: &mut Window, c: &mut Context<Self>) {
         let Some(repo) = self.repo.clone() else {
             return;
         };
@@ -429,14 +459,21 @@ impl AdapterView {
         self.busy = true;
         self.epoch += 1;
         let job = c.background_executor().spawn(async move {
-            if let Some(text) = document {
-                repo.save(selected.as_ref(), &text)
-                    .map(|id| Some((id, None)))
-            } else {
-                let entry =
-                    selected.ok_or_else(|| anyhow::anyhow!(crate::locale::ui("请先选择适配器")))?;
-                repo.remove(&entry, entry.builtin.is_some())?;
-                Ok(entry.builtin.is_some().then_some((entry.id, None)))
+            let current = || {
+                selected
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!(crate::locale::ui("请先选择适配器")))
+            };
+            match change {
+                Change::Save(text) => repo
+                    .save(selected.as_ref(), &text)
+                    .map(|id| Some((id, None))),
+                Change::Restore(rev) => repo.restore(current()?, &rev).map(|id| Some((id, None))),
+                Change::Remove => {
+                    let entry = current()?;
+                    repo.remove(entry, entry.builtin.is_some())?;
+                    Ok(entry.builtin.is_some().then(|| (entry.id.clone(), None)))
+                }
             }
         });
         c.spawn_in(w, async move |weak, w| {

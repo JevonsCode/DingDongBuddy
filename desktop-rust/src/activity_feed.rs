@@ -39,7 +39,7 @@ impl FeedCounts {
     fn read(s: &Store) -> anyhow::Result<Self> {
         let (unread, requests) = s.inbox_counts()?;
         Ok(Self {
-            library: s.count(Section::Library)?,
+            library: s.configurable_count()?,
             clipboard: s.count(Section::Clipboard)?,
             completed: s.recent_count()?,
             hours: crate::store::activity_policy::Policy::read(&s.db)?.hours,
@@ -55,6 +55,8 @@ pub(crate) struct ActivityFeed {
     owner: WeakEntity<Workspace>,
     appearance: Appearance,
     state: ListState,
+    list_focus: Option<FocusHandle>,
+    back_to_top: BackToTop,
     epoch: u64,
     order: Option<InboxOrder>,
     priority_changed: bool,
@@ -98,6 +100,8 @@ impl ActivityFeed {
             owner,
             appearance,
             state: ListState::new(0, ListAlignment::Top, px(160.)),
+            list_focus: None,
+            back_to_top: Default::default(),
             epoch: 0,
             order: None,
             priority_changed: false,
@@ -115,6 +119,7 @@ impl ActivityFeed {
         }
     }
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.back_to_top.cancel();
         self.epoch = self.epoch.wrapping_add(1);
         self.refreshing = true;
         self.order = None;

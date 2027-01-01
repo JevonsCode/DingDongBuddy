@@ -14,8 +14,11 @@ fn check(path: &Path) -> Result<()> {
     Ok(())
 }
 pub(super) fn read(path: &Path) -> Result<Option<String>> {
+    read_limited(path, 8 * 1024 * 1024)
+}
+pub(super) fn read_limited(path: &Path, cap: u64) -> Result<Option<String>> {
     check(path)?;
-    crate::mcp::config::read_bounded(path, 8 * 1024 * 1024)
+    crate::mcp::config::read_bounded(path, cap)
         .map_err(anyhow::Error::msg)?
         .map(|b| String::from_utf8(b).context("配置不是 UTF-8"))
         .transpose()
@@ -97,6 +100,15 @@ fn backup(profile: &Path, changes: &[&Change]) -> Result<PathBuf> {
     Ok(backup.keep())
 }
 pub(super) fn apply(plan: &Plan, profile: &Path, preview_only: bool) -> Result<Option<PathBuf>> {
+    apply_checked(plan, profile, preview_only, || Ok(()))
+}
+
+pub(super) fn apply_checked(
+    plan: &Plan,
+    profile: &Path,
+    preview_only: bool,
+    validate: impl Fn() -> Result<()>,
+) -> Result<Option<PathBuf>> {
     ensure!(!preview_only, "DEV 只支持预览");
     ensure!(plan.problems.is_empty(), "请先解决接入冲突");
     let changes: Vec<_> = plan.changed().collect();
@@ -104,12 +116,15 @@ pub(super) fn apply(plan: &Plan, profile: &Path, preview_only: bool) -> Result<O
         return Ok(None);
     }
     let _locks = locks(&changes)?;
+    validate()?;
     for c in &changes {
         ensure!(read(&c.path)? == c.before, "配置已从外部更改，请重新预览");
     }
     let backup = backup(profile, &changes)?;
     for (i, c) in changes.iter().enumerate() {
-        if let Err(error) = write(&c.path, c.before.as_deref(), c.after.as_deref()) {
+        if let Err(error) =
+            validate().and_then(|_| write(&c.path, c.before.as_deref(), c.after.as_deref()))
+        {
             let mut failed = false;
             for done in changes[..i].iter().rev() {
                 if write(&done.path, done.after.as_deref(), done.before.as_deref()).is_err() {

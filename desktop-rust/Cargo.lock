@@ -1489,11 +1489,12 @@ dependencies = [
 
 [[package]]
 name = "dingdong"
-version = "2.0.0-beta.3"
+version = "2.0.0"
 dependencies = [
  "agent-discovery",
  "anyhow",
  "async-channel 2.5.0",
+ "async-lock",
  "base64 0.22.1",
  "block2",
  "chrono",
@@ -1504,6 +1505,7 @@ dependencies = [
  "gpui-component",
  "http",
  "image",
+ "indexmap",
  "jsonc-parser",
  "objc2",
  "objc2-app-kit",
@@ -1512,12 +1514,15 @@ dependencies = [
  "qrcode",
  "raw-window-handle",
  "regex",
+ "roxmltree",
  "rusqlite",
  "rustix 1.1.6",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",
  "sha2 0.10.9",
+ "socket2",
  "tempfile",
  "tiny_http",
  "toml_edit 0.22.27",

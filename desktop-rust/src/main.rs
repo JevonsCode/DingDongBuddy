@@ -8,11 +8,13 @@ mod api_port;
 mod bridge;
 mod classify;
 mod clip_edit_panel;
+mod clip_group_menu;
 mod clip_organizer;
 mod clipboard;
 mod clipboard_mode;
 mod design;
 mod desktop_instance;
+mod desktop_profile;
 mod device_panel;
 mod devices;
 mod legacy;
@@ -75,10 +77,13 @@ fn main() -> anyhow::Result<()> {
     api_port::wait_for_previous(&args)?;
     let preview = cfg!(feature = "preview");
     let explicit_profile = args.iter().any(|arg| arg == "--profile");
-    let profile = if let Some(i) = args.iter().position(|s| s == "--profile") {
-        PathBuf::from(
-            args.get(i + 1)
-                .ok_or_else(|| anyhow::anyhow!("--profile requires a directory"))?,
+    let (profile, from_beta) = if let Some(i) = args.iter().position(|s| s == "--profile") {
+        (
+            PathBuf::from(
+                args.get(i + 1)
+                    .ok_or_else(|| anyhow::anyhow!("--profile requires a directory"))?,
+            ),
+            false,
         )
     } else {
         let root = env::var_os("LOCALAPPDATA")
@@ -86,11 +91,7 @@ fn main() -> anyhow::Result<()> {
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|v| PathBuf::from(v).join(".local/share")))
             .ok_or_else(|| anyhow::anyhow!("Cannot locate local app data"))?;
-        root.join(if preview {
-            "DingDong GPUI Preview/Rust-R10"
-        } else {
-            "DingDong Native"
-        })
+        desktop_profile::resolve(&root, preview)?
     };
     if args.iter().any(|s| s == "--discover-agents") {
         println!(
@@ -150,6 +151,9 @@ fn main() -> anyhow::Result<()> {
     let examples =
         preview && args.iter().any(|s| s == "--demo") && !args.iter().any(|s| s == "--empty");
     if let Some(folder) = import_path {
+        if from_beta {
+            desktop_profile::backup_once(&profile)?;
+        }
         let mut store = Store::open(&profile, false)?;
         let result = legacy::import(&mut store, &folder)?;
         println!("{result}");
@@ -179,6 +183,9 @@ fn main() -> anyhow::Result<()> {
                 value["message"].as_str().unwrap_or("请求失败")
             ),
             Err(_) => {
+                if from_beta {
+                    desktop_profile::backup_once(&profile)?;
+                }
                 Store::open(&profile, examples)?.notify(&input)?;
             }
         }
@@ -251,7 +258,16 @@ fn main() -> anyhow::Result<()> {
             let service_sender = send.clone();
             let metering_dir = profile.clone();
             let job = cx.background_executor().spawn(async move {
+                if from_beta {
+                    desktop_profile::backup_once(&profile)?;
+                }
                 let store = Store::open_desktop(&profile, examples, &progress)?;
+                let source = legacy::upgrade::Source::discover(discover_upgrade);
+                let allow_defaults = discover_upgrade && source.is_none();
+                if bridge::library_api::bundled::on_start(&store, allow_defaults).is_err() {
+                    // Optional local content must not prevent opening the app.
+                    eprintln!("内置资源未能载入，可从资源管理补回。");
+                }
                 let service = bridge::transport::Service::start_claimed(
                     &profile,
                     service_lock,
@@ -260,7 +276,6 @@ fn main() -> anyhow::Result<()> {
                         .unwrap_or(if preview { 0 } else { api_port::DEFAULT }),
                     service_sender,
                 );
-                let source = legacy::upgrade::Source::discover(discover_upgrade);
                 Ok::<_, anyhow::Error>((store, service, source))
             });
             cx.spawn(async move |c| {
@@ -328,6 +343,9 @@ fn main() -> anyhow::Result<()> {
                 {
                     let _ = send.try_send(platform::Event::Voice(n));
                 }
+                if show_panel && mode.modules().count() == 0 {
+                    let _ = send.try_send(platform::Event::Settings);
+                }
                 let tray = platform::start(send, monitoring, mode.clone());
                 window
                     .update(c, move |_, w, c| {
@@ -348,6 +366,9 @@ fn main() -> anyhow::Result<()> {
                 while let Ok(event) = receive.recv().await {
                     let _ = window.update(c, |_, w, c| match event {
                         platform::Event::Screenshot => {
+                            if !mode.modules().library || !mode.modules().clipboard {
+                                return;
+                            }
                             let _ = weak.update(c, |s, _| {
                                 let _ = s.status.screenshot.borrow_mut().capture();
                             });
@@ -368,6 +389,9 @@ fn main() -> anyhow::Result<()> {
                             }
                         }
                         platform::Event::Clipboard => {
+                            if !mode.modules().clipboard {
+                                return;
+                            }
                             let _ = weak.update(c, |s, c| {
                                 s.navigate(2, w, c);
                                 platform::show(w);
@@ -407,15 +431,19 @@ fn main() -> anyhow::Result<()> {
                             }
                         }
                         platform::Event::ShowWorkspace(index) => {
-                            if !mode.get() || index == 2 {
+                            if mode.modules().allows(index) {
                                 let _ = weak.update(c, |s, c| {
-                                    s.navigate(index, w, c);
+                                    if index == s.tab {
+                                        s.refresh_on_show(c);
+                                    } else {
+                                        s.navigate(index, w, c);
+                                    }
                                     platform::show(w);
                                     w.focus(&s.focus);
                                 });
                             }
                         }
-                        platform::Event::ClipboardIo(request) => request.run(w, c),
+                        platform::Event::ClipboardIo(request) => request.run(w, c, &mode),
                         platform::Event::ClipboardCaptured => {
                             let _ = weak.update(c, |s, c| s.captured_mascot(c));
                         }
@@ -427,7 +455,7 @@ fn main() -> anyhow::Result<()> {
                         }
                         platform::Event::Changed => {
                             let _ = weak.update(c, |s, c| {
-                                if s.status.monitoring.get() {
+                                if mode.modules().clipboard && s.status.monitoring.get() {
                                     s.capture(c)
                                 }
                             });

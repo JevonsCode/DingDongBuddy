@@ -128,10 +128,23 @@ impl SkillDetail {
             let store = Store::open(&dir, false)?;
             let mut doc = (*record).clone();
             skill_store::save(&store, &mut doc, action)?;
-            Ok(Outcome::Saved(doc))
+            Ok(Outcome::Saved(doc, None))
         });
     }
 
+    pub(super) fn retry_native(&mut self, cx: &mut Context<Self>) {
+        let Some(record) = &self.record else {
+            return;
+        };
+        let id = record.id.clone();
+        let dir = self.dir.clone();
+        self.work(cx, move || {
+            Ok(Outcome::Retried(crate::bridge::library_api::retry_pending(
+                &Store::open(&dir, false)?,
+                &id,
+            )))
+        });
+    }
     pub(super) fn apply(&mut self, cx: &mut Context<Self>) {
         let Some(review) = self.review.as_ref() else {
             return;
@@ -153,26 +166,9 @@ impl SkillDetail {
             }
 
             let store = Store::open(&dir, false)?;
-            skill_store::save(&store, &mut doc, WriteAction::Content)?;
-            Ok(Outcome::Saved(doc))
-        });
-    }
-
-    pub(super) fn restore(&mut self, digest: String, cx: &mut Context<Self>) {
-        let Some(record) = self.record.as_ref() else {
-            return;
-        };
-
-        let record = record.clone();
-        let dir = self.dir.clone();
-
-        self.work(cx, move || {
-            let mut doc = (*record).clone();
-            doc.history.restore(&digest)?;
-
-            let store = Store::open(&dir, false)?;
-            skill_store::save(&store, &mut doc, WriteAction::Content)?;
-            Ok(Outcome::Saved(doc))
+            skill_store::revision::apply_reviewed(&store, &mut doc)?;
+            let pending = crate::bridge::library_api::revision_pending(&store, &doc.id);
+            Ok(Outcome::Saved(doc, Some(pending)))
         });
     }
 }

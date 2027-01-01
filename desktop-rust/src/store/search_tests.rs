@@ -128,6 +128,154 @@ fn keyset_ties_rich_filters_and_literal_search_match_independent_oracle() -> Res
     assert!(ro.list(Section::Clipboard, "罕见", "", 2)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn library_filter_counts_match_all_pages_and_follow_edits() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut s = Store::open(d.path(), false)?;
+    let tx = s.db.transaction()?;
+    tx.execute_batch(r#"
+        INSERT INTO items VALUES('library','dingdong.builtin.sample','skill','','','["System"]','',0,0,1,1);
+        INSERT INTO items VALUES('library','server','mcp','','','["MCP","Alpha"]','',0,0,1,1);
+        INSERT INTO items VALUES('library','skill','skill','','','["Skills","Beta","Zed"]','',0,1,0,1);
+        INSERT INTO item_meta(section,id,document) VALUES('library','skill','{"scope":{"agents":["sample"]}}');
+        INSERT INTO items VALUES('library','old','knowledge','','','["Zed","Only legacy"]','',0,1,1,1);
+        INSERT INTO items VALUES('clip','clip','text','','','["Zed"]','',0,1,1,1);
+    "#)?;
+    for i in 0..108 {
+        tx.execute(r#"INSERT INTO items VALUES('library',?1,'prompt','示例 100%_','','["Prompts","Zed"," Zed ","中文%_"," "]','',1,0,?2,1)"#, params![format!("row-{i}"),i%2==0])?;
+    }
+    refresh_search(&tx)?;
+    tx.commit()?;
+    let reader = Store::reader(d.path())?;
+    let info = reader.library_overview()?;
+    assert_eq!(reader.configurable_count()?, 111);
+    assert_eq!((info.total, info.enabled, info.pinned), (111, 56, 1));
+    assert_eq!(
+        info.groups,
+        [
+            ("Zed".into(), 109),
+            ("中文%_".into(), 108),
+            ("Beta".into(), 1),
+            ("Alpha".into(), 1)
+        ]
+    );
+    let count = |category: &str, text: &str| -> Result<i64> {
+        Ok(collect_pages(
+            &reader,
+            Section::Library,
+            &Filters {
+                category: category.into(),
+                text: text.into(),
+                ..Default::default()
+            },
+            50,
+        )?
+        .len() as i64)
+    };
+    for (name, n) in info.groups {
+        assert_eq!(count(&format!(":group:{name}"), "")?, n);
+    }
+    assert_eq!(count(":configurable-enabled", "")?, info.enabled);
+    assert_eq!(count(":configurable-enabled", "示例 100%_")?, 54);
+    assert_eq!(count(":configurable-pinned", "")?, info.pinned);
+    let tx = s.db.transaction()?;
+    tx.execute_batch(
+        r#"UPDATE items SET enabled=1,groups='["Changed"]' WHERE id='skill';
+        DELETE FROM items WHERE id='server';"#,
+    )?;
+    refresh_search(&tx)?;
+    tx.commit()?;
+    let updated = reader.library_overview()?;
+    assert_eq!(
+        updated.groups,
+        [
+            ("Zed".into(), 108),
+            ("中文%_".into(), 108),
+            ("Changed".into(), 1)
+        ]
+    );
+    assert_eq!(count(":configurable-enabled", "")?, 56);
+    assert_eq!(reader.configurable_count()?, 110);
+    let page = reader.page(
+        Section::Library,
+        &Filters {
+            category: ":configurable-enabled".into(),
+            text: "Changed".into(),
+            ..Default::default()
+        },
+        None,
+        50,
+    )?;
+    assert_eq!(page.rows.len(), 1);
+    for manager in [true, false] {
+        let details = reader.resource_card_details(&page.rows, manager)?;
+        assert!(details["skill"].scoped);
+        assert_eq!(
+            details["skill"].stats.as_ref().map(|s| s.scope),
+            manager.then_some("限定范围")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn selective_text_search_uses_rowids_without_reusing_probe_results() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path(), false)?;
+    store.db.execute_batch(
+        "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<300)
+         INSERT INTO items(section,id,kind,title,body,groups,source,updated)
+         SELECT 'clip',printf('%03d',n),'text','通用标题',
+             CASE WHEN n IN (157,232) THEN '独特记号' ELSE '一般' END, '[]','fixture',n FROM seq",
+    )?;
+    refresh_search(&store.db)?;
+    let reader = Store::reader(dir.path())?;
+    for (query, rare) in [
+        ("通用", false),
+        ("独特", true),
+        ("未出现过", true),
+        ("独特记号", true),
+    ] {
+        let f = Filters {
+            text: query.to_owned(),
+            ..Default::default()
+        };
+        let (sql, binds) = reader.page_query(Section::Clipboard, &f, None, 1)?;
+        let plan = reader
+            .db
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map(rusqlite::params_from_iter(binds), |r| r.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .join("\n");
+        if rare {
+            assert!(
+                plan.contains("SEARCH c USING INTEGER PRIMARY KEY"),
+                "{plan}"
+            );
+        } else {
+            assert!(plan.contains("cards_manual_order"), "{plan}");
+        }
+    }
+    let f = Filters {
+        text: "独特".into(),
+        ..Default::default()
+    };
+    let (sql, binds) = reader.page_query(Section::Clipboard, &f, None, 1)?;
+    store
+        .db
+        .execute("UPDATE items SET body='独特' WHERE id='300'", [])?;
+    refresh_search(&store.db)?;
+    let latest: String = reader
+        .db
+        .query_row(&sql, rusqlite::params_from_iter(binds), |r| r.get(0))?;
+    assert_eq!(latest, "300");
+    assert_eq!(
+        collect_pages(&reader, Section::Clipboard, &f, 1)?,
+        ["300", "232", "157"].map(|id| (Section::Clipboard, id.to_owned()))
+    );
+    Ok(())
+}
 #[test]
 fn replacing_contentless_indexes_removes_short_and_long_tokens_before_and_after_reopen()
 -> Result<()> {

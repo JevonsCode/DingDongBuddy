@@ -9,10 +9,7 @@ fn begin<'a>(store: &'a Store, config: &Config) -> Result<Transaction<'a>> {
         config.active() && Config::load(store)? == *config,
         "文件夹设置已变化，请刷新"
     );
-    ensure!(
-        !crate::clipboard_mode::enabled(store),
-        "纯剪贴板模式已暂停同步"
-    );
+    require_library(&tx)?;
     Ok(tx)
 }
 
@@ -216,6 +213,7 @@ fn incoming(
 }
 
 pub(super) fn initialize(store: &Store, config: &Config) -> Result<()> {
+    let _tx = begin(store, config)?;
     scan::check_root(store, &config.root)?;
     let _pins = pin_selected_directory(&config.root)?;
     for kind in Kind::ALL {

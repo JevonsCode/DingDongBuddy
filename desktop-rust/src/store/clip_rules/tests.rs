@@ -65,6 +65,17 @@ fn rule_filter_matches_existing_and_new_without_archiving() -> anyhow::Result<()
 }
 
 #[test]
+fn only_unchanged_builtin_rule_names_follow_the_ui_language() {
+    assert_eq!(
+        CategoryRule::label("links", "Links"),
+        crate::locale::ui("链接")
+    );
+    assert_eq!(CategoryRule::label("links", "Text"), "Text");
+    assert_eq!(CategoryRule::label("other", "Links"), "Links");
+    assert_eq!(CategoryRule::label("text", "正文"), "正文");
+}
+
+#[test]
 fn test_import_repairs_invalid_rules_and_keeps_native_rules() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let old_dir = temp.path().join("old");
@@ -467,5 +478,39 @@ fn protected_records_never_enter_content_rules_or_the_organize_form() -> anyhow:
             .is_empty()
     );
     assert_eq!(store.count(Section::Archive)?, 1);
+    Ok(())
+}
+
+#[test]
+fn desktop_reopens_an_empty_category_list_without_reviving_deleted_custom_rules()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let s = Store::open(dir.path(), false)?;
+    s.capture("sample body", "text", "Editor")?;
+    s.replace_clip_rules(&s.clip_rules()?, &[])?;
+    assert!(Store::open(dir.path(), false)?.clip_rules()?.is_empty());
+    let app = Store::open_desktop(dir.path(), false, &Default::default())?;
+    assert_eq!(app.clip_rules()?, super::defaults());
+    assert!(app.setting(super::KEY).is_none());
+    let query = crate::store::Filters {
+        rule_id: "text".into(),
+        ..Default::default()
+    };
+    assert_eq!(app.page(Section::Clipboard, &query, None, 5)?.rows.len(), 1);
+    assert!(app.db.query_row("SELECT EXISTS(SELECT 1 FROM imported WHERE section='clip-settings' AND id='clipboard-category-rules.json')",[],|r|r.get::<_,bool>(0))?);
+    Ok(())
+}
+#[test]
+fn desktop_keeps_disabled_categories_and_custom_order() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let s = Store::open(dir.path(), false)?;
+    let mut rules = s.clip_rules()?;
+    rules.reverse();
+    for rule in &mut rules {
+        rule.enabled = false;
+    }
+    s.replace_clip_rules(&s.clip_rules()?, &rules)?;
+    let desktop = Store::open_desktop(dir.path(), false, &Default::default())?;
+    assert_eq!(desktop.clip_rules()?, rules);
     Ok(())
 }

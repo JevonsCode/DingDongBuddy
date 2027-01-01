@@ -11,6 +11,67 @@ pub(crate) const ICON_SIZE: f32 = TOOL_SIZE;
 pub(super) const HEIGHT: f32 = 54.;
 pub(super) const STRIDE: f32 = HEIGHT + 2.;
 
+pub(crate) fn copy_count(copies: u32) -> String {
+    if copies > 99 {
+        "99+".into()
+    } else {
+        format!("×{copies}")
+    }
+}
+
+// Keep a common trailing edge for all shortcut badges, including the
+// taller plain-text badge. The normal right inset is already 6 px.
+const PIN_SIZE: f32 = 17.;
+const PIN_INSET: f32 = 2.;
+pub(super) const SHORTCUT_GUTTER: f32 = PIN_SIZE + PIN_INSET + 1. - 6.;
+
+/// Float above the trailing gutter, outside the text and timestamp layout.
+/// The compact row has only 12 px above its 30 px copy control. Constrain the
+/// tooltip hit area to that strip but let the tip of the pin paint beyond it.
+pub(crate) fn pin_indicator(
+    index: usize,
+    p: crate::design::Palette,
+    shortcut: bool,
+) -> gpui::AnyElement {
+    pin(index, p, shortcut, -1., PIN_INSET)
+}
+
+pub(crate) fn manager_pin(index: usize, p: crate::design::Palette) -> gpui::AnyElement {
+    pin(index, p, false, 4., 6.)
+}
+
+fn pin(
+    index: usize,
+    p: crate::design::Palette,
+    shortcut: bool,
+    top: f32,
+    right: f32,
+) -> gpui::AnyElement {
+    let pin = gpui::div()
+        .absolute()
+        .top(px(top))
+        .right(px(right))
+        .w(px(PIN_SIZE))
+        .h(px(13.))
+        .child(
+            gpui::svg()
+                .path(crate::design::symbol_path("pin"))
+                .size(px(PIN_SIZE))
+                .flex_shrink_0()
+                .text_color(gpui::rgb(p.accent))
+                .with_transformation(gpui::Transformation::rotate(gpui::radians(-0.34))),
+        );
+    // Unmount the tooltip owner when the user holds a keyboard modifier.
+    // A stationary mouse must not leave an old tooltip covering Ctrl+1.
+    if shortcut {
+        pin.into_any_element()
+    } else {
+        pin.id(("clipboard-pin", index))
+            .tooltip(|w, c| gpui_component::tooltip::Tooltip::new(ui("已置顶")).build(w, c))
+            .into_any_element()
+    }
+}
+
 // Use a fixed frame even while the asynchronous preview is being loaded. A
 // panoramic image is cropped in the list only. Detail always uses the original.
 pub(crate) fn picture(image: Arc<RenderImage>, p: crate::design::Palette) -> Div {
@@ -203,6 +264,14 @@ pub(crate) fn lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_count_watermark_preserves_two_digits_then_caps() {
+        assert_eq!(copy_count(2), "×2");
+        assert_eq!(copy_count(99), "×99");
+        assert_eq!(copy_count(100), "99+");
+        assert_eq!(copy_count(u32::MAX), "99+");
+    }
     use crate::{classify, store::Section};
 
     fn clip(body: &str) -> Item {

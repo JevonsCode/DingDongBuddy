@@ -29,7 +29,8 @@ use std::{rc::Rc, sync::Arc};
 #[derive(Clone)]
 pub enum Page {
     Detail(Item),
-    Qr(String, Section),
+    ClipRecord(Item),
+    Qr(Arc<qrcode::QrCode>, Section),
     Settings,
     Development,
     Scope(Item),
@@ -54,7 +55,7 @@ pub enum Page {
 impl Page {
     pub(crate) fn immersive_preview(&self) -> bool {
         self.editor_dialog()
-            || matches!(self, Self::Detail(_) | Self::Qr(..))
+            || matches!(self, Self::Detail(_) | Self::ClipRecord(_) | Self::Qr(..))
             || cfg!(windows)
                 && matches!(
                     self,
@@ -71,25 +72,38 @@ impl Page {
                 )
     }
 
+    #[cfg(test)]
     pub(crate) fn available_in_clipboard_mode(&self) -> bool {
+        self.available(crate::clipboard_mode::Modules::legacy(true))
+    }
+    pub(crate) fn available(&self, m: crate::clipboard_mode::Modules) -> bool {
+        let section = |s| {
+            if s == Section::Library {
+                m.library
+            } else {
+                m.clipboard
+            }
+        };
         match self {
-            Self::Settings
-            | Self::Development
-            | Self::Manager
-            | Self::ClipOrganizer
-            | Self::Devices => true,
-            Self::Detail(i)
-            | Self::Group(i)
-            | Self::OrganizeClip(i)
-            | Self::ClipboardEdit(i, _)
-            | Self::Share(i) => i.section != Section::Library,
-            Self::Delete(section, _) | Self::Qr(_, section) => *section != Section::Library,
-            _ => false,
+            Self::Settings | Self::Development => true,
+            Self::Manager | Self::Devices => m.count() != 0,
+            Self::ManagerAt(d) => d.available(m),
+            Self::ClipOrganizer
+            | Self::OrganizeClip(_)
+            | Self::ClipboardEdit(..)
+            | Self::ClipRecord(_) => m.clipboard,
+            Self::Detail(i) | Self::Group(i) | Self::Share(i) => section(i.section),
+            Self::Delete(s, _) | Self::Qr(_, s) => section(*s),
+            Self::New | Self::Edit(_) | Self::Scope(_) => m.library,
+            Self::SavePrompt(_) => m.library && m.clipboard,
+            Self::Reminders | Self::Voice(_) => m.notifications,
+            Self::Agents | Self::AgentApi | Self::AgentAdapters => m.library || m.notifications,
         }
     }
     pub fn slot(&self) -> &'static str {
         match self {
             Self::Detail(_) => "detail",
+            Self::ClipRecord(_) => "clip-record",
             Self::Qr(..) => "qr",
             Self::Settings => "settings",
             Self::Development => "development",
@@ -115,7 +129,7 @@ impl Page {
     pub fn caption(&self) -> &'static str {
         match self {
             Self::Detail(i) if i.section == Section::Library => "资源详情",
-            Self::Detail(_) => "剪贴板详情",
+            Self::Detail(_) | Self::ClipRecord(_) => "剪贴板详情",
             Self::Qr(..) => "二维码",
             Self::Settings => "设置",
             Self::Development => "DingDong DEV · 测试面板",
@@ -143,8 +157,11 @@ impl Page {
         match self {
             Self::Detail(i) if i.kind == "mcp" => (440., 510.),
             Self::Detail(i) if i.kind == "image" => (316., 364.),
-            Self::Detail(_) => (368., 468.),
-            Self::Qr(..) => (520., 540.),
+            Self::Detail(i) if i.section == Section::Library => (368., 468.),
+            Self::Detail(_) => (304., 420.),
+            Self::ClipRecord(_) => (660., 640.),
+            Self::Qr(..) => (620., 680.),
+            Self::Delete(Section::Library, _) => (430., 286.),
             Self::Delete(..) => (392., 204.),
             Self::Group(_) => (460., 256.),
             Self::ClipOrganizer => (604., 600.),
@@ -173,6 +190,7 @@ pub(crate) struct EditorSignature {
     title: SharedString,
     fields: resource_fields::storage::Fields,
     trigger_draft: bool,
+    hidden_draft: bool,
     kind: String,
     body: SharedString,
     options: Option<(crate::templates::Template, String)>,
@@ -201,6 +219,8 @@ impl EditorSourceSynced {
 }
 pub(crate) struct EditorReset;
 impl EventEmitter<EditorReset> for Panel {}
+pub(crate) struct EditorSaved(pub String);
+impl EventEmitter<EditorSaved> for Panel {}
 pub(crate) struct EditorHistoryRestored;
 impl EventEmitter<EditorHistoryRestored> for Panel {}
 pub struct Panel {
@@ -226,15 +246,16 @@ pub struct Panel {
     clip_input: Option<Entity<InputState>>,
     clip_state: clipboard::State,
     dialog: secondary::State,
-    code: Option<Arc<qrcode::QrCode>>,
-    show_qr: bool,
     clients: Option<Vec<agent_discovery::Client>>,
     batch: Option<Entity<crate::agent_install::BatchView>>,
     manual_connection: bool,
+    manual_epoch: u64,
     api_center: agent_api::State,
     adapters: Option<Entity<crate::agent_adapters::AdapterView>>,
     adapter_revision: u64,
-    picture: Option<Arc<Image>>,
+    picture: Option<Arc<RenderImage>>,
+    pub(crate) removing: bool,
+    picture_busy: bool,
     scan_id: u64,
     error: String,
     dev_running: bool,
@@ -243,8 +264,8 @@ pub struct Panel {
     shortcut_recording: Option<crate::shortcuts::Target>,
     importing: bool,
     manual_upgrade: Option<(crate::legacy::upgrade::Source, String)>,
-    connecting: bool,
-    pending_connection: Option<(crate::mcp::config::Client, std::path::PathBuf)>,
+    connecting: Option<crate::mcp::config::Client>,
+    pending_connection: Option<crate::agent_install::ManualConnection>,
     connect_note: String,
 }
 struct Form {
@@ -262,8 +283,22 @@ impl EditorSignature {
     }
 }
 impl Panel {
-    pub(crate) fn available_in_clipboard_mode(&self) -> bool {
-        self.page.available_in_clipboard_mode()
+    pub(crate) fn available(&self, m: crate::clipboard_mode::Modules) -> bool {
+        if self.manager.is_some() {
+            m.count() != 0
+        } else {
+            self.page.available(m)
+        }
+    }
+    pub(crate) fn would_suspend_draft(
+        &self,
+        next: crate::clipboard_mode::Modules,
+        cx: &App,
+    ) -> bool {
+        self.manager
+            .as_ref()
+            .is_some_and(|v| v.read(cx).would_suspend_draft(next, cx))
+            || (!self.available(next) && self.editor_changed(cx))
     }
     pub fn new(
         page: Page,
@@ -297,15 +332,16 @@ impl Panel {
             clip_input: None,
             clip_state: Default::default(),
             dialog: Default::default(),
-            code: None,
-            show_qr: false,
             clients: None,
             batch: None,
             manual_connection: false,
+            manual_epoch: 0,
             api_center: Default::default(),
             adapters: None,
             adapter_revision: 0,
             picture: None,
+            removing: false,
+            picture_busy: false,
             scan_id: 0,
             error: String::new(),
             dev_running: false,
@@ -314,14 +350,48 @@ impl Panel {
             shortcut_recording: None,
             importing: false,
             manual_upgrade: None,
-            connecting: false,
+            connecting: None,
             pending_connection: None,
             connect_note: String::new(),
         };
+        cx.on_release(|panel, c| {
+            if let Some(image) = panel.picture.take() {
+                c.drop_image(image, None);
+            }
+        })
+        .detach();
         panel.replace(page, w, cx);
         panel
     }
-    pub fn replace(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
+    pub fn replace(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.removing {
+            return false;
+        }
+        // Read before detaching any fields. A failed reset must preserve
+        // undo history, pending edits, and the last successful baseline.
+        let resource = if matches!(page, Page::New | Page::Edit(_) | Page::SavePrompt(_)) {
+            let id = match &page {
+                Page::Edit(item) => Some(item.id.as_str()),
+                _ => None,
+            };
+            match resource_fields::storage::load(&self.store, id)
+                .and_then(|base| Ok((base, resource_fields::storage::group_choices(&self.store)?)))
+            {
+                Ok(data) => Some(data),
+                Err(_) => {
+                    self.error = crate::locale::ui(if self.form.is_some() {
+                        "无法重新读取资源设置，已保留当前编辑。"
+                    } else {
+                        "无法加载资源编辑器"
+                    })
+                    .into();
+                    cx.notify();
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
         self.adapters = matches!(page, Page::AgentAdapters).then(|| {
             cx.new(|c| {
                 crate::agent_adapters::AdapterView::new(
@@ -371,6 +441,7 @@ impl Panel {
         self.settings_nav = matches!(page, Page::Settings).then(|| {
             settings::Navigation::new(
                 self.store.clone(),
+                self.status.clipboard_mode.clone(),
                 self.owner.clone(),
                 self.appearance.clone(),
                 w,
@@ -380,7 +451,7 @@ impl Panel {
         self.retention_form = matches!(page, Page::Settings).then(|| {
             cx.new(|c| {
                 retention::RetentionForm::new(
-                    &self.store,
+                    self.store.clone(),
                     self.owner.clone(),
                     self.appearance.clone(),
                     w,
@@ -389,7 +460,6 @@ impl Panel {
             })
         });
         self.shortcut_recording = None;
-        self.show_qr = false;
         self.error.clear();
         self.clip_state = clipboard::State::default();
         self.dialog = secondary::State::default();
@@ -426,22 +496,20 @@ impl Panel {
         } else {
             None
         };
-        self.form = None;
+        // A reset keeps the selected authoring tools, never their contents.
+        // Drop the old inputs (including undo stacks) before binding the new baseline.
+        let reset = self
+            .form
+            .take()
+            .filter(|_| matches!(self.page, Page::New) && matches!(page, Page::New))
+            .map(|form| (form.kind, form.mcp.map(|m| m.mode())));
         self.prompt_options = None;
-        self.code = None;
-        self.picture = None;
-        if let Page::Detail(i) = &page
-            && i.kind == "image"
-        {
-            self.picture = self
-                .store
-                .picture(i)
-                .ok()
-                .flatten()
-                .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
+        if let Some(image) = self.picture.take() {
+            cx.drop_image(image, Some(w));
         }
         self.scan_id += 1;
-        if matches!(page, Page::New | Page::Edit(_) | Page::SavePrompt(_)) {
+        self.reset_manual_review();
+        if let Some((base, choices)) = resource {
             let item = if let Page::Edit(ref i) | Page::SavePrompt(ref i) = page {
                 Some(i)
             } else {
@@ -459,25 +527,12 @@ impl Panel {
                         .default_value(v)
                 })
             };
-            let current = match &page {
-                Page::Edit(i) => Some(i.id.as_str()),
-                _ => None,
-            };
-            let kind = if matches!(&page, Page::SavePrompt(_)) {
+            let kind = if let Some((kind, _)) = &reset {
+                kind.as_str()
+            } else if matches!(&page, Page::SavePrompt(_)) {
                 "prompt"
             } else {
                 item.map_or("prompt", |i| i.kind.as_str())
-            };
-            let extra = resource_fields::storage::load(&self.store, current)
-                .and_then(|base| Ok((base, resource_fields::storage::group_choices(&self.store)?)));
-            let (base, choices) = match extra {
-                Ok(values) => values,
-                Err(e) => {
-                    self.error = e.to_string();
-                    self.page = page;
-                    cx.notify();
-                    return;
-                }
             };
             self.form = Some(Form {
                 confirm_remove: None,
@@ -505,7 +560,11 @@ impl Panel {
                     w,
                     cx,
                 ),
-                skill: if kind == "skill" {
+                skill: if kind == "skill" && item.is_none() {
+                    Some(resource_fields::skill::SkillForm::new(
+                        "", "", "", false, w, cx,
+                    ))
+                } else if kind == "skill" {
                     item.map(|i| {
                         resource_fields::skill::SkillForm::new(
                             &i.title,
@@ -520,7 +579,9 @@ impl Panel {
                 } else {
                     None
                 },
-                mcp: if kind == "mcp" {
+                mcp: if let Some((_, Some(mode))) = &reset {
+                    Some(resource_fields::mcp::McpForm::empty(*mode, w, cx))
+                } else if kind == "mcp" {
                     Some(resource_fields::mcp::McpForm::new(
                         &item
                             .and_then(|i| crate::mcp::masked::template(&i.body).ok())
@@ -532,7 +593,14 @@ impl Panel {
                 } else {
                     None
                 },
-                extra: resource_fields::Draft::new(base, choices, kind, w, cx),
+                extra: resource_fields::Draft::new(
+                    base,
+                    choices,
+                    kind,
+                    item.map(|item| (self.store.as_ref(), item)),
+                    w,
+                    cx,
+                ),
                 kind: kind.to_string(),
             });
         }
@@ -605,10 +673,7 @@ impl Panel {
         }
         if matches!(page, Page::Reminders | Page::Voice(_) | Page::Settings) {
             if let Some(panel) = &self.reminder_panel {
-                panel.update(cx, |s, c| {
-                    s.refresh();
-                    c.notify();
-                });
+                panel.update(cx, |s, c| s.refresh_audio(c));
             } else {
                 let view = cx.new(|c| {
                     let mut panel = crate::reminder_panel::ReminderPanel::new(
@@ -623,6 +688,16 @@ impl Panel {
                 cx.subscribe_in(&view, w, |s, _, request: &DialogRequest, w, c| {
                     s.dialog_request(*request, w, c)
                 })
+                .detach();
+                cx.subscribe(
+                    &view,
+                    |s, _, _: &crate::reminder_panel::ProfilesChanged, c| {
+                        let _ = s.owner.update(c, |owner, c| {
+                            owner.sync_pending();
+                            owner.reminders_changed(c);
+                        });
+                    },
+                )
                 .detach();
                 self.reminder_panel = Some(view);
             }
@@ -679,6 +754,7 @@ impl Panel {
         }
         self.page = page;
         self.bind_clipboard(w, cx);
+        self.request_picture(cx);
         self.bind_dialog(cx);
         if matches!(self.page, Page::AgentApi) {
             self.check_api(false, cx);
@@ -688,6 +764,7 @@ impl Panel {
                 crate::agent_install::BatchView::new(
                     self.store.dir.clone(),
                     self.appearance.clone(),
+                    self.focus.clone(),
                 )
             }));
             self.manual_connection = false;
@@ -705,14 +782,21 @@ impl Panel {
             w.focus(&self.focus);
         }
         cx.notify();
+        true
+    }
+    // Leaving the review invalidates its UI callbacks, not a previously confirmed write.
+    fn reset_manual_review(&mut self) {
+        self.manual_epoch = self.manual_epoch.wrapping_add(1);
+        self.pending_connection = None;
+        self.connect_note.clear();
     }
     fn connect_agent(&mut self, client: crate::mcp::config::Client, cx: &mut Context<Self>) {
-        if self.connecting {
+        if self.connecting.is_some() {
             return;
         }
-        self.connecting = true;
-        self.connect_note.clear();
-        self.pending_connection = None;
+        self.connecting = Some(client);
+        self.reset_manual_review();
+        let epoch = self.manual_epoch;
         let profile = self.store.dir.clone();
         let selected = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -737,71 +821,80 @@ impl Panel {
                 };
                 c.background_executor()
                     .spawn(async move {
-                        let note = crate::agent_setup::install(
+                        let review = crate::agent_install::ManualConnection::preview(
                             &std::env::current_exe()?,
                             &profile,
                             &project,
                             client,
-                            true,
                         )?;
-                        Ok(Some((project, note)))
+                        Ok(Some(review))
                     })
                     .await
             }
             .await;
             let _ = this.update(c, |s, c| {
-                s.connecting = false;
-                s.connect_note = match result {
-                    Ok(Some((dir, note))) if cfg!(feature = "preview") => {
-                        format!("DEV 预览 · {note}\n{}", dir.display())
-                    }
-                    Ok(Some((dir, note))) => {
-                        let message = format!("{note}\n{}", dir.display());
-                        s.pending_connection = Some((client, dir));
-                        message
-                    }
-                    Ok(None) => String::new(),
-                    Err(e) => e.to_string(),
-                };
+                s.connecting = None;
+                if s.manual_epoch != epoch || !s.manual_connection {
+                    c.notify();
+                    return;
+                }
+                match result {
+                    Ok(review) => s.pending_connection = review,
+                    Err(e) => s.connect_note = e.to_string(),
+                }
                 c.notify();
             });
         })
         .detach();
     }
     fn apply_connection(&mut self, cx: &mut Context<Self>) {
-        if self.connecting || cfg!(feature = "preview") {
+        if self.connecting.is_some() || cfg!(feature = "preview") {
             return;
         }
-        let Some((client, project)) = self.pending_connection.take() else {
+        let Some(review) = self.pending_connection.take() else {
             return;
         };
-        self.connecting = true;
-        let profile = self.store.dir.clone();
+        if !review.has_changes() {
+            return;
+        }
+        self.connecting = Some(review.client());
+        let epoch = self.manual_epoch;
+        let global = review.client().global();
         cx.notify();
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    crate::agent_setup::install(
-                        &std::env::current_exe()?,
-                        &profile,
-                        &project,
-                        client,
-                        false,
-                    )
-                })
+                .spawn(async move { review.apply(cfg!(feature = "preview")) })
                 .await;
             let _ = view.update(cx, |s, cx| {
-                s.connecting = false;
+                s.connecting = None;
+                // A confirmed change invalidates the client list even after a tab switch.
+                // Capture the originating review first, since scan resets its epoch.
+                let active = s.manual_epoch == epoch && s.manual_connection;
+                if matches!(&result, Ok(Some(_))) && matches!(s.page, Page::Agents | Page::AgentApi)
+                {
+                    s.scan(cx);
+                }
+                if !active {
+                    cx.notify();
+                    return;
+                }
                 s.connect_note = match result {
-                    Ok(note) => format!(
-                        "{note}。重新打开{}即可加载。",
-                        if client.global() {
-                            "客户端"
+                    Ok(Some(path)) => {
+                        let reload = crate::locale::ui(if global {
+                            "重新打开客户端即可加载。"
                         } else {
-                            "该项目"
-                        }
-                    ),
+                            "重新打开该项目即可加载。"
+                        });
+                        format!(
+                            "{reload}\n{}",
+                            crate::locale::message(
+                                "已完成。配置备份保存在 {path}",
+                                &[("path", &path.display().to_string())]
+                            )
+                        )
+                    }
+                    Ok(None) => crate::locale::ui("配置已一致").to_owned(),
                     Err(error) => error.to_string(),
                 };
                 cx.notify();
@@ -809,7 +902,46 @@ impl Panel {
         })
         .detach();
     }
+    fn request_picture(&mut self, cx: &mut Context<Self>) {
+        let item = match &self.page {
+            Page::Detail(item) => item,
+            Page::ClipRecord(item) if self.clip_state.record.is_some() => item,
+            _ => return,
+        };
+        if self.picture_busy || self.picture.is_some() || item.kind != "image" {
+            return;
+        }
+        // Decode at most one image per panel. On fast navigation skip all
+        // intermediate selections and resolve only the newest request.
+        self.picture_busy = true;
+        let version = self.scan_id;
+        let profile = self.store.dir.clone();
+        let item = item.clone();
+        let work = cx.background_executor().spawn(async move {
+            let db = Store::reader(&profile).ok()?;
+            let image = db.picture(&item).ok()??;
+            Some(clipboard_image(image.into_rgba8()))
+        });
+        cx.spawn(async move |panel, c| {
+            let result = work.await;
+            let _ = panel.update(c, |panel, c| {
+                panel.picture_busy = false;
+                if panel.scan_id == version {
+                    panel.picture = result;
+                    c.notify();
+                } else {
+                    panel.request_picture(c);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn scan(&mut self, cx: &mut Context<Self>) {
+        self.reset_manual_review();
+        if let Some(view) = &self.batch {
+            view.update(cx, |v, c| v.begin_scan(c));
+        }
         self.clients = None;
         self.error.clear();
         self.adapter_revision = crate::agent_adapters::change_number();
@@ -818,7 +950,7 @@ impl Panel {
         let id = self.scan_id;
         let task = cx
             .background_executor()
-            .spawn(async move { crate::agent_adapters::discover(&profile) });
+            .spawn(async move { crate::agent_adapters::discover_for_panel(&profile) });
         cx.spawn(async move |this, c| {
             let clients = task.await;
             let _ = this.update(c, |s, c| {
@@ -865,6 +997,7 @@ impl Panel {
         Some(EditorSignature {
             title: f.title.read(cx).value(),
             fields: f.extra.values(cx),
+            hidden_draft: matches!(self.page, Page::New) && self.hidden_resource_draft(f, cx),
             trigger_draft: f
                 .extra
                 .picker
@@ -891,6 +1024,9 @@ impl Panel {
     pub(crate) fn embed_editor(&mut self) {
         self.embedded_editor = true;
     }
+    pub(crate) fn editor_has_error(&self) -> bool {
+        !self.error.is_empty()
+    }
     fn exit_editor(&mut self, saved: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.embedded_editor {
             cx.emit(EditorExit { saved });
@@ -900,9 +1036,24 @@ impl Panel {
             self.request_close(w, cx);
         }
     }
+    fn finish_resource_save(&self, id: String, w: &mut Window, cx: &mut Context<Self>) {
+        self.changed(cx);
+        if self.embedded_editor {
+            // Pass only the committed identity. The manager reloads the stored
+            // revision and builds the same masked form as opening a list row.
+            cx.emit(EditorSaved(id));
+        } else {
+            w.remove_window();
+        }
+    }
     fn save(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(f) = &self.form else { return };
         if f.kind == "skill" && f.skill.as_ref().is_some_and(|s| s.online && !s.installed) {
+            if f.extra.values(cx).delivery != f.extra.baseline.delivery {
+                self.error = "请先保存投递设置，再更换 Skill 来源".into();
+                cx.notify();
+                return;
+            }
             self.sync_editor_skill(true, w, cx);
             return;
         }
@@ -938,7 +1089,11 @@ impl Panel {
             cx.notify();
             return;
         }
-        let result = (|| -> anyhow::Result<()> {
+        if f.kind == "skill" && self.start_skill_delivery_save(&title, &body, w, cx) {
+            return;
+        }
+        let f = self.form.as_ref().expect("resource form");
+        let result = (|| -> anyhow::Result<String> {
             let (id, pinned, enabled) = if let Page::Edit(item) = &self.page {
                 (item.id.clone(), item.pinned, item.enabled)
             } else {
@@ -999,12 +1154,10 @@ impl Panel {
                 &f.extra.values(cx),
                 options,
             )
+            .map(|_| item.id)
         })();
         match result {
-            Ok(()) => {
-                self.changed(cx);
-                self.exit_editor(true, w, cx);
-            }
+            Ok(id) => self.finish_resource_save(id, w, cx),
             Err(e) => {
                 self.error = e.to_string();
                 cx.notify();
@@ -1058,6 +1211,9 @@ impl Panel {
         .detach();
     }
     pub(crate) fn refresh_imported_settings(&self, cx: &mut Context<Self>) {
+        if let Some(nav) = &self.settings_nav {
+            nav.recent.update(cx, |s, c| s.imported(c));
+        }
         if let Some(form) = &self.retention_form
             && let Ok(policy) = store::retention::Retention::read(&self.store.db)
         {
@@ -1067,10 +1223,7 @@ impl Panel {
     }
     pub fn refresh_reminders(&self, cx: &mut Context<Self>) {
         if let Some(panel) = &self.reminder_panel {
-            panel.update(cx, |s, c| {
-                s.refresh();
-                c.notify()
-            });
+            panel.update(cx, |s, c| s.refresh_audio(c));
         }
     }
     pub fn refresh_receipts(&self, cx: &mut Context<Self>) {
@@ -1078,9 +1231,19 @@ impl Panel {
             view.update(cx, |s, c| s.refresh_receipts(c));
         }
     }
+    pub(crate) fn request_categories(&self, w: &mut Window, c: &mut Context<Self>) {
+        if let Some(manager) = &self.manager {
+            manager.update(c, |s, c| s.request_categories(w, c));
+        }
+    }
     pub(crate) fn create_first_resource(&self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(manager) = &self.manager {
             manager.update(cx, |view, cx| view.create_first_resource(w, cx));
+        }
+    }
+    pub(crate) fn refresh_group_editor(&self, cx: &mut Context<Self>) {
+        if let Some(view) = &self.clip_organizer {
+            view.update(cx, |s, c| s.refresh_groups(c));
         }
     }
     pub fn refresh_manager(&self, cx: &mut Context<Self>) {
@@ -1104,6 +1267,26 @@ impl Render for Panel {
             }
         }
         let p = self.appearance.colors(w);
+        if self.removing {
+            return column()
+                .size_full()
+                .bg(rgb(p.surface))
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(|_, _: &KeyDownEvent, _, c| c.stop_propagation()))
+                .child(crate::resource_manager::widgets::removing(p))
+                .into_any_element();
+        }
+        // A legacy import may apply settings after another window starts an
+        // edit. Keep the draft mounted in memory without exposing its inputs.
+        if self.manager.is_none() && !self.page.available(self.status.clipboard_mode.modules()) {
+            return column()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .bg(rgb(p.bg))
+                .child(label("重新开启后可以继续编辑", 14., p.sub))
+                .into_any_element();
+        }
         if matches!(self.page, Page::Agents | Page::AgentApi)
             && self.adapter_revision != crate::agent_adapters::change_number()
         {
@@ -1123,33 +1306,26 @@ impl Render for Panel {
                 .clone()
                 .into_any_element(),
             Page::Detail(i) => self.detail(i, p, w, cx),
+            Page::ClipRecord(i) => self.clip_record(i, p, w, cx),
             Page::ClipboardEdit(_, field) => self.clipboard_editor(*field, p, cx),
-            Page::Qr(..) => {
-                let mut out = column()
-                    .size_full()
-                    .items_center()
-                    .p(px(14.))
-                    .gap(px(10.))
-                    .child(preview_header(label("二维码", 16., p.ink), p))
-                    .child(div().flex_1());
-                if let Some(code) = &self.code {
-                    let side = (f32::from(w.viewport_size().width) - 36.)
-                        .min(f32::from(w.viewport_size().height) - 120.)
-                        .clamp((code.width() + 8) as f32 / w.scale_factor(), 520.);
-                    out = out
-                        .child(
-                            div()
-                                .id("qr-close")
-                                .size(px(side))
-                                .cursor_pointer()
-                                .on_click(|_, w, _| w.remove_window())
-                                .child(qr_art(code.clone())),
-                        )
-                        .child(label("点击二维码或按 Esc 关闭", 11., p.sub))
-                        .child(div().flex_1());
-                }
-                out.into_any_element()
-            }
+            Page::Qr(code, _) => column()
+                .size_full()
+                .bg(rgb(0xffffff))
+                .px(px(12.))
+                .when(cfg!(windows), |v| {
+                    v.pt(px(6.)).child(preview_header(div(), p)).pb(px(38.))
+                })
+                .child(
+                    div()
+                        .id("qr-close")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .cursor_pointer()
+                        .on_click(|_, w, _| w.remove_window())
+                        .child(qr_art(code.clone())),
+                )
+                .into_any_element(),
             Page::Scope(_) => self
                 .scope_editor
                 .as_ref()
@@ -1194,7 +1370,7 @@ impl Render for Panel {
                 .into_any_element(),
         };
         let page = self.frame_editor(page, p, w, cx);
-        column()
+        let content = column()
             .size_full()
             .font(crate::design::panel_font(w.text_system()))
             .bg(rgb(p.bg))
@@ -1239,17 +1415,21 @@ impl Render for Panel {
                 }
             }))
             .child(div().flex_1().min_h_0().child(page))
-            .when(!self.error.is_empty() && !self.dialog.confirming(), |v| {
-                let error = if matches!(
-                    self.page,
-                    Page::New | Page::Edit(_) | Page::SavePrompt(_) | Page::Scope(_)
-                ) {
-                    crate::resource_manager::widgets::error(&self.error, p)
-                } else {
-                    label(self.error.clone(), 12., p.danger)
-                };
-                v.child(error.px(px(18.)).pb(px(10.)))
-            })
+            .when(
+                !self.error.is_empty() && !self.dialog.confirming() && !self.inline_editor_error(),
+                |v| {
+                    let error = if matches!(
+                        self.page,
+                        Page::New | Page::Edit(_) | Page::SavePrompt(_) | Page::Scope(_)
+                    ) {
+                        crate::resource_manager::widgets::error(&self.error, p)
+                    } else {
+                        label(self.error.clone(), 12., p.danger)
+                    };
+                    v.child(error.px(px(18.)).pb(px(10.)))
+                },
+            );
+        crate::clip_group_menu::with_dialog(content, w, cx)
     }
 }
 pub(crate) fn qr_art(code: Arc<qrcode::QrCode>) -> impl IntoElement {

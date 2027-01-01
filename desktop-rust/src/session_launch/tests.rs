@@ -246,7 +246,10 @@ fn codex_desktop_uses_native_uri_and_stops_on_missing_capability() -> anyhow::Re
             |_| panic!("no thread check allowed"),
             |_| panic!("no launch allowed"),
         );
-        assert!(miss.unwrap_err().to_string().contains("项目目录"));
+        assert_eq!(
+            miss.unwrap_err().to_string(),
+            crate::locale::ui("本机未注册此客户端协议，可打开项目目录")
+        );
 
         let err = super::native::open_uri_with(
             scheme,
@@ -312,5 +315,77 @@ fn missing_program_keeps_the_project_fallback() -> Result<()> {
     let options = checked_options(&t, |_| false);
     assert_eq!(options.project.as_deref(), Some(dir.path()));
     assert!(options.target.is_none());
+    Ok(())
+}
+#[test]
+fn local_project_opens_even_when_client_is_missing() -> Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("中文 项目 # % &");
+    std::fs::create_dir(&path)?;
+    let source = ReturnTarget {
+        client: "claude-desktop".into(),
+        host_session: "local_abc-123".into(),
+        workspace: path.to_str().unwrap().into(),
+        ..ReturnTarget::default()
+    };
+    let choice = checked_options(&source, |_| false);
+    assert!(choice.target.is_none());
+    let directory = choice.project.unwrap();
+    native::open_project_with(&directory, |value| value == path)?;
+    let failure = native::open_project_with(&directory, |_| false)
+        .unwrap_err()
+        .to_string();
+    assert!(!failure.contains("Windows"));
+    std::fs::remove_dir(&path)?;
+    for invalid in [
+        &path,
+        Path::new("relative"),
+        Path::new("https://example.invalid/"),
+    ] {
+        let err = native::open_project_with(invalid, |_| panic!("must not launch")).unwrap_err();
+        assert_eq!(err.to_string(), crate::locale::ui("项目目录不存在"));
+        assert_ne!(err.to_string(), failure);
+    }
+    Ok(())
+}
+
+#[test]
+fn dispatch_requires_a_verified_client_scheme_and_a_single_matching_url() -> Result<()> {
+    for (scheme, url) in [
+        ("claude", "file:///tmp/test"),
+        ("anything", "anything://app"),
+        ("cursor", "cursor://app\0hidden"),
+    ] {
+        assert!(
+            native::open_uri_with(
+                scheme,
+                url,
+                None,
+                |_| panic!("untrusted scheme"),
+                |_| panic!("unexpected lookup"),
+                |_| panic!("must not open")
+            )
+            .is_err()
+        );
+    }
+    for (scheme, url) in [
+        ("claude", "claude://code/continue?session=local_abc"),
+        (
+            "cursor",
+            "cursor://anysphere.cursor-deeplink/background-agent?bcId=bc-abcd",
+        ),
+    ] {
+        native::open_uri_with(
+            scheme,
+            url,
+            None,
+            |s| s == scheme,
+            |_| panic!("not Codex"),
+            |value| {
+                assert_eq!(value, url);
+                Ok(())
+            },
+        )?;
+    }
     Ok(())
 }

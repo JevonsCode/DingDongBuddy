@@ -97,7 +97,7 @@ define_class!(
         #[unsafe(method(dingDongChoose:))]
         fn choose(&self, item: &NSMenuItem) {
             let state = self.ivars();
-            let entries = tray_menu::mode_entries(state.shown_monitoring.get(), state.mode.get());
+            let entries = tray_menu::mode_entries(state.shown_monitoring.get(), state.mode.modules());
             if let Some(mut event) = tray_menu::selection(entries, item.tag() as i32) {
                 if matches!(event, Event::Toggle) {
                     event = Event::ShowCurrent;
@@ -122,7 +122,7 @@ impl MenuTarget {
         state.shown_monitoring.set(monitoring);
         let count = TRAY.with_borrow(|state| state.pending);
         menu.removeAllItems();
-        for (id, text, _) in tray_menu::mode_entries(monitoring, state.mode.get()) {
+        for (id, text, _) in tray_menu::mode_entries(monitoring, state.mode.modules()) {
             if matches!(id, 5 | 2 | 3) {
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
             }
@@ -249,8 +249,7 @@ pub fn start(
     ) else {
         return false;
     };
-    // The idle icon is a monochrome mask. Let AppKit choose its contrast
-    // against the menu bar while keeping notification badges in full color.
+    // AppKit adapts the idle mask to the menu bar. Badges retain their colors.
     normal.setTemplate(true);
     shutdown();
     let bar = NSStatusBar::systemStatusBar();

@@ -158,6 +158,9 @@ impl PromptOptions {
         self.chosen = None;
         c.notify();
     }
+    pub(crate) fn has_input(&self, cx: &App) -> bool {
+        self.manual || self.activation != "taskMatch" || self.body.read(cx).text().len() > 0
+    }
     pub fn settings(&self, cx: &App) -> (Template, String, Option<u64>) {
         let body_text = self.body.read(cx).value().to_string();
 
@@ -463,18 +466,18 @@ impl PromptOptions {
         } else {
             (viewport - if self.manual { 510. } else { 430. }).clamp(170., 340.)
         };
-        section = section.child(
-            Input::new(if previewing {
-                &self.preview_body
-            } else {
-                &self.body
-            })
-            .disabled(previewing)
-            .w_full()
-            .h(px(height))
-            .text_size(px(14.))
-            .when(previewing, |v| v.bg(rgb(p.bg))),
-        );
+        let editor = if previewing {
+            &self.preview_body
+        } else {
+            &self.body
+        };
+        section = section.child(wrapped_field(editor, |input| {
+            input
+                .disabled(previewing)
+                .h(px(height))
+                .text_size(px(14.))
+                .when(previewing, |v| v.bg(rgb(p.bg)))
+        }));
         if self.manual {
             section = section.child(
                 row()

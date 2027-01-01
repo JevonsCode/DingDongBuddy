@@ -16,6 +16,164 @@ fn item(store: &Store, id: &str, kind: &str, title: &str, body: &str, doc: Value
     Ok(())
 }
 #[test]
+fn live_modules_gate_entrypoints_discovery_and_task_history_for_all_combinations() -> Result<()> {
+    let dir = tempdir()?;
+    let store = Store::open(dir.path(), false)?;
+    item(
+        &store,
+        "fixture",
+        "prompt",
+        "visible",
+        "synthetic prompt",
+        json!({"activation":"always"}),
+    )?;
+    store.capture("synthetic clip", "text", "QA")?;
+    let (events, _rx) = async_channel::unbounded();
+    let _service = transport::Service::start(dir.path(), 0, events)?;
+    let call = |verb, path, args: &Value| stdio::request(dir.path(), verb, path, args);
+    for mask in 0..8 {
+        let modules = Modules {
+            notifications: mask & 1 != 0,
+            library: mask & 2 != 0,
+            clipboard: mask & 4 != 0,
+        };
+        modules.save(&store)?;
+        let tools = stdio::visible_tools(dir.path());
+        let offered = |name: &str| tools.iter().any(|v| v["name"] == name);
+        assert_eq!(offered("dingdong_notify"), modules.notifications);
+        assert_eq!(offered("dingdong_load_skill"), modules.library);
+        let code = |on| if on { 200 } else { 403 };
+        for (tab, on) in [
+            ("today", modules.notifications),
+            ("library", modules.library),
+            ("clipboard", modules.clipboard),
+            ("settings", true),
+        ] {
+            assert_eq!(
+                call("POST", "/ui/show", &json!({"tab":tab}))?.0,
+                code(on),
+                "tab {tab}, mask {mask}"
+            );
+        }
+        assert_eq!(call("GET", "/health", &json!({}))?.0, 200);
+        assert_eq!(
+            call("GET", "/settings/reminders", &json!({}))?.0,
+            code(modules.notifications)
+        );
+        assert_eq!(
+            call("GET", "/clipboard/history", &json!({}))?.0,
+            code(modules.clipboard)
+        );
+        if !modules.clipboard || !modules.library {
+            assert_eq!(
+                call("POST", "/clipboard/promote/fixture", &json!({}))?.0,
+                403
+            );
+        }
+        if !modules.library {
+            for path in [
+                "/library",
+                "/library/export",
+                "/agent/skills/load",
+                "/agent/skills/file",
+                "/agent/mcps/confirm-use",
+                "/skill",
+            ] {
+                assert_eq!(
+                    call("GET", path, &json!({}))?.0,
+                    403,
+                    "path {path}, mask {mask}"
+                );
+            }
+        }
+        let (status, info) = call("GET", "/system/status", &json!({}))?;
+        assert_eq!(status, code(modules.library || modules.notifications));
+        if status == 200 {
+            assert_eq!(info["counts"]["clipboard"], u8::from(modules.clipboard));
+            assert_eq!(info["counts"]["resources"], u8::from(modules.library));
+            let capabilities = call("GET", "/agent/capabilities", &json!({}))?.1;
+            let listed = |path: &str| {
+                capabilities["endpoints"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["path"] == path)
+            };
+            assert_eq!(listed("/library"), modules.library);
+            assert_eq!(listed("/ding"), modules.notifications);
+            assert_eq!(listed("/clipboard/history"), modules.clipboard);
+            assert_eq!(
+                listed("/clipboard/promote/{id}"),
+                modules.clipboard && modules.library
+            );
+        }
+        let task_count = || {
+            store
+                .db
+                .query_row("SELECT count(*) FROM agent_task_runs", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+        };
+        let before = task_count()?;
+        let (status, result) = call(
+            "POST",
+            "/agent/bridge",
+            &json!({"source":"Codex","conversationId":format!("fixture-{mask}"),"task":"synthetic task"}),
+        )?;
+        assert_eq!(status, 200);
+        assert_eq!(
+            result.to_string().contains("synthetic prompt"),
+            modules.library
+        );
+        assert_eq!(
+            task_count()? - before,
+            i64::from(modules.notifications),
+            "mask {mask}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn large_catalog_full_unchanged_and_delta_reach_the_stdio_client() -> Result<()> {
+    let dir = tempdir()?;
+    let s = Store::open(dir.path(), false)?;
+    let text = "任务\n\"quoted\" \\ 🧩 ".repeat(56_000);
+    assert!(text.len() > 1024 * 1024);
+    item(
+        &s,
+        "stream",
+        "prompt",
+        "Large",
+        &text,
+        json!({"activation":"always"}),
+    )?;
+    let (events, _rx) = async_channel::unbounded();
+    let _service = transport::Service::start(dir.path(), 0, events)?;
+    let call = |args: &Value| stdio::request(dir.path(), "POST", "/agent/bridge", args);
+    let mut args = json!({"source":"agent","acceptDelta":true});
+    let (code, full) = call(&args)?;
+    assert_eq!(code, 200);
+    assert_eq!(full["active"]["prompts"][0]["content"], text);
+    args["knownHash"] = full["hash"].clone();
+    assert_eq!(call(&args)?.1["unchanged"], true);
+    let changed = format!("new {text}");
+    let tx = s.db.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE items SET body=? WHERE section='library' AND id='stream'",
+        [&changed],
+    )?;
+    crate::store::refresh_search(&tx)?;
+    tx.commit()?;
+    let (_, delta) = call(&args)?;
+    assert_eq!(delta["mode"], "delta");
+    assert_eq!(delta["baseHash"], full["hash"]);
+    assert_eq!(delta["delta"]["upsert"]["prompts"][0]["content"], changed);
+    args["knownHash"] = delta["hash"].clone();
+    assert_eq!(call(&args)?.1["unchanged"], true);
+    Ok(())
+}
+#[test]
 fn native_clients_discover_the_running_port_and_open_the_legacy_destinations() -> Result<()> {
     let dir = tempdir()?;
     let store = Store::open(dir.path(), false)?;
@@ -603,6 +761,11 @@ fn bridge_catalog_and_skill_footer() -> Result<()> {
     });
     let resp2 = bridge.catalog(&store, &req2)?;
     assert_eq!(resp2["footer"].as_str().unwrap(), footer);
+    for id in ["s1", "m1"] {
+        let usage = crate::store::usage::one(&store.db, id)?.unwrap();
+        assert_eq!((usage.offered, usage.loaded, usage.invoked), (2, 0, 0));
+        assert!(usage.last_offer.is_some());
+    }
 
     Ok(())
 }

@@ -7,7 +7,7 @@ use tempfile::tempdir;
 fn seed(dir: &Path) -> Result<()> {
     let mut shell = Store::open(dir, false)?;
     let db = shell.db.transaction()?;
-    db.execute_batch("DELETE FROM settings WHERE key IN ('search-v1','search-clipboard-private-v1','search-mcp-public-fields-v1','library-policy-v1')")?;
+    db.execute_batch("DELETE FROM settings WHERE key IN ('search-v1','search-clipboard-private-v1','search-mcp-public-fields-v1','library-policy-v2')")?;
     let now = chrono::Local::now().timestamp_millis();
     {
         let mut insert=db.prepare("INSERT INTO items(section,id,kind,title,body,groups,source,updated,pinned) VALUES (?1,?2,?3,?4,?5,'[]','default-source',?6,1)")?;
@@ -230,6 +230,67 @@ fn existing_index_repairs_normalized_private_tags_before_serving_rows() -> Resul
     assert!(hits(&reopened, Section::Clipboard, "previously visible")?.is_empty());
     let safe:bool=reopened.db.query_row("SELECT kind='sensitive' AND preview='' FROM list_cards WHERE section='clip' AND id='tagged'",[],|r|r.get(0))?;
     assert!(safe);
+    Ok(())
+}
+
+#[test]
+fn pending_resources_are_folded_once_across_query_chunks_and_never_include_mcp() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let dir = tempdir()?;
+    seed(dir.path())?;
+    let s = Store::initialize(dir.path(), false, Some(&IndexProgress::default()))?;
+    s.db.execute_batch(
+        "INSERT INTO items(section,id,kind,title,body,groups,source,updated)
+        VALUES ('library','indexed','prompt','visible','indexedword','[]','QA',1)",
+    )?;
+    refresh(&s.db)?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    s.db.create_scalar_function(
+        "case_fold",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+        move |ctx| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Ok(ctx.get_raw(0).as_str()?.to_lowercase())
+        },
+    )?;
+    let mut terms: BTreeSet<_> = (0..130).map(|i| format!("absent{i}")).collect();
+    terms.extend(
+        [
+            "",
+            ".*",
+            "[a-z]",
+            "private-mcp-body",
+            "visible server",
+            "indexedword",
+            "空白",
+        ]
+        .map(str::to_owned),
+    );
+    assert_eq!(
+        s.resource_text_candidates(&terms)?,
+        ["indexed".to_string()].into()
+    );
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+    terms.extend(["中文", "lookuptarget"].map(str::to_owned));
+    let both = ["our-skill".to_string(), "indexed".to_string()].into();
+    let mut writer = startup::writer(&dir.path().join("dingdong.sqlite3"))?;
+    {
+        let tx = s.db.unchecked_transaction()?;
+        assert_eq!(s.resource_text_candidates(&terms)?, both);
+        assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+        while startup::index_batch(&mut writer)? > 0 {}
+        // The reader must stay on the original snapshot until its caller commits.
+        assert_eq!(s.resource_text_candidates(&terms)?, both);
+        assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+        tx.commit()?;
+    }
+    assert_eq!(s.resource_text_candidates(&terms)?, both);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
     Ok(())
 }
 

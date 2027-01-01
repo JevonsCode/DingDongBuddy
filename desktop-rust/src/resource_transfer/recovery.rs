@@ -36,7 +36,7 @@ fn extract(snapshot: &Snapshot, dir: &Path) -> Result<()> {
     }
     for name in snapshot.files().keys() {
         let mut file = fs::File::create_new(dir.join(name))?;
-        snapshot.copy_file(name, &mut file)?;
+        snapshot.write_new_file(name, &mut file)?;
         file.sync_all()?;
     }
     Ok(())

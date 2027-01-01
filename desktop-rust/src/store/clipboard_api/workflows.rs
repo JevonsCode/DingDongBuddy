@@ -15,12 +15,12 @@ type Reply = (u16, Value);
 fn err(code: u16, message: &str) -> Reply {
     (code, json!({"status":"error","message":message}))
 }
-fn forbidden(only: bool) -> Reply {
+pub(super) fn disabled() -> Reply {
+    err(403, "Clipboard is disabled in DingDong Settings.")
+}
+pub(super) fn forbidden(only: bool) -> Reply {
     if only {
-        return err(
-            403,
-            "Clipboard content access is unavailable in clipboard-only mode.",
-        );
+        return err(403, "Clipboard content access requires Content Management.");
     }
     (
         403,
@@ -29,6 +29,7 @@ fn forbidden(only: bool) -> Reply {
 }
 #[derive(Default, Copy, Clone)]
 struct Access {
+    disabled: bool,
     allowed: bool,
     only: bool,
     content: bool,
@@ -36,16 +37,26 @@ struct Access {
 }
 impl Access {
     fn read(db: &Connection) -> Result<Self> {
-        let only = crate::clipboard_mode::read(db)?;
-        let allowed = !only
+        let modules = crate::clipboard_mode::Modules::read(db)?;
+        let only = !modules.library;
+        let allowed = modules.clipboard
+            && !only
             && db
                 .prepare_cached("SELECT 1 FROM settings WHERE key=? AND value='true'")?
                 .exists([super::PERMISSION])?;
         Ok(Self {
+            disabled: !modules.clipboard,
             allowed,
             only,
             ..Self::default()
         })
+    }
+    fn denied(self) -> Reply {
+        if self.disabled {
+            disabled()
+        } else {
+            forbidden(self.only)
+        }
     }
     fn flags(mut self, v: &Value) -> std::result::Result<Self, Reply> {
         self.content = query::flag(v, "includeContent").map_err(|e| err(400, e))?;

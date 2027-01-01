@@ -262,11 +262,7 @@ pub(super) fn check(repo: &Repository, expected: Option<Receipt>) -> Status {
             .or_else(|| std::env::var_os("XDG_DATA_HOME"))
             .map(PathBuf::from)
             .unwrap_or_else(|| repo.home.join(".local/share"));
-        let default = root.join(if cfg!(feature = "preview") {
-            "DingDong GPUI Preview/Rust-R10"
-        } else {
-            "DingDong Native"
-        });
+        let (default, _) = crate::desktop_profile::resolve(&root, cfg!(feature = "preview"))?;
         let policy = Expected {
             exe: std::env::current_exe()?,
             profile: repo.profile.clone(),

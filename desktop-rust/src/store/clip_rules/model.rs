@@ -40,12 +40,16 @@ pub(crate) struct CategoryRule {
 
 impl CategoryRule {
     pub(crate) fn display_name(&self) -> &str {
-        match (self.id.as_str(), self.name.as_str()) {
-            ("links", "Links") => "链接",
-            ("images", "Images") => "图片",
-            ("files", "Files") => "文件",
-            ("text", "Text") => "文本",
-            _ => &self.name,
+        Self::label(&self.id, &self.name)
+    }
+
+    pub(crate) fn label<'a>(id: &str, name: &'a str) -> &'a str {
+        match (id, name) {
+            ("links", "Links") => crate::locale::ui("链接"),
+            ("images", "Images") => crate::locale::ui("图片"),
+            ("files", "Files") => crate::locale::ui("文件"),
+            ("text", "Text") => crate::locale::ui("文本"),
+            _ => name,
         }
     }
 }

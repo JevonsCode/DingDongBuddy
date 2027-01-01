@@ -48,6 +48,15 @@ impl Category {
             Self::Other => "其他文件",
         }
     }
+    pub(super) fn visible(self, modules: crate::clipboard_mode::Modules) -> bool {
+        match self {
+            Self::Images | Self::Text | Self::Files | Self::Archive => modules.clipboard,
+            Self::Library => modules.library,
+            Self::Activity => modules.notifications,
+            Self::AdapterHistory => modules.notifications || modules.library,
+            Self::Configuration | Self::Other => true,
+        }
+    }
     pub(super) fn clearable(self) -> bool {
         matches!(
             self,
@@ -92,7 +101,6 @@ pub(super) struct Amount {
 pub(super) struct Snapshot {
     pub(super) disk: u64,
     pub(super) rss: Option<u64>,
-    pub(super) clipboard_only: bool,
     pub(super) database_error: Option<String>,
     categories: [Amount; Category::ALL.len()],
 }
@@ -226,7 +234,6 @@ pub(super) fn measure(dir: &Path) -> Result<Snapshot> {
                 let amount = database.get(category);
                 usage.add(category, amount.count, amount.bytes);
             }
-            usage.clipboard_only = database.clipboard_only;
         }
         Err(err) => usage.database_error = Some(format!("暂时无法读取数据库分类：{err}")),
     }
@@ -240,46 +247,42 @@ fn measure_database(dir: &Path, usage: &mut Snapshot) -> Result<()> {
     )?;
     db.busy_timeout(Duration::from_secs(3))?;
     let tx = db.unchecked_transaction()?;
+    // Stream the classification and byte counts only. GROUP BY would put the
+    // source text and thumbnail blobs in a temporary sorter before summing.
     let mut items = tx.prepare(
-        "SELECT i.section,i.kind,COUNT(*),
-           SUM(length(cast(i.id as blob))+length(cast(i.kind as blob))+length(cast(i.title as blob))+
-               length(cast(i.body as blob))+length(cast(i.groups as blob))+length(cast(i.source as blob))+
-               COALESCE(length(cast(m.document as blob)),0)+COALESCE(length(cast(m.tags as blob)),0)+
-               COALESCE(length(cast(m.sources as blob)),0)+COALESCE(length(cast(m.origin as blob)),0)+
-               COALESCE(length(t.png),0)+COALESCE((SELECT SUM(length(f.data)+length(cast(f.format as blob)))
-                    FROM clipboard_formats f WHERE f.section=i.section AND f.id=i.id),0))
-         FROM items i LEFT JOIN item_meta m USING(section,id) LEFT JOIN thumbnails t USING(section,id)
-         GROUP BY i.section,i.kind",
+        "SELECT i.section,i.kind,
+           octet_length(i.id)+octet_length(i.kind)+octet_length(i.title)+
+           octet_length(i.body)+octet_length(i.groups)+octet_length(i.source)+
+           COALESCE(octet_length(m.document),0)+COALESCE(octet_length(m.tags),0)+
+           COALESCE(octet_length(m.sources),0)+COALESCE(octet_length(m.origin),0)+
+           COALESCE(octet_length(t.png),0)+COALESCE((SELECT SUM(octet_length(f.data)+octet_length(f.format))
+                FROM clipboard_formats f WHERE f.section=i.section AND f.id=i.id),0)
+         FROM items i LEFT JOIN item_meta m USING(section,id) LEFT JOIN thumbnails t USING(section,id)",
     )?;
-    let rows = items.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, i64>(3)?,
-        ))
-    })?;
-    for row in rows {
-        let (section, kind, count, bytes) = row?;
-        if let Some(category) = Category::item(&section, &kind) {
-            usage.add(category, count.try_into()?, bytes.try_into()?);
+    let mut rows = items.query([])?;
+    while let Some(row) = rows.next()? {
+        let section = row.get_ref(0)?.as_str()?;
+        let kind = row.get_ref(1)?.as_str()?;
+        if let Some(category) = Category::item(section, kind) {
+            usage.add(category, 1, row.get::<_, i64>(2)?.try_into()?);
         }
     }
+    drop(rows);
     drop(items);
     let (count, bytes): (i64, i64) = tx.query_row(
-        "SELECT COUNT(*),COALESCE(SUM(length(cast(a.source as blob))+length(cast(a.message as blob))+
-        COALESCE(length(cast(c.document as blob)),0)+COALESCE(length(cast(r.detail as blob)),0)),0)
+        "SELECT COUNT(*),COALESCE(SUM(octet_length(a.source)+octet_length(a.message)+
+        COALESCE(octet_length(c.document),0)+COALESCE(octet_length(r.detail),0)),0)
         FROM activity a LEFT JOIN activity_context c ON c.id=a.id LEFT JOIN reminder_events r ON r.id=a.id",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     usage.add(Category::Activity, count.try_into()?, bytes.try_into()?);
     let bytes: i64 = tx.query_row(
-        "SELECT COALESCE(SUM(length(cast(key as blob))+length(cast(value as blob))),0) FROM settings",
-        [], |row|row.get(0),
+        "SELECT COALESCE(SUM(octet_length(key)+octet_length(value)),0) FROM settings",
+        [],
+        |row| row.get(0),
     )?;
     usage.add(Category::Configuration, 0, bytes.try_into()?);
-    usage.clipboard_only = crate::clipboard_mode::read(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -322,6 +325,14 @@ pub(super) fn clear(dir: &Path, category: Category) -> Result<()> {
     let dir = location(dir)?;
     if category == Category::AdapterHistory {
         let _root = crate::skill_packages::pin_selected_directory(&dir)?;
+        let db = Connection::open_with_flags(
+            dir.join(DATABASE),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        ensure!(
+            category.visible(crate::clipboard_mode::Modules::read(&db)?),
+            "Module disabled"
+        );
         let target = dir.join(ADAPTER_HISTORY);
         match fs::symlink_metadata(&target) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -339,6 +350,10 @@ pub(super) fn clear(dir: &Path, category: Category) -> Result<()> {
     db.busy_timeout(Duration::from_secs(3))?;
     db.pragma_update(None, "foreign_keys", true)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure!(
+        category.visible(crate::clipboard_mode::Modules::read(&tx)?),
+        "Module disabled"
+    );
     match category {
         Category::Images | Category::Files => {
             tx.execute(

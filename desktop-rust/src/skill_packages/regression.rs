@@ -7,6 +7,111 @@ mod revisions {
         v
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn execute_bit_follows_revision_not_blob_or_source() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let target = tempfile::tempdir()?;
+        let script = root.path().join("qa.sh");
+        fs::write(root.path().join("SKILL.md"), "qa")?;
+        fs::write(&script, "# comment only")?;
+        fs::write(root.path().join("readme"), "# comment only")?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o600))?;
+        let mut h = PackageHistory::import_selected(root.path())?;
+        let old = h.current_digest().to_owned();
+        let perm =
+            |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o601))?;
+        let review = h.check_selected(root.path())?;
+        assert_eq!(review.changes().len(), 1);
+        assert_eq!(review.changes()[0].path, "qa.sh");
+        assert!(h.apply_reviewed(&review, review.digest())?);
+        let new = h.current_digest().to_owned();
+        assert_ne!(old, new);
+        let snapshot = h.current();
+        let blob = snapshot
+            .objects()?
+            .directory()
+            .join("blobs")
+            .join(&snapshot.files()["qa.sh"].hash);
+        assert_eq!(
+            snapshot.files()["readme"].hash,
+            snapshot.files()["qa.sh"].hash
+        );
+        let installed = publish_owned(snapshot, target.path(), "test", None)?;
+        assert_eq!(perm(&installed.join("qa.sh")), 0o700);
+        assert_eq!(perm(&installed.join("readme")) & 0o111, 0);
+        assert_eq!(perm(&blob) & 0o111, 0);
+        assert_eq!(perm(&script), 0o601);
+        assert_eq!(Snapshot::inspect_selected(&installed)?.digest(), new);
+        assert!(h.restore(&old)?);
+        publish_owned(h.current(), target.path(), "test", Some(&new))?;
+        assert_eq!(perm(&installed.join("qa.sh")) & 0o111, 0);
+        assert!(h.restore(&new)?);
+        assert!(h.current().files()["qa.sh"].executable);
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_native_header_compares_with_current_event_only() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("SKILL.md"), "same")?;
+        let mut h = PackageHistory::import_selected(dir.path())?;
+        h.note_package_source("same", Some("https://github.com/example/tide"));
+        let mut header: serde_json::Value = serde_json::from_str(&h.to_header()?)?;
+        header["events"] = serde_json::json!([h.current_digest(), h.current_digest()]);
+        let read = |v: &serde_json::Value| {
+            PackageHistory::from_header(h.current().objects()?, &v.to_string())
+        };
+        header["flutter"][0]["update"] = serde_json::json!("");
+        let local = read(&header)?;
+        assert!(local.is_distinct_version(0, "same", true));
+        let restored = local.restored_event(0, "same", true)?;
+        assert_eq!(restored.update_source(2), Some(""));
+        assert!(!restored.is_distinct_version(0, "same", true));
+        header["flutter"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("update");
+        assert!(!read(&header)?.is_distinct_version(0, "same", true));
+        if !cfg!(unix) {
+            header["flutter"][0]["executable"] = serde_json::json!(["SKILL.md"]);
+            let flagged = read(&header)?;
+            assert!(flagged.is_distinct_version(0, "same", true));
+            assert!(flagged.comparison_snapshot(0)?.files()["SKILL.md"].executable);
+            assert!(!flagged.comparison_snapshot(1)?.files()["SKILL.md"].executable);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_update_after_restore_remembers_its_own_source() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("SKILL.md");
+        fs::write(&path, "first")?;
+        let mut h = PackageHistory::import_selected(dir.path())?;
+        let first = "https://github.com/sample/repo/tree/first";
+        let second = "https://github.com/sample/repo/tree/second";
+        h.note_package_source("test", Some(first));
+        fs::write(path, "next")?;
+        let review = h.check_selected(dir.path())?;
+        assert!(h.apply_reviewed(&review, review.digest())?);
+        h.note_package_source("test", Some(second));
+        let h = h.restored_event(0, "test", true)?;
+        assert_eq!(h.update_source(2), Some(first));
+        let mut header: serde_json::Value = serde_json::from_str(&h.to_header()?)?;
+        header["flutter"][0]["update"] = serde_json::json!(second);
+        let loaded = PackageHistory::from_header(h.current().objects()?, &header.to_string())?;
+        assert!(loaded.is_distinct_version(0, "test", true));
+        assert_eq!(loaded.update_source(1), Some(second));
+        assert_eq!(loaded.update_source(2), Some(first));
+        header["flutter"][0]["update"] = serde_json::json!("file:///bad");
+        let loaded = PackageHistory::from_header(h.current().objects()?, &header.to_string())?;
+        assert_eq!(loaded.update_source(0), Some(""));
+        Ok(())
+    }
+
     #[test]
     fn staged_bytes_restore_and_history() {
         let d = tempfile::tempdir().unwrap();

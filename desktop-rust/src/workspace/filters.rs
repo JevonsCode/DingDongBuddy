@@ -2,6 +2,7 @@
 //! are independent. Hiding this panel never hides an active restriction.
 use super::*;
 use crate::locale::ui;
+use crate::store::clip_rules::CategoryRule;
 use gpui_component::tooltip::Tooltip;
 
 const TYPES: [&str; 10] = [
@@ -51,10 +52,61 @@ fn picker_width(viewport: f32, axis: Axis, picked: bool, long_category: bool) ->
 }
 
 impl Workspace {
+    fn manage_categories(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.status.clipboard_mode.modules().clipboard {
+            return;
+        }
+        self.present(Page::Manager, w, cx);
+        if let Some((handle, panel)) = self.pages.get("manager").cloned() {
+            // Let the popup menu dismiss and the workspace borrow end before
+            // creating inputs and resolving focus in the manager's window.
+            cx.defer_in(w, move |_, popup, c| {
+                // The dialog guard reads Root. Borrow only the window here.
+                if let Ok(true) = c.update_window(handle.into(), |_, mgr, c| {
+                    panel.update(c, |s, c| s.request_categories(mgr, c)).is_ok()
+                }) {
+                    platform::hide(popup);
+                }
+            });
+        }
+    }
+
+    pub(super) fn refresh_history_options(&mut self, groups: anyhow::Result<Vec<String>>) {
+        self.rule_options = self
+            .store
+            .clip_rules()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|rule| rule.enabled)
+            .map(|rule| (rule.id, rule.name))
+            .collect();
+        if !self.rule_options.iter().any(|(id, _)| id == &self.rule_id) {
+            self.rule_id.clear();
+        }
+        match groups {
+            Ok(groups) => {
+                // Follow a selection that moved, but preserve the user's viewport
+                // when sorting on another page or while browsing all groups.
+                let follow = self
+                    .group_strip
+                    .showing_selection(&self.groups, &self.filter);
+                GroupView::Popup.reconcile(&self.store, &mut self.filter, &groups);
+                self.group_strip.sync(&groups, &self.filter, follow);
+                self.groups = groups;
+            }
+            Err(error) => self.notice = error.to_string(),
+        }
+        if let Err(error) = self.computer.refresh(&self.store, &self.filter) {
+            self.notice = error.to_string();
+        }
+        self.sources = self.store.history_sources(&self.filter).unwrap_or_default();
+    }
+
     pub(super) fn has_history_filter(&self) -> bool {
         self.tab == 2
             && (!self.filter.is_empty()
                 || !self.source.is_empty()
+                || !self.computer.selected.is_empty()
                 || !self.rule_id.is_empty()
                 || !self.clip_kind.is_empty()
                 || self.sort_copies)
@@ -72,6 +124,7 @@ impl Workspace {
 
     fn reset_history_filter(&mut self, cx: &mut Context<Self>) {
         self.source.clear();
+        self.computer.selected.clear();
         self.rule_id.clear();
         self.clip_kind.clear();
         self.sort_copies = false;
@@ -82,7 +135,7 @@ impl Workspace {
         self.rule_options
             .iter()
             .find(|(id, _)| id == &self.rule_id)
-            .map_or("", |(_, name)| name.as_str())
+            .map_or("", |(id, name)| CategoryRule::label(id, name))
     }
 
     fn filter_summary(&self) -> String {
@@ -101,11 +154,18 @@ impl Workspace {
         } else {
             ""
         };
-        [scope, kind, self.source.as_str(), self.rule_label(), sort]
-            .into_iter()
-            .filter(|label| !label.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ")
+        [
+            scope,
+            kind,
+            self.source.as_str(),
+            self.computer.label(),
+            self.rule_label(),
+            sort,
+        ]
+        .into_iter()
+        .filter(|label| !label.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
     }
 
     fn picker(&self, axis: Axis, p: Palette, w: &Window, cx: &mut Context<Self>) -> Div {
@@ -199,7 +259,11 @@ impl Workspace {
                                     .filter(|s| !s.is_empty())
                                     .map(|s| (s.clone(), s.clone())),
                             ),
-                            Axis::Rule => values.extend(ws.rule_options.iter().cloned()),
+                            Axis::Rule => {
+                                values.extend(ws.rule_options.iter().map(|(id, name)| {
+                                    (id.clone(), CategoryRule::label(id, name).to_owned())
+                                }))
+                            }
                             Axis::Group => {
                                 values.extend(ws.groups.iter().map(|s| (s.clone(), s.clone())))
                             }
@@ -226,11 +290,12 @@ impl Workspace {
                                             Axis::Source => s.source.clone_from(&key),
                                             Axis::Rule => s.rule_id.clone_from(&key),
                                             Axis::Group => {
-                                                s.filter = if key.is_empty() {
+                                                let scope = if key.is_empty() {
                                                     String::new()
                                                 } else {
                                                     format!(":group:{key}")
-                                                }
+                                                };
+                                                return s.set_filter(scope, c);
                                             }
                                         }
                                         s.reset_selection();
@@ -242,9 +307,19 @@ impl Workspace {
                     if matches!(axis, Axis::Group | Axis::Rule) {
                         let target = owner.clone();
                         menu = menu.separator().item(
-                            PopupMenuItem::new(ui("管理分组和分类")).on_click(move |_, w, c| {
-                                let _ =
-                                    target.update(c, |s, c| s.present(Page::ClipOrganizer, w, c));
+                            PopupMenuItem::new(ui(if matches!(axis, Axis::Rule) {
+                                "管理分类"
+                            } else {
+                                "管理分组和分类"
+                            }))
+                            .on_click(move |_, w, c| {
+                                let _ = target.update(c, |s, c| {
+                                    if matches!(axis, Axis::Rule) {
+                                        s.manage_categories(w, c)
+                                    } else {
+                                        s.present(Page::ClipOrganizer, w, c)
+                                    }
+                                });
                             }),
                         );
                     }
@@ -377,6 +452,18 @@ impl Workspace {
                     .child(self.picker(Axis::Source, p, w, cx))
                     .child(self.picker(Axis::Rule, p, w, cx)),
             )
+            .when(!self.groups.is_empty(), |view| {
+                view.child(self.group_bar(p, w, cx))
+            })
+            .when(self.computer.visible(), |view| {
+                view.child(self.computer.picker(p, w, cx, |s, id, c| {
+                    if s.tab == 2 {
+                        s.computer.selected = id;
+                        s.reset_selection();
+                        s.reload(c);
+                    }
+                }))
+            })
     }
 }
 

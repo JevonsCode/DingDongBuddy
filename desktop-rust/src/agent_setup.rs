@@ -1,7 +1,4 @@
-use crate::mcp::{
-    Server,
-    config::{self, Client},
-};
+use crate::mcp::{Server, config::Client};
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -40,13 +37,12 @@ pub(crate) fn setup_prompt(exe: &Path, profile: &Path) -> String {
     }
 }
 
-pub(crate) fn install(
+pub(crate) fn client_server(
     executable: &Path,
     profile: &Path,
     project: &Path,
     client: Client,
-    preview: bool,
-) -> Result<String> {
+) -> Result<Server> {
     let executable_text = executable.to_str().context("应用程序路径格式无效")?;
     let profile_text = profile.to_str().context("数据目录格式无效")?;
     let mut args = vec!["--mcp", "--profile", profile_text];
@@ -55,26 +51,12 @@ pub(crate) fn install(
     }
     args.extend(["--agent", client.id()]);
     let body = serde_json::json!({"command":executable_text,"args":args});
-    let server = Server::parse(&body.to_string(), "dingdong").map_err(anyhow::Error::msg)?;
-    if preview {
-        let plan = config::preview(&server, client, project).map_err(anyhow::Error::msg)?;
-        if client == Client::Claude {
-            let status = config::claude_status::preview(executable, profile, project)?;
-            return Ok(format!("{plan}。{status}"));
-        }
-        return Ok(plan);
-    }
-    let installed = config::install(&server, client, project).map_err(anyhow::Error::msg)?;
-    if client == Client::Claude {
-        let note = config::claude_status::install(executable, profile, project)
-            .unwrap_or_else(|e| format!("项目状态栏未写入：{e}"));
-        return Ok(format!("{installed}。{note}"));
-    }
-    Ok(installed)
+    Server::parse(&body.to_string(), "dingdong").map_err(anyhow::Error::msg)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_install::ManualConnection;
     #[test]
     fn dev_preview_never_writes_project_or_client_files() -> Result<()> {
         let path = tempfile::tempdir()?;
@@ -88,7 +70,9 @@ mod tests {
         ] {
             let root = path.path().join(client.id());
             std::fs::create_dir(&root)?;
-            assert!(install(&exe, &profile, &root, client, true)?.contains("预计创建"));
+            let review = ManualConnection::preview(&exe, &profile, &root, client)?;
+            assert!(review.summary().contains("预计创建"));
+            assert!(review.apply(true).is_err());
             assert_eq!(std::fs::read_dir(&root)?.count(), 0);
             let target = root.join(client.config_path());
             std::fs::create_dir_all(target.parent().unwrap())?;
@@ -99,7 +83,7 @@ mod tests {
             };
             std::fs::write(&target, original)?;
             let before = target.metadata()?.modified()?;
-            install(&exe, &profile, &root, client, true)?;
+            ManualConnection::preview(&exe, &profile, &root, client)?;
             assert_eq!(std::fs::read_to_string(&target)?, original);
             assert_eq!(target.metadata()?.modified()?, before);
             if client == Client::Claude {
@@ -108,7 +92,11 @@ mod tests {
                 let status = root.join(".claude/settings.local.json");
                 let user = r#"{"statusLine":{"type":"command","command":"keep"}}"#;
                 std::fs::write(&status, user)?;
-                assert!(install(&exe, &profile, &root, client, true)?.contains("保留原设置"));
+                assert!(
+                    ManualConnection::preview(&exe, &profile, &root, client)?
+                        .summary()
+                        .contains("保留原设置")
+                );
                 assert_eq!(std::fs::read_to_string(status)?, user);
             }
         }
@@ -125,7 +113,7 @@ mod tests {
             let config = root.join(client.config_path());
             std::fs::create_dir_all(config.parent().unwrap())?;
             std::fs::write(&config, r#"{"mcpServers":{"existing":{"command":"keep"}}}"#)?;
-            install(&executable, &profile, &root, client, false)?;
+            ManualConnection::preview(&executable, &profile, &root, client)?.apply(false)?;
             let doc: serde_json::Value = serde_json::from_reader(std::fs::File::open(config)?)?;
             assert_eq!(doc["mcpServers"]["existing"]["command"], "keep");
             let entry = &doc["mcpServers"]["dingdong"];

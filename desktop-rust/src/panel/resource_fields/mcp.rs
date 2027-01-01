@@ -1,7 +1,11 @@
 mod model;
-use self::model::{Mode, Model};
+pub(in crate::panel) use self::model::Mode;
+use self::model::Model;
 use crate::{
-    design::{Palette, column, focusable_control, icon, label, row, segment, segment_strip},
+    design::{
+        CODE_FONT, Palette, column, focusable_control, icon, label, row, segment, segment_strip,
+        wrapped_field,
+    },
     panel::Panel,
     resource_manager::widgets,
 };
@@ -11,6 +15,9 @@ use serde_json::{Value, json};
 pub(in crate::panel) struct McpForm {
     root: Value,
     base: Model,
+    generated: SharedString,
+    stdio_source: Option<model::Source>,
+    http_source: Option<model::Source>,
     mode: Mode,
     command: Entity<InputState>,
     args: Entity<InputState>,
@@ -22,6 +29,31 @@ pub(in crate::panel) struct McpForm {
     previews: std::collections::HashMap<EntityId, (SharedString, String)>,
 }
 impl McpForm {
+    // Only for a freshly loaded form. Its raw field already holds the masked template.
+    pub(super) fn show_saved_raw(&mut self) {
+        self.mode = Mode::Raw;
+    }
+    pub(in crate::panel) fn mode(&self) -> Mode {
+        self.mode
+    }
+    pub(in crate::panel) fn empty(mode: Mode, w: &mut Window, c: &mut Context<Panel>) -> Self {
+        let mut form = Self::new("", false, w, c);
+        form.mode = mode;
+        form
+    }
+    pub(super) fn has_input(&self, c: &App) -> bool {
+        [
+            &self.command,
+            &self.args,
+            &self.env,
+            &self.url,
+            &self.headers,
+            &self.bearer,
+            &self.raw,
+        ]
+        .into_iter()
+        .any(|field| field.read(c).text().len() > 0)
+    }
     pub(in crate::panel) fn new(
         visible: &str,
         existing: bool,
@@ -33,10 +65,13 @@ impl McpForm {
         if visible.is_empty() && !existing {
             base.mode = Mode::Stdio;
         }
-        let mut input = |v: &str, multi| {
+        let mut input = |v: &str, multi, hint: &'static str| {
             let field = c.new(|c| {
                 InputState::new(w, c)
                     .multi_line(multi)
+                    // GPUI on Windows shapes placeholder text as one run,
+                    // even in a multiline input. Keep localized hints on one line.
+                    .placeholder(hint.lines().next().unwrap_or_default())
                     .default_value(v.to_owned())
             });
             c.subscribe(&field, |_, _, e: &InputEvent, c| {
@@ -49,13 +84,20 @@ impl McpForm {
         };
         let mut form = Self {
             mode: base.mode,
-            command: input(&base.command, false),
-            args: input(&base.args, true),
-            env: input(&base.env, true),
-            url: input(&base.url, false),
-            headers: input(&base.headers, true),
-            bearer: input(&base.bearer, false),
-            raw: input(visible, true),
+            generated: visible.to_owned().into(),
+            stdio_source: None,
+            http_source: None,
+            command: input(
+                &base.command,
+                false,
+                crate::locale::ui("可执行文件路径、npx 或 uvx"),
+            ),
+            args: input(&base.args, true, "@example/mcp"),
+            env: input(&base.env, true, "KEY=value"),
+            url: input(&base.url, false, "https://…/mcp"),
+            headers: input(&base.headers, true, "X-Region=cn"),
+            bearer: input(&base.bearer, false, "MCP_TOKEN"),
+            raw: input(visible, true, r#"{ "mcpServers": { … } }"#),
             base,
             root,
             previews: Default::default(),
@@ -99,11 +141,24 @@ impl McpForm {
         if self.mode == Mode::Raw {
             Ok(self.raw.read(c).value().trim().to_owned())
         } else {
-            model::encode(&self.root, &self.base, &self.values(c))
+            self.serialize(&self.values(c))
+        }
+    }
+    fn serialize(&self, draft: &Model) -> Result<String, String> {
+        let source = match draft.mode {
+            Mode::Http => self.http_source.as_ref(),
+            Mode::Stdio => self.stdio_source.as_ref(),
+            Mode::Raw => None,
+        };
+        if let Some(src) = source {
+            model::encode(&src.doc, &src.model, draft)
+        } else {
+            model::encode(&self.root, &self.base, draft)
         }
     }
     pub(in crate::panel) fn signature(&self, c: &App) -> SharedString {
         let v = self.values(c);
+        let raw = self.raw.read(c).value();
         json!([
             format!("{:?}", v.mode),
             v.command,
@@ -112,7 +167,9 @@ impl McpForm {
             v.url,
             v.headers,
             v.bearer,
-            self.raw.read(c).value().as_ref()
+            (raw != self.generated).then_some(raw.as_ref()),
+            self.stdio_source.as_ref().map(|s| &s.doc),
+            self.http_source.as_ref().map(|s| &s.doc)
         ])
         .to_string()
         .into()
@@ -126,29 +183,63 @@ impl McpForm {
         if self.mode == mode {
             return Ok(());
         }
+        let raw = self.raw.read(c).value();
         if mode == Mode::Raw {
-            let serialized = self.encoded(c)?;
-            self.raw.update(c, |v, c| v.set_value(serialized, w, c));
-        } else if self.mode == Mode::Raw {
-            let raw = self.raw.read(c).value();
-            if !raw.trim().is_empty() {
-                let doc = crate::mcp::input::document(raw.as_ref())?;
-                let model = model::decode(&doc);
-                if model.mode == Mode::Raw {
-                    return Err("此配置请继续使用原始配置编辑".into());
+            // Only mirror structured fields while the raw editor has never
+            // diverged from the generated text. Never parse a partial draft
+            // just to leave that editor.
+            if raw == self.generated {
+                let draft = self.values(c);
+                let serialized = if draft.blank(self.mode) {
+                    String::new()
+                } else {
+                    self.serialize(&draft)?
+                };
+                if serialized.as_str() != raw.as_ref() {
+                    self.raw.update(c, |v, c| v.set_value(serialized, w, c));
+                    self.generated = self.raw.read(c).value();
                 }
-                for (field, value) in [
-                    (&self.command, &model.command),
-                    (&self.args, &model.args),
-                    (&self.env, &model.env),
-                    (&self.url, &model.url),
-                    (&self.headers, &model.headers),
-                    (&self.bearer, &model.bearer),
-                ] {
+            }
+        } else if self.mode == Mode::Raw {
+            let slot = match mode {
+                Mode::Stdio => &self.stdio_source,
+                Mode::Http => &self.http_source,
+                Mode::Raw => unreachable!(),
+            };
+            if raw != self.generated
+                && slot.is_none()
+                && self.base.blank(mode)
+                && let Some(source) = self.values(c).prefill(mode, raw.as_ref())
+            {
+                let model = &source.model;
+                let fields = if mode == Mode::Stdio {
+                    [
+                        (&self.command, &model.command),
+                        (&self.args, &model.args),
+                        (&self.env, &model.env),
+                    ]
+                } else {
+                    [
+                        (&self.url, &model.url),
+                        (&self.headers, &model.headers),
+                        (&self.bearer, &model.bearer),
+                    ]
+                };
+                for (field, value) in fields {
                     field.update(c, |v, c| v.set_value(value.clone(), w, c));
                 }
-                self.base = model;
-                self.root = doc;
+                if mode == Mode::Stdio {
+                    self.stdio_source = Some(source)
+                } else {
+                    self.http_source = Some(source)
+                }
+            } else if slot.is_none()
+                && self.base.mode == Mode::Raw
+                && !self.root.as_object().is_some_and(|o| o.is_empty())
+            {
+                // Keep native or multiline values in raw form unless the user
+                // supplies a valid, representable replacement for this tab.
+                return Err("此配置请继续使用原始配置编辑".into());
             }
         }
         self.mode = mode;
@@ -177,24 +268,40 @@ impl McpForm {
         let fields: &[(&'static str, &Entity<InputState>, f32)] = match self.mode {
             Mode::Stdio => &[
                 ("命令", &self.command, 32.),
-                ("参数（每行一个）", &self.args, 84.),
-                ("环境变量（KEY=VALUE）", &self.env, 90.),
+                ("参数（每行一个）", &self.args, 104.),
+                ("环境变量（KEY=VALUE）", &self.env, 104.),
             ],
             Mode::Http => &[
                 ("服务器 URL", &self.url, 32.),
-                ("请求头（KEY=VALUE）", &self.headers, 112.),
+                ("请求头（KEY=VALUE）", &self.headers, 92.),
                 ("令牌环境变量", &self.bearer, 32.),
             ],
-            Mode::Raw => &[("JSON、TOML 或 YAML 配置", &self.raw, 272.)],
+            Mode::Raw => &[("JSON、TOML 或 YAML 配置", &self.raw, 220.)],
         };
         let mut v = column().w_full().flex_shrink_0().gap(px(14.)).child(
             row()
                 .gap(px(12.))
                 .flex_wrap()
                 .child(label("传输方式", 13., p.ink).font_weight(FontWeight::SEMIBOLD))
-                .child(modes),
+                .child(modes)
+                .when(self.raw.read(c).value() != self.generated, |line| {
+                    line.child(label("只保存当前选中的配置", 12., p.sub))
+                }),
         );
+        let mut pair = row()
+            .w_full()
+            .flex_shrink_0()
+            .items_start()
+            .flex_wrap()
+            .gap(px(12.));
         for (index, &(name, field, height)) in fields.iter().enumerate() {
+            let style = |input: Input| {
+                input
+                    .font_family(CODE_FONT)
+                    .h(px(height))
+                    .text_size(px(14.))
+            };
+            let multiline = [&self.args, &self.env, &self.headers, &self.raw].contains(&field);
             // The preview never becomes an InputState value. A mode switch
             // can edit the canonical draft, so compare it before rendering.
             let preview = self
@@ -218,7 +325,7 @@ impl McpForm {
                         label(text.clone(), 13., p.sub)
                             .min_w_0()
                             .flex_1()
-                            .line_clamp(if height > 40. { 3 } else { 1 })
+                            .line_clamp(if multiline { 3 } else { 1 })
                             .text_ellipsis()
                             .line_height(px(19.)),
                     )
@@ -235,20 +342,25 @@ impl McpForm {
                         }
                     }))
                     .into_any_element()
+            } else if multiline {
+                wrapped_field(field, style).into_any_element()
             } else {
-                Input::new(field)
-                    .h(px(height))
-                    .text_size(px(14.))
-                    .into_any_element()
+                style(Input::new(field)).into_any_element()
             };
-            v = v.child(
-                column()
-                    .w_full()
-                    .gap(px(6.))
-                    .flex_shrink_0()
-                    .child(label(name, 13., p.ink).font_weight(FontWeight::SEMIBOLD))
-                    .child(control),
-            );
+            let field_group = column()
+                .min_w_0()
+                .gap(px(6.))
+                .child(label(name, 13., p.ink).font_weight(FontWeight::SEMIBOLD))
+                .child(control);
+            if index == 0 {
+                v = v.child(field_group.w_full().flex_shrink_0());
+            } else {
+                // Two equal fields at 420px and above, stacked below that.
+                pair = pair.child(field_group.flex_basis(px(204.)).flex_grow());
+            }
+        }
+        if fields.len() > 1 {
+            v = v.child(pair);
         }
         v.when(
             !self.root.as_object().is_some_and(|obj| obj.is_empty()),

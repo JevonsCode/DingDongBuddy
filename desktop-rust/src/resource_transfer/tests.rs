@@ -13,6 +13,7 @@ use std::{
 };
 use tempfile::tempdir;
 
+mod selection_history;
 const OLD: &[u8] = include_bytes!("fixtures/flutter-library-v2.json");
 const TS: &str = "2026-07-13T00:00:00.000Z";
 fn resource(id: &str, kind: &str, body: &str) -> Value {
@@ -180,11 +181,24 @@ fn flutter_whitespace_duplicates_stable_id_conflicts_and_concurrent_edits() -> R
             Outcome::Conflict,
             Outcome::Duplicate,
             Outcome::New,
+            Outcome::New,
+            Outcome::New
+        ]
+    );
+    let plan = prepare(&db, parsed, no_fetch)?;
+    assert_eq!(
+        plan.rows
+            .iter()
+            .map(|(_, outcome)| *outcome)
+            .collect::<Vec<_>>(),
+        [
+            Outcome::Conflict,
+            Outcome::Duplicate,
+            Outcome::New,
             Outcome::Conflict,
             Outcome::Duplicate
         ]
     );
-    let plan = prepare(&db, parsed, no_fetch)?;
     let concurrent = Store::open(temp.path(), false)?;
     assert_eq!(
         install(

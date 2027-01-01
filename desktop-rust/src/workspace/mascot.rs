@@ -40,6 +40,12 @@ impl Mascot {
             read_again: false,
             clipboard_only,
         };
+        c.on_release(|mascot, cx| {
+            if let Some((_, _, frames)) = mascot.cached.take() {
+                cx.drop_image(frames, None);
+            }
+        })
+        .detach();
         s.refresh_agent(c);
         s.schedule(c);
         s
@@ -48,7 +54,10 @@ impl Mascot {
         u64::try_from(self.boot.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
     fn schedule(&mut self, c: &mut Context<Self>) {
-        self.timer = self.state.next_wake(self.ms()).map(|delay| {
+        let now = self.ms();
+        #[cfg(windows)]
+        crate::platform::set_tray_idle(self.state.tray_idle(now));
+        self.timer = self.state.next_wake(now).map(|delay| {
             c.spawn(async move |w, c| {
                 c.background_executor()
                     .timer(Duration::from_millis(delay.max(1)))
@@ -59,6 +68,11 @@ impl Mascot {
                 });
             })
         });
+    }
+    #[cfg(windows)]
+    pub(super) fn preview_sleep(&mut self, c: &mut Context<Self>) {
+        self.state.preview_sleep(self.ms());
+        self.schedule(c);
     }
     pub(super) fn captured(&mut self, c: &mut Context<Self>) {
         self.state.captured(self.ms());
@@ -129,7 +143,7 @@ impl Mascot {
     }
 }
 impl Render for Mascot {
-    fn render(&mut self, w: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = self.ms();
         let pose = self.state.pose(now);
         let dark = pose != Pose::Thinking && self.appearance.colors(w).dark;
@@ -142,6 +156,9 @@ impl Render for Mascot {
             .as_ref()
             .is_none_or(|(p, d, _)| (*p, *d) != (pose, dark))
         {
+            if let Some((_, _, previous)) = self.cached.take() {
+                cx.drop_image(previous, Some(w));
+            }
             self.cached = Some((pose, dark, art::frames(pose, dark)));
         }
         let frames = self

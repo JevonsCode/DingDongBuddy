@@ -117,19 +117,19 @@ pub(crate) fn history(
     req: &serde_json::Value,
 ) -> anyhow::Result<(u16, serde_json::Value)> {
     let tx = store.db.unchecked_transaction()?;
+    let modules = crate::clipboard_mode::Modules::read(&tx)?;
+    if !modules.clipboard {
+        return Ok(super::workflows::disabled());
+    }
     let allowed: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM settings WHERE key=? AND value='true')",
         [super::PERMISSION],
         |r| r.get(0),
     )?;
-    let clipboard_only = crate::clipboard_mode::read(&tx)?;
-    let allowed = allowed && !clipboard_only;
+    let allowed = allowed && modules.library;
     let requested = super::query::flag(req, "includeContent").unwrap_or(false);
-    if requested && clipboard_only {
-        return Ok((
-            403,
-            serde_json::json!({"status":"error","message":"Clipboard content access is unavailable in clipboard-only mode."}),
-        ));
+    if requested && !modules.library {
+        return Ok(super::workflows::forbidden(true));
     }
     if requested && !allowed {
         return Ok((

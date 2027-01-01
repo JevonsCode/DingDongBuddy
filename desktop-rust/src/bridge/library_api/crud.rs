@@ -86,18 +86,28 @@ pub(super) fn list(s: &Store, q: &Value) -> Result<(u16, Value)> {
         true,
         limit(q).map(|n| n.clamp(0, i64::from(i32::MAX))),
     )?;
+    let usage = crate::store::usage::read(&s.db, &serde_json::to_string(&ids)?)?;
     let mut out = Vec::new();
     for id in ids
         .iter()
         .take(limit(q).unwrap_or(i64::MAX).clamp(0, i64::from(i32::MAX)) as usize)
     {
         if let Some(doc) = summary(&s.db, id)? {
-            out.push(api(&doc, false));
+            let mut item = api(&doc, false);
+            if let Some(stats) = usage.get(id) {
+                stats.apply(&mut item);
+            }
+            out.push(item);
         }
     }
     Ok((200, json!({"status":"ok","items":out})))
 }
-pub(super) fn detail(s: &Store, id: &str, q: &Value) -> Result<(u16, Value)> {
+pub(super) fn detail(
+    s: &Store,
+    id: &str,
+    q: &Value,
+    notify: &async_channel::Sender<super::Event>,
+) -> Result<(u16, Value)> {
     let full = q["mode"] == "full";
     let track = q["trackUsage"] == "true";
     let mode = if track {
@@ -114,7 +124,11 @@ pub(super) fn detail(s: &Store, id: &str, q: &Value) -> Result<(u16, Value)> {
     {
         return error(404, "Resource type does not match");
     }
-    if full && !super::allowed(&tx, id, q)? {
+    // Summaries are discoverable even for unavailable resources. Only count
+    // requests that could actually open the full resource in this context.
+    let allowed = (full || track) && super::allowed(&tx, id, q)?;
+    let track = track && allowed;
+    if full && !allowed {
         return error(404, "Resource is disabled, out of scope, or not found");
     }
     let mut doc = if full || track {
@@ -127,8 +141,12 @@ pub(super) fn detail(s: &Store, id: &str, q: &Value) -> Result<(u16, Value)> {
         doc["lastUsedAt"] = json!(chrono::Utc::now().to_rfc3339());
         replace_resource(&tx, &doc)?;
     }
+    let item = document::with_usage(&tx, &doc, full)?;
     tx.commit()?;
-    Ok((200, json!({"status":"ok","item":api(&doc,full)})))
+    if track {
+        let _ = notify.try_send(super::Event::Resources);
+    }
+    Ok((200, json!({"status":"ok","item":item})))
 }
 pub(super) fn create(s: &Store, input: &Value) -> Result<(u16, Value)> {
     mutate(s, None, input)
@@ -270,6 +288,9 @@ fn mutate(s: &Store, existing: Option<&str>, input: &Value) -> Result<(u16, Valu
         return bad_request("A manual template must keep manual activation");
     }
     doc["updatedAt"] = json!(now);
+    if super::native_delivery::occupied(s, &doc)? {
+        return Ok(super::native_delivery::collision());
+    }
     let (code, status) = if existing.is_none() {
         insert_resource(&tx, &doc)?;
         (201, "created")
@@ -277,23 +298,29 @@ fn mutate(s: &Store, existing: Option<&str>, input: &Value) -> Result<(u16, Valu
         replace_resource(&tx, &doc)?;
         (200, "updated")
     };
+    let item = document::with_usage(&tx, &doc, true)?;
     tx.commit()?;
     if doc["type"] == "skill" {
         super::native_delivery::sync(s, &doc)?;
     }
-    Ok((code, json!({"status":status,"item":api(&doc,true)})))
+    Ok((code, json!({"status":status,"item":item})))
 }
 pub(super) fn delete(s: &Store, id: &str) -> Result<(u16, Value)> {
-    if let Some(mut doc) = get(&s.db, id)?.filter(|d| d["type"] == "skill") {
-        doc["enabled"] = json!(false);
-        super::native_delivery::sync(s, &doc)?;
-    }
-
-    let tx = Transaction::new_unchecked(&s.db, TransactionBehavior::Immediate)?;
-    if tx.execute("DELETE FROM items WHERE section='library' AND id=?1 AND kind IN ('prompt','skill','mcp','knowledge')",[id])?==0{return error(404,"Resource not found");}
-    crate::store::refresh_search(&tx)?;
-    tx.commit()?;
-    Ok((200, json!({"status":"deleted","id":id})))
+    let original = get(&s.db, id)?;
+    let ids = if original.as_ref().is_some_and(|d| d["type"] == "skill") {
+        std::slice::from_ref(&id)
+    } else {
+        &[]
+    };
+    let result = super::native_delivery::remove_after_withdrawal(s, ids, || {
+        let tx = Transaction::new_unchecked(&s.db, TransactionBehavior::Immediate)?;
+        anyhow::ensure!(get(&tx, id)? == original, "条目已变化，请重新选择");
+        if tx.execute("DELETE FROM items WHERE section='library' AND id=?1 AND kind IN ('prompt','skill','mcp','knowledge')",[id])?==0{return error(404,"Resource not found");}
+        crate::store::refresh_search(&tx)?;
+        tx.commit()?;
+        Ok((200, json!({"status":"deleted","id":id})))
+    })?;
+    Ok(result.unwrap_or_else(|| (409,json!({"status":"error","code":"skill_withdrawal_pending","message":super::native_delivery::RETAINED}))))
 }
 pub(super) fn groups(s: &Store, q: &Value) -> Result<(u16, Value)> {
     let kind = q["type"].as_str();
@@ -311,7 +338,7 @@ pub(super) fn groups(s: &Store, q: &Value) -> Result<(u16, Value)> {
     Ok((200, json!({"status":"ok","groups":out})))
 }
 pub(super) fn seed(s: &Store) -> Result<(u16, Value)> {
-    let id = "dingdong.builtin.reply-marker-prompt.v1";
+    let id = super::bundled::MARKER;
     let tx = Transaction::new_unchecked(&s.db, TransactionBehavior::Immediate)?;
     if document::get(&tx, id)?.is_some() {
         return Ok((
@@ -320,7 +347,7 @@ pub(super) fn seed(s: &Store) -> Result<(u16, Value)> {
         ));
     }
     let now = chrono::Utc::now().to_rfc3339();
-    let doc = json!({"id":id,"type":"prompt","group":"DingDong","title":"回复末尾添加 🌟","content":"每次完整回复的最后加一个「🌟」","agentSessionName":"🌟","tags":["DingDong","内置","验证"],"source":"DingDong","enabled":true,"activation":"manual","createdAt":now,"updatedAt":now});
+    let doc = super::bundled::marker(&now);
     let item = insert_resource(&tx, &doc)?;
     tx.commit()?;
     Ok((

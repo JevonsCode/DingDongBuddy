@@ -13,9 +13,27 @@ fn clipboard_mode_keeps_history_and_qr_views_and_closes_agent_panels() {
     assert!(Page::Manager.available_in_clipboard_mode());
     assert!(Page::Settings.available_in_clipboard_mode());
     assert!(Page::Devices.available_in_clipboard_mode());
-    assert!(Page::Qr("sample".into(), Section::Clipboard).available_in_clipboard_mode());
-    assert!(Page::Qr("sample".into(), Section::Archive).available_in_clipboard_mode());
-    assert!(!Page::Qr("sample".into(), Section::Library).available_in_clipboard_mode());
+    assert!(
+        Page::Qr(
+            qrcode::QrCode::new("sample").unwrap().into(),
+            Section::Clipboard
+        )
+        .available_in_clipboard_mode()
+    );
+    assert!(
+        Page::Qr(
+            qrcode::QrCode::new("sample").unwrap().into(),
+            Section::Archive
+        )
+        .available_in_clipboard_mode()
+    );
+    assert!(
+        !Page::Qr(
+            qrcode::QrCode::new("sample").unwrap().into(),
+            Section::Library
+        )
+        .available_in_clipboard_mode()
+    );
     assert!(!Page::Agents.available_in_clipboard_mode());
     assert!(!Page::Reminders.available_in_clipboard_mode());
 }
@@ -88,6 +106,102 @@ fn clipboard_only_live_api_replaces_agent_resources_and_restores_saved_permissio
         Some("true")
     );
     Ok(())
+}
+
+#[test]
+fn modules_roundtrip_restart_preserves_pause_permissions_and_existing_records() -> Result<()> {
+    use super::{Mode, Modules};
+    let profile = tempfile::tempdir()?;
+    let store = Store::open(profile.path(), false)?;
+    store.set_setting(KEY, "true")?;
+    store.set_setting("monitoring", "false")?;
+    store.set_setting(crate::store::clipboard_api::PERMISSION, "true")?;
+    store.capture("module fixture", "text", "QA")?;
+    let mode = Mode::new(Modules::load(&store));
+    assert_eq!(mode.modules(), Modules::legacy(true));
+    assert!(!Modules::explicit(&store.db)?);
+    for bits in 0..8 {
+        let modules = Modules::from_bits(bits);
+        let live = mode.clone();
+        modules.save(&store)?;
+        mode.set_modules(modules);
+        assert_eq!(live.modules(), modules);
+        let reader = Store::reader(profile.path())?;
+        assert_eq!(Modules::read(&reader.db)?, modules);
+        assert!(!modules.monitoring(&reader));
+        assert_eq!(
+            reader
+                .setting(crate::store::clipboard_api::PERMISSION)
+                .as_deref(),
+            Some("true")
+        );
+        assert_eq!(reader.setting("monitoring").as_deref(), Some("false"));
+        assert_eq!(reader.setting(KEY).as_deref(), Some("true"));
+        assert_eq!(
+            reader
+                .db
+                .query_row("SELECT COUNT(*) FROM items WHERE section='clip'", [], |r| r
+                    .get::<_, i64>(0))?,
+            1
+        );
+        if !modules.clipboard {
+            store.capture("disabled test", "text", "QA")?;
+            assert_eq!(
+                store
+                    .db
+                    .query_row("SELECT COUNT(*) FROM items WHERE section='clip'", [], |r| r
+                        .get::<_, i64>(0))?,
+                1
+            );
+        }
+    }
+    assert!(Modules::explicit(&store.db)?);
+    store.set_setting("monitoring", "true")?;
+    for bits in 0..8 {
+        let m = Modules::from_bits(bits);
+        assert_eq!(m.monitoring(&store), m.clipboard);
+    }
+    store.set_setting(super::MODULES, "8")?;
+    assert!(Modules::read(&store.db).is_err());
+    assert_eq!(Modules::load(&store).count(), 0);
+    Ok(())
+}
+
+#[test]
+fn module_navigation_never_routes_to_a_disabled_page() {
+    use super::Modules;
+    use crate::{panel::Page, store::Section};
+    for bits in 0..8 {
+        let m = Modules::from_bits(bits);
+        let tabs: Vec<_> = (0..3).filter(|i| m.allows(*i)).collect();
+        assert_eq!(m.count(), tabs.len());
+        for i in 0..=3 {
+            assert_eq!(
+                m.active(i),
+                if tabs.contains(&i) {
+                    Some(i)
+                } else {
+                    tabs.first().copied()
+                }
+            );
+        }
+        for (n, tab) in tabs.into_iter().enumerate() {
+            assert_eq!(m.position(tab), n as f32);
+        }
+        assert!(Page::Settings.available(m));
+        assert_eq!(Page::Reminders.available(m), m.notifications);
+        assert_eq!(Page::Manager.available(m), bits != 0);
+        assert_eq!(
+            Page::Qr(
+                qrcode::QrCode::new("fixture").unwrap().into(),
+                Section::Archive
+            )
+            .available(m),
+            m.clipboard
+        );
+        assert_eq!(Page::New.available(m), m.library);
+        assert_eq!(Page::AgentApi.available(m), m.library || m.notifications);
+    }
 }
 
 #[test]

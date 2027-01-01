@@ -4,14 +4,27 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use std::{cell::RefCell, sync::Arc};
+/// GPUI expects BGRA with straight alpha. A distinct render ID lets the
+/// owning view release dynamic clipboard textures as soon as they go away.
+pub(crate) fn clipboard_image(mut pixels: image::RgbaImage) -> Arc<RenderImage> {
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]))
+}
+
 mod glyphs;
 mod spot;
 pub(crate) use spot::Spot;
+mod back_to_top;
 mod matches;
 mod scroll;
+pub(crate) use back_to_top::{BackToTop, top_button};
 pub(crate) use glyphs::{Glyphs, path as symbol_path};
 pub(crate) use matches::Matches;
-pub(crate) use scroll::{page_target, scroll_page, scroll_region};
+pub(crate) use scroll::{
+    fixed_scroll_region, page_target, scroll_drag_edge, scroll_page, scroll_region,
+};
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -202,6 +215,19 @@ impl Palette {
             accent_hover: if self.dark { 0xffc2bd } else { 0x903432 },
             ..self
         }
+    }
+
+    // A hovered tile must stay visible when its parent already has the
+    // selection fill. Preserve the success and destructive color families.
+    pub(crate) fn resource_action(self, tint: u32) -> Self {
+        let selection = if tint == self.success {
+            if self.dark { 0x215244 } else { 0xcdeee0 }
+        } else if self.dark {
+            0x264c6c
+        } else {
+            0xdeeeff
+        };
+        Self { selection, ..self }
     }
 
     /// A bright signal for small icons and dots. Body text uses attention for contrast.
@@ -463,7 +489,7 @@ pub fn tile(
     fill: u32,
     p: Palette,
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> Stateful<Div> {
     let hover = if tint == p.danger {
         p.danger_bg
     } else {
@@ -536,6 +562,60 @@ pub(crate) fn preview_header(content: impl IntoElement, p: Palette) -> Div {
                 |_, w, _| w.remove_window(),
             )))
         })
+}
+
+pub(crate) const CODE_FONT: &str = if cfg!(target_os = "macos") {
+    "Menlo"
+} else {
+    "Consolas"
+};
+
+/// GPUI Component updates soft wraps in paint after it learns the input's width.
+/// Repaint once at that width so the first click uses the same lines the user
+/// sees. Keep the actual editor mounted, including its caret and undo stack.
+#[derive(IntoElement)]
+pub(crate) struct WrappedField {
+    id: EntityId,
+    input: Input,
+    fill_height: bool,
+}
+impl WrappedField {
+    /// Use the parent's available height for a resizable editor or viewer.
+    pub(crate) fn fill_height(mut self) -> Self {
+        self.fill_height = true;
+        self.input = self.input.h_full();
+        self
+    }
+}
+impl RenderOnce for WrappedField {
+    fn render(self, w: &mut Window, c: &mut App) -> impl IntoElement {
+        let width = w.use_keyed_state(("wrapped-field", self.id), c, |_, _| {
+            std::cell::Cell::new(px(0.))
+        });
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .when(self.fill_height, |v| v.h_full())
+            .child(self.input)
+            .on_children_prepainted(move |children, w, c| {
+                if let Some(bounds) = children.first()
+                    && width.read(c).replace(bounds.size.width) != bounds.size.width
+                {
+                    w.on_next_frame(|w, _| w.refresh());
+                }
+            })
+    }
+}
+
+pub(crate) fn wrapped_field(
+    state: &Entity<InputState>,
+    build: impl FnOnce(Input) -> Input,
+) -> WrappedField {
+    WrappedField {
+        id: state.entity_id(),
+        input: build(Input::new(state).w_full()),
+        fill_height: false,
+    }
 }
 
 pub fn search_input(input: &Entity<InputState>, p: Palette, cx: &App) -> Input {
@@ -812,7 +892,16 @@ pub(crate) fn saved_opacity(store: &crate::store::Store) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::palette;
+    use super::{clipboard_image, palette};
+    #[test]
+    fn clipboard_image_preserves_alpha_and_channels() {
+        let image = clipboard_image(image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([32, 19, 170, 81]),
+        ));
+        assert_eq!(image.as_bytes(0).unwrap(), &[170, 19, 32, 81]);
+    }
 
     #[test]
     fn toolbar_and_copy_controls_register_hover_once() {
@@ -909,6 +998,19 @@ mod tests {
             check_text(p.success, p.success_bg);
             check_text(p.attention, p.attention_bg);
             check_text(p.accent_hover, p.match_bg);
+        }
+    }
+
+    #[test]
+    fn resource_hover_is_visible_on_selected_and_idle_rows() {
+        for p in [palette(false), palette(true)] {
+            for ink in [p.sub, p.dim, p.success] {
+                let hover = p.resource_action(ink).selection;
+                check_text(ink, hover);
+                for fill in [p.surface, p.field, p.selection, p.success_bg] {
+                    assert_ne!(hover, fill);
+                }
+            }
         }
     }
 

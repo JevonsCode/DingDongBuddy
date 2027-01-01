@@ -57,15 +57,49 @@ pub(crate) fn discover(profile: &Path) -> Result<Vec<agent_discovery::Client>> {
 }
 fn compose(
     repo: &Repository,
-    mut results: Vec<agent_discovery::Client>,
+    results: Vec<agent_discovery::Client>,
 ) -> Result<Vec<agent_discovery::Client>> {
+    Ok(merge_clients(repo.effective()?, results))
+}
+
+pub(crate) fn client_id(id: &str) -> &str {
+    if id == "gemini" { "gemini-cli" } else { id }
+}
+
+pub(crate) fn discover_for_panel(profile: &Path) -> Result<Vec<agent_discovery::Client>> {
+    panel_clients(
+        &Repository::for_profile(profile)?,
+        agent_discovery::discover(),
+    )
+}
+
+// The panel can show individual configuration conflicts. Never fall back to
+// an overridden native client when its local definition cannot be trusted.
+fn panel_clients(
+    repo: &Repository,
+    mut native: Vec<agent_discovery::Client>,
+) -> Result<Vec<agent_discovery::Client>> {
+    let entries = repo.entries(false)?;
+    let invalid: std::collections::BTreeSet<_> = entries
+        .iter()
+        .filter(|e| e.adapter.is_none())
+        .map(|e| client_id(&e.id).to_owned())
+        .collect();
+    native.retain(|v| !invalid.contains(&v.id));
+    let adapters = entries
+        .into_iter()
+        .filter_map(|e| e.adapter)
+        .filter(|a| !invalid.contains(client_id(&a.id)));
+    Ok(merge_clients(adapters, native))
+}
+
+fn merge_clients(
+    adapters: impl IntoIterator<Item = AgentAdapter>,
+    mut results: Vec<agent_discovery::Client>,
+) -> Vec<agent_discovery::Client> {
     // The rewrite also discovers native package/command evidence and clients without an Adapter YAML.
-    for adapter in repo.effective()? {
-        let client_id = if adapter.id == "gemini" {
-            "gemini-cli"
-        } else {
-            &adapter.id
-        };
+    for adapter in adapters {
+        let client_id = client_id(&adapter.id);
         let row = if let Some(row) = results.iter_mut().find(|row| row.id == client_id) {
             row
         } else {
@@ -87,5 +121,5 @@ fn compose(
         }
     }
     results.sort_by_key(|row| row.name.to_lowercase());
-    Ok(results)
+    results
 }

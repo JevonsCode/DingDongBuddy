@@ -1,6 +1,6 @@
 use crate::{
     design::*,
-    devices::{Command, Controller, Snapshot},
+    devices::{Command, Controller, Snapshot, allows_peer},
     store::{Item, Store},
 };
 use gpui::{prelude::*, *};
@@ -13,9 +13,10 @@ pub struct PhoneActivityChanged;
 pub struct ReceivedBundle;
 pub struct DeviceModel {
     desktop: crate::devices::DesktopClipboard,
-    clipboard_only: bool,
+    modules: crate::clipboard_mode::Modules,
     dir: PathBuf,
     controller: Option<Controller>,
+    deferred_links: bool,
     current: Snapshot,
     qr: Option<Arc<qrcode::QrCode>>,
 }
@@ -23,8 +24,11 @@ impl EventEmitter<ReceivedText> for DeviceModel {}
 impl EventEmitter<PhoneActivityChanged> for DeviceModel {}
 impl EventEmitter<ReceivedBundle> for DeviceModel {}
 impl DeviceModel {
+    pub(crate) fn peers(&self) -> &[crate::devices::Card] {
+        &self.current.peers
+    }
     pub(crate) fn bundle_targets(&self) -> Vec<(String, String)> {
-        if self.clipboard_only {
+        if !self.modules.library {
             return vec![];
         }
         self.current
@@ -57,7 +61,7 @@ impl DeviceModel {
         self.current
             .peers
             .iter()
-            .filter(|peer| peer.connected)
+            .filter(|peer| peer.connected && allows_peer(self.modules, peer.computer))
             .count()
     }
 
@@ -68,9 +72,10 @@ impl DeviceModel {
     ) -> Self {
         let mut model = Self {
             desktop: crate::devices::DesktopClipboard::for_window(store, events),
-            clipboard_only: crate::clipboard_mode::enabled(store),
+            modules: crate::clipboard_mode::Modules::load(store),
             dir: store.dir.clone(),
             controller: None,
+            deferred_links: false,
             current: Snapshot::default(),
             qr: None,
         };
@@ -91,12 +96,13 @@ impl DeviceModel {
             )
             .unwrap_or(false);
         if reconnect || computers {
+            model.deferred_links = true;
             model.open(cx);
         }
         model
     }
     fn open(&mut self, cx: &mut Context<Self>) {
-        if self.controller.is_some() {
+        if self.controller.is_some() || self.modules.count() == 0 {
             return;
         }
         let (handle, recv) = match Controller::start(self.dir.clone(), self.desktop.clone()) {
@@ -108,6 +114,7 @@ impl DeviceModel {
             }
         };
         self.controller = Some(handle);
+        self.deferred_links = false;
         cx.spawn(async move |weak, c| {
             while recv.recv().await.is_ok() {
                 let alive = weak.update(c, |model, c| {
@@ -126,13 +133,13 @@ impl DeviceModel {
                     let seen = model.current.activity_revision != next.activity_revision;
                     let bundle = model.current.bundle_revision != next.bundle_revision;
                     model.current = next;
-                    if seen {
+                    if seen && model.modules.notifications {
                         c.emit(PhoneActivityChanged);
                     }
-                    if bundle {
+                    if bundle && model.modules.library {
                         c.emit(ReceivedBundle);
                     }
-                    if received {
+                    if received && model.modules.clipboard {
                         c.emit(ReceivedText);
                     }
                     c.notify();
@@ -145,7 +152,7 @@ impl DeviceModel {
         .detach();
     }
     pub fn activity(&self, command: Command) {
-        if self.clipboard_only {
+        if !self.modules.notifications {
             return;
         }
         // The relay worker owns live handshake and sharing state. The UI
@@ -155,10 +162,12 @@ impl DeviceModel {
         }
     }
     pub(crate) fn shares_captures(&self) -> bool {
-        self.current
-            .peers
-            .iter()
-            .any(|peer| peer.connected && peer.auto)
+        self.modules.clipboard
+            && self
+                .current
+                .peers
+                .iter()
+                .any(|peer| peer.connected && peer.auto)
     }
     pub(crate) fn captured(&self, id: String) {
         if self.shares_captures()
@@ -167,15 +176,25 @@ impl DeviceModel {
             let _ = controller.send(Command::NewClipboard(id));
         }
     }
-    pub(crate) fn clipboard_mode_changed(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.clipboard_only = on;
+    pub(crate) fn clipboard_mode_changed(
+        &mut self,
+        modules: crate::clipboard_mode::Modules,
+        cx: &mut Context<Self>,
+    ) {
+        self.modules = modules;
         if let Some(controller) = &self.controller {
             let _ = controller.send(Command::ClipboardModeChanged);
+        } else if self.deferred_links {
+            self.open(cx);
         }
         cx.notify();
     }
     pub(crate) fn imported(&mut self, cx: &mut Context<Self>) {
-        self.command(Command::Imported, cx);
+        if self.modules.count() == 0 && self.controller.is_none() {
+            self.deferred_links = true;
+        } else {
+            self.command(Command::Imported, cx);
+        }
     }
     fn command(&mut self, command: Command, cx: &mut Context<Self>) {
         self.open(cx);
@@ -219,7 +238,19 @@ impl DeviceScreen {
             .paired
             .as_ref()
             .map_or(0, |(n, _)| *n);
-        cx.observe(&model, |s, model, c| {
+        let mut previous = model.read(cx).modules;
+        cx.observe(&model, move |s, model, c| {
+            let modules = model.read(c).modules;
+            if previous != modules {
+                previous = modules;
+                s.confirm = None;
+                s.confirm_clear = false;
+                if !allows_peer(modules, true) {
+                    s.computer_form = None;
+                    s.nearby = None;
+                    s.history = false;
+                }
+            }
             if let Some((revision, id)) = &model.read(c).current.paired
                 && *revision != s.paired_revision
             {

@@ -7,6 +7,7 @@ const CHANGED: &str = "所选资源或安装位置已变化，请重新确认。
 
 /// Keep the selection and its visible consequences together from the first
 /// click to the confirmation. No resource bodies or credentials are read.
+#[derive(Clone)]
 pub(crate) struct Removal {
     pub(super) ids: Vec<String>,
     items: Vec<ItemState>,
@@ -14,19 +15,20 @@ pub(crate) struct Removal {
     linked: usize,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct ItemState {
     updated: i64,
     kind: String,
     title: String,
     enabled: bool,
+    pinned: bool,
     scope: String,
 }
 
 fn items(db: &Connection, encoded: &str) -> Result<Vec<ItemState>> {
     let mut query = db.prepare_cached(
         "SELECT i.updated,i.kind,i.title,i.enabled,
-                json_quote(json_extract(m.document,'$.scope'))
+                json_quote(json_extract(m.document,'$.scope')),i.pinned
          FROM json_each(?1) j JOIN items i ON i.section='library' AND i.id=j.value
          LEFT JOIN item_meta m ON m.section=i.section AND m.id=i.id
          WHERE i.kind IN ('prompt','skill','mcp','knowledge') ORDER BY j.key",
@@ -39,12 +41,35 @@ fn items(db: &Connection, encoded: &str) -> Result<Vec<ItemState>> {
                 title: r.get(2)?,
                 enabled: r.get(3)?,
                 scope: r.get(4)?,
+                pinned: r.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
 }
 
 impl Removal {
+    pub(crate) fn for_card(store: &Store, item: &crate::store::Item) -> Result<Self> {
+        let review = Self::review(store, vec![item.id.clone()])?;
+        let row = &review.items[0];
+        ensure!(
+            item.section == crate::store::Section::Library
+                && item.kind == row.kind
+                && item.updated == row.updated
+                && item.enabled == row.enabled
+                && item.pinned == row.pinned,
+            "{CHANGED}"
+        );
+        Ok(review)
+    }
+    pub(crate) fn execute(&self, dir: &std::path::Path) -> Result<()> {
+        let store = Store::open(dir, false)?;
+        super::catalog::remove_selected(&store, self)?;
+        Ok(())
+    }
+    pub(super) fn includes_skills(&self) -> bool {
+        self.items.iter().any(|i| i.kind == "skill")
+    }
+
     pub(crate) fn review(store: &Store, ids: Vec<String>) -> Result<Self> {
         let encoded = serde_json::to_string(&ids)?;
         let tx = store.db.unchecked_transaction()?;
@@ -141,6 +166,11 @@ mod tests {
             .db
             .execute("UPDATE items SET title='New title' WHERE id='p'", [])?;
         assert!(catalog::remove_selected(&store, &initial).is_err());
+        let pin_check = inspect()?;
+        store
+            .db
+            .execute("UPDATE items SET pinned=1 WHERE id='p'", [])?;
+        assert!(catalog::remove_selected(&store, &pin_check).is_err());
         let next = inspect()?;
         store.db.execute("INSERT INTO item_meta(section,id,document) VALUES('library','s',json_object('scope',json_object('agents',json_array('QA'))))",[])?;
         assert!(next.verify(&store).is_err());

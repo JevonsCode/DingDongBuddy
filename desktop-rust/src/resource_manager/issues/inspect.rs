@@ -21,6 +21,10 @@ pub(super) struct Report {
 pub(super) fn collect(store: &Store) -> Result<Report> {
     let repo = Repository::for_profile(&store.dir)?;
     let tx = store.db.unchecked_transaction()?;
+    anyhow::ensure!(
+        crate::clipboard_mode::Modules::read(&tx)?.library,
+        "内容管理已关闭"
+    );
     let report = inspect(&tx, Some(&repo))?;
     tx.commit()?;
     Ok(report)
@@ -38,6 +42,9 @@ pub(super) fn collect_in(db: &Connection, repo: &Repository) -> Result<Vec<Issue
 pub(super) const FILESYSTEM_COUNT: &str = "dingdong.header.lastInspectedFilesystemIssues";
 pub(crate) fn initial_header_counts(store: &Store) -> Result<(usize, usize)> {
     let tx = store.db.unchecked_transaction()?;
+    if !crate::clipboard_mode::Modules::read(&tx)?.library {
+        return Ok((0, 0));
+    }
     let report = inspect(&tx, None)?;
     let cached: i64 = tx.query_row(
         "SELECT coalesce(sum(json_extract(j.value,'$.count')),0) FROM settings s,
@@ -57,6 +64,9 @@ pub(crate) fn initial_header_counts(store: &Store) -> Result<(usize, usize)> {
     ))
 }
 pub(crate) fn current_failure_count(store: &Store) -> Result<usize> {
+    if !crate::clipboard_mode::Modules::read(&store.db)?.library {
+        return Ok(0);
+    }
     Ok(usize::try_from(store.db.query_row("SELECT count(*) FROM resource_evidence e JOIN list_cards c ON c.section='library' AND c.id=e.resource_id WHERE e.ok=0", [], |r| r.get::<_, i64>(0))?)?)
 }
 fn inspect(db: &Connection, repo: Option<&Repository>) -> Result<Report> {

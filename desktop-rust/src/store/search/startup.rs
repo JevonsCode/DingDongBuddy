@@ -43,7 +43,7 @@ pub(super) fn prepare(db: &Connection) -> Result<()> {
         resources::project(db, row.get_ref(0)?.as_str()?)?;
     }
     db.execute_batch(
-        "INSERT OR IGNORE INTO settings VALUES('library-policy-v1','1');
+        "INSERT OR IGNORE INTO settings VALUES('library-policy-v2','1');
         INSERT INTO search_text_pending SELECT rid FROM list_cards;
         DELETE FROM list_pending;",
     )?;

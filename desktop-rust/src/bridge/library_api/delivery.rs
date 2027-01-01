@@ -1,6 +1,4 @@
-use super::{
-    crud, document, knowledge::display_path, native_delivery, scan::online_name, triggers,
-};
+use super::{crud, document, knowledge::display_path, native_delivery, triggers};
 use crate::store::{
     Store,
     resources::{self, Rule},
@@ -136,13 +134,7 @@ pub(super) fn configure(s: &Store, id: &str, input: &Value) -> Result<(u16, Valu
     let Some(mut doc) = document::get(&tx, id)?.filter(|d| d["type"] == "skill") else {
         return crud::error(404, "Resource not found");
     };
-    if hooks
-        && (agent != "codex"
-            || online_name(doc["content"].as_str().unwrap_or(""))
-                .as_deref()
-                .ok()
-                != Some("impeccable"))
-    {
+    if hooks && !super::supports_skill_hooks(doc["content"].as_str().unwrap_or_default(), agent) {
         return crud::bad_request(
             "Managed Hooks are currently available only for Impeccable on Codex",
         );
@@ -212,6 +204,9 @@ pub(super) fn configure(s: &Store, id: &str, input: &Value) -> Result<(u16, Valu
         doc["enabled"] = json!(on);
     }
     let changed = before != document::api(&doc, true);
+    if changed && native_delivery::occupied(s, &doc)? {
+        return Ok(native_delivery::collision());
+    }
     if changed {
         doc["updatedAt"] = json!(now);
         document::replace_resource(&tx, &doc)?;
@@ -222,7 +217,7 @@ pub(super) fn configure(s: &Store, id: &str, input: &Value) -> Result<(u16, Valu
     }
     let mut out = skill_delivery_guidance(mode, doc["enabled"].as_bool().unwrap_or(true), changed);
     out["status"] = json!(if changed { "updated" } else { "unchanged" });
-    out["item"] = document::api(&doc, true);
+    out["item"] = document::with_usage(&s.db, &doc, true)?;
     Ok((200, out))
 }
 pub(super) fn state(s: &Store, id: &str, reconcile: bool) -> Result<(u16, Value)> {
@@ -235,7 +230,7 @@ pub(super) fn state(s: &Store, id: &str, reconcile: bool) -> Result<(u16, Value)
     let (deployments, operations) = native_delivery::records(&s.db, id)?;
     Ok((
         200,
-        json!({"status":"ok","desired":document::api(&doc,false),"deployments":deployments,"operations":operations}),
+        json!({"status":"ok","desired":document::with_usage(&s.db,&doc,false)?,"deployments":deployments,"operations":operations}),
     ))
 }
 

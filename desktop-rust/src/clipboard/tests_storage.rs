@@ -69,6 +69,44 @@ fn full_history_search_and_copy_sort_cross_the_page_boundary() {
 }
 
 #[test]
+fn mixed_group_restore_keeps_the_selected_body_and_its_own_formats() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let store = Store::open(folder.path(), false)?;
+    let tx = store.db.unchecked_transaction()?;
+    for (section, text) in [("clip", "History"), ("archive", "Archive")] {
+        tx.execute(
+            r#"INSERT INTO items VALUES(?1,'same','text','Title',?2,'["Work"]','QA',7,0,1,1)"#,
+            (section, text),
+        )?;
+        tx.execute(
+            "INSERT INTO clipboard_formats VALUES(?1,'same',?2,?3)",
+            (section, HTML, format!("<b>{text}</b>").as_bytes()),
+        )?;
+    }
+    crate::store::refresh_search(&tx)?;
+    tx.commit()?;
+    let rows = store.list(Section::Clipboard, "", ":group:Work", 2)?;
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        let expected = match row.section {
+            Section::Clipboard => "History",
+            Section::Archive => "Archive",
+            Section::Library => panic!("unexpected resource"),
+        };
+        let rich = restore_payload(&store, row, false)?;
+        assert_eq!(rich.body, expected);
+        assert_eq!(
+            rich.formats,
+            vec![(HTML.to_owned(), format!("<b>{expected}</b>").into_bytes())]
+        );
+        let plain = restore_payload(&store, row, true)?;
+        assert_eq!(plain.body, expected);
+        assert!(plain.formats.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn restore_uses_one_snapshot_and_rejects_a_changed_type_or_version() -> Result<()> {
     let d = tempfile::tempdir()?;
     let store = Store::open(d.path(), false)?;
@@ -95,5 +133,46 @@ fn restore_uses_one_snapshot_and_rejects_a_changed_type_or_version() -> Result<(
     assert!(restore_payload(&store, &item, true).is_err());
     store.remove(item.section, &item.id)?;
     assert!(restore_payload(&store, &item, false).is_err());
+    Ok(())
+}
+#[test]
+fn picture_preview_rejects_stale_private_or_broken_data() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path(), false)?;
+    let input = include_bytes!("../../assets/dingdong.png");
+    store.capture_payload(
+        &Payload {
+            body: "剪贴板图片".into(),
+            kind: "image".into(),
+            formats: vec![(PNG.into(), input.to_vec())],
+        },
+        "test",
+    )?;
+    let item = store.list(Section::Clipboard, "", "image", 1)?.remove(0);
+    let reader = Store::reader(dir.path())?;
+    let pic = reader.picture(&item)?.unwrap();
+    assert!(pic.width().max(pic.height()) <= 1280);
+    let mut stale = item.clone();
+    stale.updated += 1;
+    assert!(reader.picture(&stale)?.is_none());
+    store.db.execute(
+        "UPDATE clipboard_formats SET data=x'1234' WHERE id=?",
+        [&item.id],
+    )?;
+    assert!(reader.picture(&item).is_err());
+    store.db.execute(
+        "UPDATE clipboard_formats SET data=?1 WHERE id=?2",
+        (&input[..], &item.id),
+    )?;
+    store.db.execute(
+        r#"UPDATE item_meta SET tags='["SeNsItIvE"]' WHERE id=?"#,
+        [&item.id],
+    )?;
+    store
+        .db
+        .execute("DELETE FROM list_pending WHERE id=?", [&item.id])?;
+    assert!(reader.picture(&item)?.is_none());
+    store.remove(Section::Clipboard, &item.id)?;
+    assert!(reader.picture(&item)?.is_none());
     Ok(())
 }

@@ -12,6 +12,7 @@ pub(super) struct Columns {
     pub source: bool,
     pub updated: bool,
     pub usage_width: f32,
+    pub text_width: Pixels,
 }
 
 pub(super) const TYPE: f32 = 76.;
@@ -31,14 +32,30 @@ impl Columns {
             _ => 172.,
         };
         let available = w - usage_width;
-        Self {
+        let mut cols = Self {
             kind: w >= 480.,
             scope: w >= 570.,
             usage: available >= 560.,
             source: available >= 660.,
             updated: available >= 780.,
             usage_width,
+            text_width: px(0.),
+        };
+        // Match the checkbox, icon, insets and trailing padding in record().
+        let mut fixed = 2. * INSET + 32. + TILE + GAP * 2. + 18. + STATUS;
+        for (visible, width) in [
+            (cols.kind, TYPE),
+            (cols.scope, SCOPE),
+            (cols.usage, usage_width),
+            (cols.source, SOURCE),
+            (cols.updated, DATE),
+        ] {
+            if visible {
+                fixed += width;
+            }
         }
+        cols.text_width = px((w - fixed).max(1.));
+        cols
     }
 
     pub fn header(&self, p: Palette, check: impl IntoElement) -> AnyElement {
@@ -69,7 +86,7 @@ impl Columns {
             )
             .when(self.kind, |r| r.child(caption("类型", TYPE)))
             .when(self.scope, |r| r.child(caption("范围", SCOPE)))
-            .when(self.usage, |r| r.child(caption("用量", self.usage_width)))
+            .when(self.usage, |r| r.child(usage::header(p, self.usage_width)))
             .when(self.source, |r| r.child(caption("来源", SOURCE)))
             .when(self.updated, |r| r.child(caption("更新于", DATE)))
             .child(caption("状态", STATUS).text_center())

@@ -1,3 +1,6 @@
+mod ordering;
+mod sources;
+use crate::store::reminders::sources::Sources;
 use crate::{design::*, panel::DialogRequest, store::Store};
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -6,6 +9,7 @@ use gpui_component::{
     input::{Input, InputState},
     menu::{DropdownMenu, PopupMenuItem},
 };
+use ordering::ProfileDrag;
 use serde_json::{Value, json};
 use std::rc::Rc;
 
@@ -68,6 +72,7 @@ pub(crate) struct ReminderPanel {
     appearance: Appearance,
     embedded: bool,
     attention_only: bool,
+    sources: Sources,
     check: Option<Entity<crate::panel::reminder_check::ReminderCheck>>,
     voices: Option<(
         WindowHandle<gpui_component::Root>,
@@ -79,8 +84,14 @@ pub(crate) struct ReminderPanel {
     edit: Option<Edit>,
     notice: String,
     delete_check: bool,
+    pending_delete: Option<Value>,
+    order_issue: Option<(usize, String)>,
     picking: bool,
 }
+pub(crate) struct ProfilesChanged;
+struct RefreshTiming;
+impl EventEmitter<RefreshTiming> for ReminderPanel {}
+impl EventEmitter<ProfilesChanged> for ReminderPanel {}
 impl EventEmitter<DialogRequest> for ReminderPanel {}
 impl ReminderPanel {
     pub(crate) fn draft_focus(&self, w: &Window, c: &App) -> Option<FocusHandle> {
@@ -108,7 +119,9 @@ impl ReminderPanel {
     }
 
     pub(crate) fn editing(&self) -> bool {
-        self.edit.is_some() || !self.embedded && self.timing.is_some()
+        self.pending_delete.is_some()
+            || self.edit.is_some()
+            || !self.embedded && self.timing.is_some()
     }
     pub(crate) fn dirty(&self, c: &App) -> bool {
         if let Some(f) = &self.edit {
@@ -134,6 +147,7 @@ impl ReminderPanel {
     pub(crate) fn cancel(&mut self, c: &mut Context<Self>) {
         self.notice.clear();
         self.edit = None;
+        self.pending_delete = None;
         self.delete_check = false;
         if !self.embedded {
             self.timing = None;
@@ -174,6 +188,7 @@ impl ReminderPanel {
             appearance,
             embedded: false,
             attention_only: true,
+            sources: Sources::default(),
             check: None,
             voices: None,
             entries: vec![],
@@ -182,6 +197,8 @@ impl ReminderPanel {
             edit: None,
             notice: String::new(),
             delete_check: false,
+            pending_delete: None,
+            order_issue: None,
             picking: false,
         };
         panel.refresh();
@@ -189,6 +206,10 @@ impl ReminderPanel {
     }
     pub(crate) fn refresh_audio(&mut self, c: &mut Context<Self>) {
         self.refresh();
+        if let Some(timing) = &self.timing {
+            timing.update(c, |s, c| s.set_attention_only(self.attention_only, c));
+            c.emit(RefreshTiming);
+        }
         c.notify();
     }
     pub(crate) fn open_voices(
@@ -258,30 +279,45 @@ impl ReminderPanel {
             })
             .chain(self.audio.iter().filter_map(|item| item["name"].as_str()))
             .collect::<Vec<_>>();
-        for title in [STYLE_LABEL, "颜色", "任务栏", "菜单栏", "托盘", "轻闪"]
-            .into_iter()
-            .map(crate::locale::ui)
-            .chain(
-                COLORS
-                    .into_iter()
-                    .chain(STYLES)
-                    .map(|(_, name)| crate::locale::ui(name)),
-            )
-            .chain(crate::sound_bank::options().map(|(_, title)| crate::locale::ui(title)))
+        for title in [
+            STYLE_LABEL,
+            "调整顺序",
+            "提醒来源",
+            "Codex 语音任务提醒",
+            "子智能体提醒",
+            "颜色",
+            "任务栏",
+            "菜单栏",
+            "托盘",
+            "轻闪",
+        ]
+        .into_iter()
+        .map(crate::locale::ui)
+        .chain(
+            COLORS
+                .into_iter()
+                .chain(STYLES)
+                .map(|(_, name)| crate::locale::ui(name)),
+        )
+        .chain(crate::sound_bank::options().map(|(_, title)| crate::locale::ui(title)))
         {
             terms.push(title);
         }
         terms.join(" ")
     }
     pub(crate) fn refresh(&mut self) {
+        self.pending_delete = None;
+        self.order_issue = None;
         match self.store.reminder_profiles().and_then(|items| {
             Ok((
                 items,
                 self.store.sound_catalog()?,
                 self.store.attention_only()?,
+                Sources::read(&self.store.db)?,
             ))
         }) {
-            Ok((entries, audio, attention_only)) => {
+            Ok((entries, audio, attention_only, sources)) => {
+                self.sources = sources;
                 self.attention_only = attention_only;
                 self.entries = entries;
                 self.audio = audio;
@@ -290,6 +326,7 @@ impl ReminderPanel {
         }
     }
     fn open_timing(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.pending_delete = None;
         let base = match self.store.reminder_timing() {
             Ok(value) => value,
             Err(error) => {
@@ -298,7 +335,18 @@ impl ReminderPanel {
                 return;
             }
         };
+        let owner = cx.entity();
         let edit = cx.new(|c| {
+            c.subscribe_in(
+                &owner,
+                w,
+                |editor: &mut crate::reminder_timing_editor::TimingEditor,
+                 _,
+                 _: &RefreshTiming,
+                 w,
+                 c| editor.reload(false, w, c),
+            )
+            .detach();
             let mut v = crate::reminder_timing_editor::TimingEditor::new(
                 self.store.clone(),
                 self.appearance.clone(),
@@ -314,7 +362,10 @@ impl ReminderPanel {
         cx.subscribe(
             &edit,
             |s, _, _: &crate::reminder_timing_editor::TimingDone, c| {
-                s.timing = None;
+                if !s.embedded {
+                    s.timing = None;
+                }
+                c.emit(ProfilesChanged);
                 c.notify();
             },
         )
@@ -325,6 +376,7 @@ impl ReminderPanel {
         cx.notify();
     }
     fn edit(&mut self, data: Option<Value>, w: &mut Window, cx: &mut Context<Self>) {
+        self.pending_delete = None;
         let base = data.unwrap_or(Value::Null);
         let id = match base["id"]
             .as_str()
@@ -385,6 +437,7 @@ impl ReminderPanel {
                 self.delete_check = false;
                 self.notice.clear();
                 self.refresh();
+                cx.emit(ProfilesChanged);
             }
             Err(e) => {
                 self.notice = local_error(e);
@@ -458,6 +511,7 @@ impl ReminderPanel {
         match self.store.set_attention_only(next) {
             Ok(()) => {
                 self.attention_only = next;
+                cx.emit(ProfilesChanged);
                 if let Some(timing) = &self.timing {
                     timing.update(cx, |v, c| v.set_attention_only(next, c));
                 }
@@ -853,7 +907,15 @@ impl ReminderPanel {
             .into_any_element()
     }
 
-    fn profile_row(&self, item: &Value, divider: bool, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn profile_row(
+        &self,
+        item: &Value,
+        divider: bool,
+        drag: &ProfileDrag,
+        stacked: bool,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let id = item["id"].as_str().unwrap_or_default();
         let title = item["name"].as_str().unwrap_or_default();
         let title = display_name(id, title);
@@ -887,43 +949,98 @@ impl ReminderPanel {
             .when_some(detail, |v, caption| {
                 v.child(label(caption.to_owned(), 12., p.sub).truncate())
             });
-        let controls = row()
-            .gap(px(5.))
-            .flex_none()
-            .child(self.sound_menu(id, sound, file, Some(item), p, cx))
-            .child(self.preview(
-                SharedString::from(format!("audition-{id}")),
-                sound.to_owned(),
-                file.to_owned(),
-                p,
-                cx,
-            ))
-            .child(tile(
-                SharedString::from(format!("reminder-edit-{id}")),
-                "edit",
-                "编辑",
-                p.sub,
-                p.surface,
-                p,
-                cx.listener(move |s, _, w, c| s.edit(Some(entry.clone()), w, c)),
-            ))
-            .child(switch_control(
-                SharedString::from(format!("reminder-toggle-{id}")),
-                enabled,
-                p,
-                cx.listener(move |s, _, _, c| s.apply(args.clone(), false, c)),
-            ));
+        let built_in = matches!(id, "completion" | "attention");
+        let controls = if !built_in && self.pending_delete.as_ref() == Some(item) {
+            // Cancel occupies the original trash button, so a double click
+            // cannot confirm a deletion. Revalidate the snapshot at commit.
+            row()
+                .gap(px(8.))
+                .flex_none()
+                .child(button(
+                    "confirm-row-delete",
+                    "确认删除",
+                    true,
+                    p.destructive(),
+                    cx.listener(move |s, _, _, c| {
+                        if s.pending_delete.as_ref() == Some(&entry) {
+                            s.pending_delete = None;
+                            let expected = &entry;
+                            s.apply(
+                                json!({"action":"delete","id":expected["id"],"expected":expected}),
+                                false,
+                                c,
+                            );
+                        }
+                    }),
+                ))
+                .child(button(
+                    "cancel-row-delete",
+                    "取消",
+                    false,
+                    p,
+                    cx.listener(|s, _, _, c| {
+                        s.pending_delete = None;
+                        c.notify();
+                    }),
+                ))
+        } else {
+            row()
+                .gap(px(5.))
+                .flex_none()
+                .child(self.sound_menu(id, sound, file, Some(item), p, cx))
+                .child(self.preview(
+                    SharedString::from(format!("audition-{id}")),
+                    sound.to_owned(),
+                    file.to_owned(),
+                    p,
+                    cx,
+                ))
+                .child(tile(
+                    SharedString::from(format!("reminder-edit-{id}")),
+                    "edit",
+                    "编辑",
+                    p.sub,
+                    p.surface,
+                    p,
+                    cx.listener(move |s, _, w, c| s.edit(Some(entry.clone()), w, c)),
+                ))
+                .child(switch_control(
+                    SharedString::from(format!("reminder-toggle-{id}")),
+                    enabled,
+                    p,
+                    cx.listener(move |s, _, _, c| s.apply(args.clone(), false, c)),
+                ))
+                .when(built_in, |v| v.child(div().size(px(TOOL_SIZE)).flex_none()))
+                .when(!built_in, |v| {
+                    let snapshot = item.clone();
+                    v.child(tile(
+                        SharedString::from(format!("remove-reminder-{id}")),
+                        "delete",
+                        "删除",
+                        p.danger,
+                        p.surface,
+                        p,
+                        cx.listener(move |s, _, _, c| {
+                            s.pending_delete = Some(snapshot.clone());
+                            c.notify();
+                        }),
+                    ))
+                })
+        };
         row()
             .w_full()
             .min_h(px(64.))
             .flex_none()
             .gap(px(8.))
-            .when(!self.embedded, |v| v.flex_col().items_start())
+            .when(stacked, |v| v.flex_col().items_start())
             .px(px(16.))
             .py(px(11.))
             .when(divider, |r| r.border_t_1().border_color(rgb(p.divider)))
-            .child(title_block.when(!self.embedded, |v| v.w_full().flex_none()))
-            .child(controls.when(!self.embedded, |v| v.w_full().justify_end()))
+            .child(
+                drag.heading(title_block)
+                    .when(stacked, |v| v.w_full().flex_none()),
+            )
+            .child(controls.when(stacked, |v| v.w_full().justify_end()))
     }
 }
 
@@ -1050,15 +1167,28 @@ impl Render for ReminderPanel {
                 p,
                 cx.listener(|s, _, _, c| s.toggle_focus(c)),
             ));
-        let mut rows = form_card(p);
+        let mut rows = form_card(p).on_drag_move(cx.listener(Self::scroll_drag));
+        let ids: Rc<[String]> = self
+            .entries
+            .iter()
+            .map(|v| v["id"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        let stacked = !self.embedded || content_width < px(530.);
         for (index, item) in self.entries.iter().enumerate() {
-            rows = rows.child(crate::panel::focus_group(
-                self.profile_row(item, index > 0, p, cx),
+            let drag = ProfileDrag::new(cx.entity_id(), ids.clone(), index, item, p);
+            let row = crate::panel::focus_group(
+                self.profile_row(item, index > 0, &drag, stacked, p, cx),
                 ("profile-focus", index),
                 &self.list_scroll,
                 w,
                 cx,
-            ));
+            );
+            rows = rows.child(drag.target(row, cx));
+            if let Some((at, message)) = &self.order_issue
+                && *at == index
+            {
+                rows = rows.child(label(message.clone(), 12., p.danger).px(px(16.)).pb(px(9.)));
+            }
         }
         let actions = row()
             .gap(px(6.))
@@ -1112,6 +1242,7 @@ impl Render for ReminderPanel {
                     )
                     .child(rows),
             )
+            .child(self.source_options(p, w, cx))
             .when(self.embedded, |v| {
                 v.when_some(self.timing.clone(), |v, t| v.child(t))
             });

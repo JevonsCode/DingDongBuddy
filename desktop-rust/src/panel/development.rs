@@ -4,6 +4,8 @@ use crate::{clipboard, platform, store::Section};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     Welcome,
+    #[cfg(windows)]
+    TraySleeping,
     Completion,
     Attention,
     Temporary,
@@ -34,6 +36,11 @@ impl Panel {
         use self::Action::*;
         let sections: &[(&str, &[(Action, &str)])] = &[
             ("新用户体验", &[(Welcome, "连接本机 Agent")]),
+            #[cfg(windows)]
+            (
+                "任务栏小伙伴",
+                &[(TraySleeping, "睡眠状态（2 秒，未读提醒优先）")],
+            ),
             (
                 "Agent 提醒",
                 &[
@@ -83,7 +90,7 @@ impl Panel {
                     index != 0,
                     button(
                         id,
-                        if action == Welcome {
+                        if action.is_preview() {
                             "预览"
                         } else {
                             "运行"
@@ -116,7 +123,6 @@ impl Panel {
                 .child(label(heading, 15., p.ink).font_weight(FontWeight::SEMIBOLD))
                 .child(card);
         }
-        content = content.child(label("菜单栏吉祥物动画仅在 macOS 上可用。", 12., p.sub));
         column()
             .size_full()
             .items_center()
@@ -167,6 +173,17 @@ impl Panel {
                 }
             })
             .into_any_element()
+    }
+}
+
+impl Action {
+    fn is_preview(self) -> bool {
+        match self {
+            Self::Welcome => true,
+            #[cfg(windows)]
+            Self::TraySleeping => true,
+            _ => false,
+        }
     }
 }
 
@@ -259,6 +276,11 @@ impl Workspace {
             return;
         }
         match action {
+            #[cfg(windows)]
+            TraySleeping => {
+                self.preview_tray_sleep(cx);
+                self.development_completed(Ok(()), cx);
+            }
             Welcome => {
                 self.preview_onboarding(w, cx);
                 self.development_completed(Ok(()), cx);

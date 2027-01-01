@@ -1,3 +1,4 @@
+use crate::clipboard_mode::Modules;
 use crate::store::{Section, Store};
 use anyhow::{Context, Result, ensure};
 use dingdong_device_link::agent::Preferences;
@@ -25,6 +26,15 @@ pub(crate) use desktop::DesktopClipboard;
 pub(crate) mod files;
 pub(crate) mod legacy;
 mod storage;
+
+pub(crate) fn allows_peer(modules: Modules, computer: bool) -> bool {
+    modules.clipboard
+        || if computer {
+            modules.library
+        } else {
+            modules.notifications
+        }
+}
 
 struct ComputerConnection {
     bundles: bool,
@@ -104,10 +114,16 @@ enum Message {
     Computer(lan::Event),
 }
 
+#[derive(Default)]
+struct WorkerControl {
+    stopped: AtomicBool,
+    reload_modules: AtomicBool,
+}
+
 pub(crate) struct Controller {
     tx: mpsc::SyncSender<Message>,
     state: Arc<Mutex<Snapshot>>,
-    stopped: Arc<AtomicBool>,
+    control: Arc<WorkerControl>,
 }
 impl Controller {
     pub fn start(
@@ -116,23 +132,30 @@ impl Controller {
     ) -> Result<(Self, async_channel::Receiver<()>)> {
         let (tx, rx) = mpsc::sync_channel(64);
         let state = Arc::new(Mutex::new(Snapshot::default()));
-        let stopped = Arc::new(AtomicBool::new(false));
+        let control = Arc::new(WorkerControl::default());
         let (updates, signals) = async_channel::bounded(1);
-        let (current, stop, events) = (state.clone(), stopped.clone(), tx.clone());
+        let (current, worker, events) = (state.clone(), control.clone(), tx.clone());
         std::thread::Builder::new()
             .name("DingDong 设备连接".into())
             .spawn(move || {
-                if let Err(e) = run(dir, desktop, events, rx, &current, &updates, &stop) {
+                if let Err(e) = run(dir, desktop, events, rx, &current, &updates, &worker) {
                     current.lock().unwrap_or_else(|e| e.into_inner()).notice = e.to_string();
                     let _ = updates.try_send(());
                 }
             })?;
-        Ok((Self { tx, state, stopped }, signals))
+        Ok((Self { tx, state, control }, signals))
     }
     pub fn send(&self, command: Command) -> Result<()> {
-        self.tx
-            .try_send(Message::Command(command))
-            .map_err(|_| anyhow::anyhow!("设备连接忙，请稍后再试"))
+        match self.tx.try_send(Message::Command(command)) {
+            Ok(()) => Ok(()),
+            // A saturated transfer queue must not drop a privacy setting.
+            // The worker reads the most recent committed selection on wake.
+            Err(mpsc::TrySendError::Full(Message::Command(Command::ClipboardModeChanged))) => {
+                self.control.reload_modules.store(true, Ordering::Release);
+                Ok(())
+            }
+            Err(_) => anyhow::bail!("设备连接忙，请稍后再试"),
+        }
     }
     pub fn snapshot(&self) -> Snapshot {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -143,7 +166,7 @@ impl Controller {
 mod tests;
 impl Drop for Controller {
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
+        self.control.stopped.store(true, Ordering::Release);
     }
 }
 
@@ -162,6 +185,25 @@ enum Outbound {
         id: String,
         delivery: ItemDelivery,
     },
+}
+impl Outbound {
+    // Phone links carry clipboard files only. Resource bundles use the
+    // separate, authenticated computer route and never enter this queue.
+    fn allowed(&self, modules: Modules) -> bool {
+        match self {
+            Self::Item { .. } => modules.clipboard,
+            Self::AgentEvent(_) => modules.notifications,
+            Self::Frame(v) => match v["type"].as_str() {
+                Some(kind) if kind.starts_with("clipboard.") || kind.starts_with("file.") => {
+                    modules.clipboard
+                }
+                Some("transfer.offer" | "transfer.chunk" | "transfer.finish") => modules.clipboard,
+                _ => true,
+            },
+            // A final withdrawal clears active alerts on an already paired phone.
+            Self::AgentState => true,
+        }
+    }
 }
 // Preserve other agent/control frame ordering. An urgent question or a
 // withdrawal must not wait behind a burst of clipboard history payloads.
@@ -229,6 +271,8 @@ struct Runtime {
 }
 impl Runtime {
     fn begin(&mut self, pair: Pairing, phone: Option<Phone>) -> Result<()> {
+        let modules = Modules::read(&self.store.db)?;
+        ensure!(allows_peer(modules, false), "手机同步已关闭");
         let room = pair.room.clone();
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
@@ -266,11 +310,17 @@ impl Runtime {
         Ok(())
     }
     fn queue_phone_history(&self, link: &mut Link, id: &str) -> Result<()> {
-        link.pending.push_back(Outbound::Frame(
-            json!({"type":"clipboard.snapshot","items":[]}),
-        ));
+        let modules = Modules::read(&self.store.db)?;
+        if modules.clipboard {
+            link.pending.push_back(Outbound::Frame(
+                json!({"type":"clipboard.snapshot","items":[]}),
+            ));
+        }
         if self.preferences.get(id).is_some_and(|prefs| prefs.sharing) {
             link.pending.push_back(Outbound::AgentState);
+        }
+        if !modules.clipboard {
+            return Ok(());
         }
         for (section, id) in host::snapshot_ids(&self.store.db, id)? {
             let section = match section.as_str() {
@@ -294,6 +344,26 @@ impl Runtime {
             .context("设备已移除")?
             .clone();
         self.begin(host::credential(&self.store.db, &peer)?, Some(peer))
+    }
+    fn resume_devices(&mut self, modules: Modules) -> Result<()> {
+        let mut failure = None;
+        if allows_peer(modules, false) {
+            let ids: Vec<_> = self
+                .phones
+                .iter()
+                .filter(|p| !p.paused && !self.links.contains_key(&p.room))
+                .map(|p| p.id.clone())
+                .collect();
+            for id in ids {
+                if let Err(e) = self.reconnect(&id) {
+                    failure = Some(e);
+                }
+            }
+        }
+        if allows_peer(modules, true) && self.computers.values().any(|p| !p.paused) {
+            self.open_hub()?;
+        }
+        failure.map_or(Ok(()), Err)
     }
     fn cancel(&mut self) {
         if let Some((room, _, _)) = self.pending.take() {
@@ -400,17 +470,29 @@ impl Runtime {
                 }
             }
             Command::ClipboardModeChanged => {
-                if crate::clipboard_mode::enabled(&self.store) {
-                    self.files
-                        .cancel_bundles(&self.store, &mut self.file_queue)?;
+                self.notice.clear();
+                let modules = Modules::read(&self.store.db)?;
+                self.files
+                    .pause_disabled(&self.store, modules, &mut self.file_queue)?;
+                if !modules.clipboard {
+                    if !modules.notifications {
+                        self.cancel();
+                        self.links.clear();
+                    }
+                    if !modules.library {
+                        self.online.clear();
+                        self.hub.take();
+                    }
                 }
+                let reconnect = self.resume_devices(modules);
                 for link in self.links.values_mut().filter(|l| l.authenticated) {
                     let Some(peer) = &link.phone else {
                         continue;
                     };
                     let prefs = Preferences::read(&self.store.db, &peer.id)?;
                     link.pending.retain(|m| {
-                        !matches!(m, Outbound::AgentState | Outbound::AgentEvent(_))
+                        m.allowed(modules)
+                            && !matches!(m, Outbound::AgentState | Outbound::AgentEvent(_))
                             && !matches!(m,Outbound::Frame(v) if v["type"]=="settings.update")
                     });
                     link.pending
@@ -420,6 +502,7 @@ impl Runtime {
                     }
                     advance(&self.store, link)?;
                 }
+                reconnect?;
             }
             Command::AgentState => self.broadcast_activity(None)?,
             Command::AgentEvent(id) => self.broadcast_activity(Some(id))?,
@@ -459,6 +542,7 @@ impl Runtime {
             }
             Command::Address(id, address) => self.address_computer(&id, &address)?,
             Command::Auto(id, on) => {
+                ensure!(Modules::read(&self.store.db)?.clipboard, "剪贴板已关闭");
                 ensure!(
                     self.computers.contains_key(&id) || self.phones.iter().any(|p| p.id == id),
                     "设备已移除"
@@ -470,7 +554,7 @@ impl Runtime {
             Command::SendFile(id, file) => self.start_file(&id, file, None, None)?,
             Command::SendBundle(id, file) => {
                 ensure!(
-                    !crate::clipboard_mode::enabled(&self.store)
+                    Modules::read(&self.store.db)?.library
                         && self
                             .online
                             .get(&id)
@@ -490,6 +574,7 @@ impl Runtime {
                 section,
                 item,
             } => {
+                ensure!(Modules::read(&self.store.db)?.clipboard, "剪贴板已关闭");
                 if self.computers.contains_key(&phone) {
                     return self.computer_item(&phone, section, &item, true);
                 }
@@ -737,6 +822,11 @@ impl Runtime {
                     link.pending.push_back(Outbound::Frame(link.capabilities()));
                     return advance(&self.store, link);
                 }
+                if !Modules::read(&self.store.db)?.clipboard
+                    && !matches!(kind, "settings.update" | "agent.seen")
+                {
+                    return Ok(());
+                }
                 if matches!(kind, "file.request" | "file.request.v2") {
                     let item = body["itemId"].as_str().context("无效的文件请求")?;
                     if let Some((section, _)) = host::snapshot_ids(&self.store.db, &peer.id)?
@@ -826,6 +916,7 @@ impl Runtime {
                             // deduplicated, explicit send may replace the system clipboard.
                             if body["manual"] == true
                                 && request.is_some()
+                                && Modules::read(&self.store.db)?.clipboard
                                 && !content.contains('\0')
                                 && crate::classify::classify(content) != "sensitive"
                             {
@@ -932,11 +1023,18 @@ fn advance(store: &Store, link: &mut Link) -> Result<()> {
         return Ok(());
     }
     while let Some(item) = link.pending.pop_front() {
+        let modules = Modules::read(&store.db)?;
+        if !item.allowed(modules) {
+            continue;
+        }
         let frame = match &item {
             Outbound::Frame(value) => {
                 let mut value = value.clone();
+                if !modules.clipboard && value["type"] == "welcome" {
+                    value["permissions"]["autoSendClipboard"] = json!(false);
+                }
                 if matches!(value["type"].as_str(), Some("welcome" | "settings.update"))
-                    && crate::clipboard_mode::enabled(store)
+                    && !modules.notifications
                 {
                     value["agentDelivery"] = crate::clipboard_mode::silent_delivery();
                     if value["type"] == "welcome" {
@@ -950,15 +1048,20 @@ fn advance(store: &Store, link: &mut Link) -> Result<()> {
             Outbound::AgentState | Outbound::AgentEvent(_) => {
                 let peer = link.phone.as_ref().context("设备尚未握手")?;
                 let prefs = Preferences::read(&store.db, &peer.id)?;
-                if !prefs.sharing
-                    || (matches!(item, Outbound::AgentEvent(_))
-                        && crate::clipboard_mode::enabled(store))
-                {
+                if !prefs.sharing {
                     continue;
                 }
-                match &item {
-                    Outbound::AgentEvent(id) => store.phone_activity_event(*id, prefs)?,
-                    _ => store.phone_activity_snapshot()?,
+                if !modules.notifications && Modules::explicit(&store.db)? {
+                    // The legacy clipboard-only mode retains completed history.
+                    // Explicitly disabling notifications must not read or export it.
+                    json!({"type":"agent.state","running":[],"completed":[],
+                        "resolvedActivityIds":[],"suspendedActivityIds":[],
+                        "generatedAt":chrono::Utc::now(),"agentDelivery":crate::clipboard_mode::silent_delivery()})
+                } else {
+                    match &item {
+                        Outbound::AgentEvent(id) => store.phone_activity_event(*id, prefs)?,
+                        _ => store.phone_activity_snapshot()?,
+                    }
                 }
             }
             Outbound::Item {
@@ -995,7 +1098,7 @@ fn run(
     rx: mpsc::Receiver<Message>,
     current: &Mutex<Snapshot>,
     updates: &async_channel::Sender<()>,
-    stop: &AtomicBool,
+    control: &WorkerControl,
 ) -> Result<()> {
     let store = Store::open(&dir, false)?;
     host::initialize(&store.db)?;
@@ -1006,11 +1109,6 @@ fn run(
     let network = storage::network(&store).ok();
     let files = files::Files::load(&store)?;
     let phones = host::phones(&store.db)?;
-    let active = phones
-        .iter()
-        .filter(|p| !p.paused)
-        .map(|p| p.id.clone())
-        .collect::<Vec<_>>();
     let preferences = phones
         .iter()
         .map(|p| Ok((p.id.clone(), Preferences::read(&store.db, &p.id)?)))
@@ -1037,14 +1135,10 @@ fn run(
         file_queue: VecDeque::new(),
         paired: None,
     };
-    for id in active {
-        if let Err(e) = rt.reconnect(&id) {
-            rt.notice = e.to_string();
-        }
-    }
-    if rt.computers.values().any(|p| !p.paused)
-        && let Err(e) = rt.open_hub()
-    {
+    let modules = Modules::read(&rt.store.db)?;
+    rt.files
+        .pause_disabled(&rt.store, modules, &mut rt.file_queue)?;
+    if let Err(e) = rt.resume_devices(modules) {
         rt.notice = e.to_string();
     }
     loop {
@@ -1057,8 +1151,11 @@ fn run(
             }
         }
         let message = loop {
-            if stop.load(Ordering::Acquire) {
+            if control.stopped.load(Ordering::Acquire) {
                 return Ok(());
+            }
+            if control.reload_modules.swap(false, Ordering::AcqRel) {
+                break Some(Message::Command(Command::ClipboardModeChanged));
             }
             if rt
                 .pending
