@@ -189,6 +189,7 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::locale::ui;
     use std::fs;
     fn review(dir: &Path, client: Client) -> Result<ManualConnection> {
         ManualConnection::preview(&dir.join("DingDong.exe"), &dir.join("profile"), dir, client)
@@ -258,7 +259,13 @@ mod tests {
             let root = tempfile::tempdir()?;
             let dir = root.path();
             let initial = review(dir, Client::Claude)?;
-            assert_eq!(initial.summary().matches("预计创建").count(), 2);
+            assert_eq!(
+                initial.summary().lines().take(2).collect::<Vec<_>>(),
+                [
+                    format!("{}  .mcp.json", ui("预计创建")),
+                    format!("{}  .claude/settings.local.json", ui("预计创建"))
+                ]
+            );
             fs::create_dir(dir.join(".claude"))?;
             let source = r#"{"disableAllHooks":true}"#;
             fs::write(dir.join(path), source)?;
@@ -277,7 +284,11 @@ mod tests {
             assert!(!dir.join("profile").exists());
             if path.ends_with("settings.json") {
                 let updated = review(dir, Client::Claude)?;
-                assert!(updated.summary().contains("禁用"));
+                assert!(
+                    updated
+                        .summary()
+                        .ends_with(ui("项目已禁用会话钩子，保留原设置"))
+                );
                 assert!(updated.apply(false)?.is_some());
                 assert!(dir.join(".mcp.json").is_file());
                 assert!(!dir.join(".claude/settings.local.json").exists());

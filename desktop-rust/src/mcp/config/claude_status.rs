@@ -157,6 +157,7 @@ fn display_command(executable: &Path, profile: &Path) -> Result<String> {
 mod tests {
     use super::*;
     use crate::agent_install::ManualConnection;
+    use crate::locale::ui;
     use std::fs;
 
     fn install(exe: &Path, profile: &Path, project: &Path) -> Result<String> {
@@ -182,7 +183,7 @@ mod tests {
         )?;
         let exe = project.join("叮咚's.exe");
         let profile = project.join("临时 profile");
-        assert!(install(&exe, &profile, project)?.contains("项目状态栏与会话钩子"));
+        assert!(install(&exe, &profile, project)?.ends_with(ui("项目状态栏与会话钩子")));
         let bytes = fs::read(&file)?;
         let v: Value = serde_json::from_slice(&bytes)?;
         assert_eq!(v["permissions"]["allow"][0], "Read");
@@ -198,7 +199,7 @@ mod tests {
                 json!({"type":"command","command":exe,"args":["--claude-receipt-hook","--profile",profile]})
             );
         }
-        assert!(install(&exe, &profile, project)?.contains("项目状态栏已一致"));
+        assert!(install(&exe, &profile, project)?.ends_with(ui("项目状态栏已一致")));
         assert_eq!(fs::read(&file)?, bytes);
         Ok(())
     }
@@ -215,11 +216,11 @@ mod tests {
         let local = dir.join("settings.local.json");
         let foreign = br#"{"statusLine":{"type":"command","command":"mine"}}"#;
         fs::write(&shared, foreign)?;
-        assert!(install(&exe, &profile, project)?.contains("项目已有其他状态栏，保留原设置"));
+        assert!(install(&exe, &profile, project)?.ends_with(ui("项目已有其他状态栏，保留原设置")));
         assert!(!local.exists());
         assert_eq!(fs::read(&shared)?, foreign);
         fs::rename(&shared, &local)?;
-        assert!(install(&exe, &profile, project)?.contains("项目已有其他状态栏，保留原设置"));
+        assert!(install(&exe, &profile, project)?.ends_with(ui("项目已有其他状态栏，保留原设置")));
         assert_eq!(fs::read(&local)?, foreign);
         fs::write(&local, "{invalid")?;
         assert!(install(&exe, &profile, project).is_err());

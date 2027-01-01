@@ -57,6 +57,7 @@ pub(crate) fn client_server(
 mod tests {
     use super::*;
     use crate::agent_install::ManualConnection;
+    use crate::locale::ui;
     #[test]
     fn dev_preview_never_writes_project_or_client_files() -> Result<()> {
         let path = tempfile::tempdir()?;
@@ -71,7 +72,11 @@ mod tests {
             let root = path.path().join(client.id());
             std::fs::create_dir(&root)?;
             let review = ManualConnection::preview(&exe, &profile, &root, client)?;
-            assert!(review.summary().contains("预计创建"));
+            assert!(
+                review
+                    .summary()
+                    .starts_with(&format!("{}  ", ui("预计创建")))
+            );
             assert!(review.apply(true).is_err());
             assert_eq!(std::fs::read_dir(&root)?.count(), 0);
             let target = root.join(client.config_path());
@@ -95,7 +100,7 @@ mod tests {
                 assert!(
                     ManualConnection::preview(&exe, &profile, &root, client)?
                         .summary()
-                        .contains("保留原设置")
+                        .ends_with(ui("项目已有其他状态栏，保留原设置"))
                 );
                 assert_eq!(std::fs::read_to_string(status)?, user);
             }
