@@ -37,6 +37,18 @@ impl Target {
     fn destination(&self) -> String {
         stable(&["destination-v1", &self.path()])
     }
+    // Keep persisted keys and all writes anchored to the original selection.
+    // Windows may spell one project with a short name or a different drive case.
+    // Resolve only a pinned, link-free base for comparisons, never for access.
+    fn location(&self) -> String {
+        if self.issue.is_none()
+            && let Ok(_pins) = skill_packages::pin_selected_directory(&self.base)
+            && let Ok(base) = self.base.canonicalize()
+        {
+            return display_path(&base.join(&self.relative).join(&self.slug));
+        }
+        self.path()
+    }
     fn key(&self, id: &str) -> String {
         stable(&[
             "deployment-v1",
@@ -161,6 +173,40 @@ fn prior(db: &Connection, id: &str, revision: bool) -> Result<BTreeMap<String, T
     }
     Ok(out)
 }
+// The indexed receipt is authoritative. Also recognize older receipts written
+// before a project selection was normalized, even if the owner is now disabled.
+fn other_owner(
+    db: &Connection,
+    t: &Target,
+    id: &str,
+    key: &str,
+    dest: &str,
+) -> Result<Option<(String, String)>> {
+    let exact:Option<(String,String)>=db.prepare_cached(
+        "SELECT resource_id,owned FROM api_skill_targets WHERE destination=?1 AND key<>?2 AND owned IS NOT NULL ORDER BY resource_id<>?3 DESC LIMIT 1"
+    )?.query_row(params![dest,key,id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    if t.issue.is_some() || exact.as_ref().is_some_and(|r| r.0 != id) {
+        return Ok(exact);
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT resource_id,owned,target FROM api_skill_targets
+         WHERE owned IS NOT NULL AND destination<>?1 AND json_extract(target,'$.slug')=?2
+         ORDER BY resource_id<>?3 DESC",
+    )?;
+    let mut rows = stmt.query(params![dest, t.slug, id])?;
+    let mut location = None;
+    while let Some(row) = rows.next()? {
+        let peer: Target = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
+        if peer.issue.is_none()
+            && peer.relative == t.relative
+            && peer.location() == *location.get_or_insert_with(|| t.location())
+        {
+            return Ok(Some((row.get(0)?, row.get(1)?)));
+        }
+    }
+    Ok(exact)
+}
+
 fn apply_target(
     store: &Store,
     id: &str,
@@ -178,7 +224,7 @@ fn apply_target(
         .query_row([&key], |r| r.get::<_, Option<String>>(0))
         .optional()?
         .flatten();
-    let other:Option<(String,String)>=store.db.prepare_cached("SELECT resource_id,owned FROM api_skill_targets WHERE destination=?1 AND key<>?2 AND owned IS NOT NULL ORDER BY resource_id<>?3 DESC LIMIT 1")?.query_row(params![dest,key,id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let other = other_owner(&store.db, t, id, &key, &dest)?;
     let source = t.coordinates(id);
     let mut op = source.clone();
     op["operationId"] = json!(store.new_id()?);
@@ -478,7 +524,7 @@ fn reconcile_locked(store: &Store, id: &str, action: Reconcile) -> Result<()> {
     let destinations: BTreeSet<_> = desired
         .values()
         .filter(|_| enabled)
-        .map(Target::destination)
+        .map(Target::location)
         .collect();
     let revision = matches!(action, Reconcile::Revision);
     let mut all = prior(&store.db, id, revision)?;
@@ -516,7 +562,7 @@ fn reconcile_locked(store: &Store, id: &str, action: Reconcile) -> Result<()> {
                 t,
                 snapshot.as_ref(),
                 wanted,
-                destinations.contains(&t.destination()),
+                destinations.contains(&t.location()),
                 hooks,
             )?;
         }
@@ -548,15 +594,15 @@ pub(crate) fn occupied(store: &Store, doc: &Value) -> Result<bool> {
     let paths = targets
         .values()
         .filter(|t| t.issue.is_none())
-        .map(Target::destination)
+        .map(Target::location)
         .collect::<BTreeSet<_>>();
     if paths.is_empty() {
         return Ok(false);
     }
-    let mut owner = store.db.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM api_skill_targets WHERE destination=?1 AND resource_id<>?2 AND owned IS NOT NULL)")?;
-    for path in &paths {
-        if owner.query_row([path, id], |r| r.get::<_, bool>(0))? {
+    for (key, t) in &targets {
+        if t.issue.is_none()
+            && other_owner(&store.db, t, id, key, &t.destination())?.is_some_and(|r| r.0 != id)
+        {
             return Ok(true);
         }
     }
@@ -578,7 +624,7 @@ pub(crate) fn occupied(store: &Store, doc: &Value) -> Result<bool> {
         if let Some(peer) = super::document::get(&store.db, other)?
             && desired(store, &peer, other)?
                 .values()
-                .any(|t| t.issue.is_none() && paths.contains(&t.destination()))
+                .any(|t| t.issue.is_none() && paths.contains(&t.location()))
         {
             return Ok(true);
         }

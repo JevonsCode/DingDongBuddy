@@ -133,6 +133,53 @@ fn native_target_change_on_conflict_keeps_group_and_prior_installation() -> Resu
     Ok(())
 }
 #[test]
+fn native_project_alias_keeps_the_owner_and_cannot_claim_a_peer_installation() -> Result<()> {
+    let temp = tempdir()?;
+    let s = Store::open(&temp.path().join("profile"), false)?;
+    let project = temp.path().join("Test Project");
+    fs::create_dir(&project)?;
+    let alias = project.join(".");
+    let a = fixture(&s, "a", &alias, false)?;
+    let b = fixture(&s, "b", &project, false)?;
+    toggle_skill(&s.dir, &a)?;
+    let skill = project.join(".agents/skills/reviewer/SKILL.md");
+    let before = fs::metadata(&skill)?.modified()?;
+    let first = document::get(&s.db, "a")?.unwrap();
+    let canonical = display_path(&project.canonicalize()?);
+    assert_ne!(first["skillProjectPaths"][0], canonical);
+    let mut proposed = document::get(&s.db, "b")?.unwrap();
+    proposed["enabled"] = json!(true);
+    proposed["skillProjectPaths"] = json!([canonical]);
+    assert!(occupied(&s, &proposed)?);
+    // A receipt must still protect the directory while a withdrawal is pending.
+    s.db.execute(
+        "UPDATE items SET enabled=0 WHERE section='library' AND id='a'",
+        [],
+    )?;
+    assert!(occupied(&s, &proposed)?);
+    s.db.execute(
+        "UPDATE items SET enabled=1 WHERE section='library' AND id='a'",
+        [],
+    )?;
+    let req = json!({"agentId":"codex","mode":"nativeProject","projectPaths":[project]});
+    assert_eq!(delivery::configure(&s, "a", &req)?.0, 200);
+    assert_eq!(fs::read_to_string(&skill)?, BODY);
+    assert_eq!(fs::metadata(&skill)?.modified()?, before);
+    assert!(!pending(&s.db, "a")?);
+    assert_eq!(toggle_skill(&s.dir, &b).unwrap_err().to_string(), COLLISION);
+    let mut enabled = a;
+    enabled.enabled = true;
+    enabled.updated = s.db.query_row(
+        "SELECT updated FROM items WHERE section='library' AND id='a'",
+        [],
+        |r| r.get(0),
+    )?;
+    toggle_skill(&s.dir, &enabled)?;
+    assert!(!skill.exists());
+    Ok(())
+}
+
+#[test]
 fn disabling_preexisting_failed_install_clears_only_its_own_attempt() -> Result<()> {
     let temp = tempdir()?;
     let s = Store::open(&temp.path().join("profile"), false)?;
