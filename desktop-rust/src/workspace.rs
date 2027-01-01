@@ -1737,6 +1737,9 @@ impl Render for Workspace {
             .relative()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::keyboard))
+            .when(cfg!(target_os = "macos"), |page| {
+                page.capture_action(cx.listener(Self::focused_move_end))
+            })
             .capture_action(
                 cx.listener(|s, _: &gpui_component::input::Search, w, c| s.focused_find(w, c)),
             )

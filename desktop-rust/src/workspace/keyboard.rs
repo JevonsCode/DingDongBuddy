@@ -1,4 +1,6 @@
 use super::*;
+use crate::shortcuts::model::{Chord, Config};
+use gpui_component::WindowExt as _;
 
 // Command is the native Mac action modifier. The old panel also accepted
 // Control for search and filtering. Numbered rows and groups stay distinct.
@@ -22,7 +24,73 @@ pub(super) const fn key_hint(mac: &'static str, windows: &'static str) -> &'stat
     }
 }
 
+fn workspace_key(config: &Config, modules: Modules, key: &str, m: Modifiers) -> Option<usize> {
+    let chord = Chord::from_physical(key, m.control, m.platform, m.alt, m.shift).ok()?;
+    config
+        .workspaces
+        .iter()
+        .position(|configured| configured.matches(&chord))
+        .filter(|i| modules.allows(*i))
+}
+
+// On Mac, Input binds MoveEnd to Control-E, Command-Right and End.
+// Only redirect Control-E when it would switch to another enabled workspace.
+fn move_end_target(config: &Config, modules: Modules, tab: usize, m: Modifiers) -> Option<usize> {
+    if m != Modifiers::control() {
+        return None;
+    }
+    workspace_key(config, modules, "e", m).filter(|i| *i != tab)
+}
+
+// Keep the Beta Option shortcut in the Mac list, never in a text field.
+// The platform's normal group modifier also works while filtering results.
+fn library_group_slot(keys: HistoryKeys, m: Modifiers, key: &str, editing: bool) -> Option<usize> {
+    if keys != HistoryKeys::Groups && (editing || m != Modifiers::alt()) {
+        return None;
+    }
+    match key.as_bytes() {
+        [n @ b'1'..=b'9'] => Some(usize::from(*n - b'1')),
+        _ => None,
+    }
+}
+
 impl Workspace {
+    pub(super) fn focused_move_end(
+        &mut self,
+        _: &gpui_component::input::MoveEnd,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = move_end_target(
+            &self.status.shortcuts.borrow().config,
+            self.status.clipboard_mode.modules(),
+            self.tab,
+            w.modifiers(),
+        ) else {
+            return;
+        };
+        if self.actions.is_some()
+            || self.current_prompt().is_some()
+            || self.status.upgrade.visible.get()
+            || self.welcome.shown(self.status.clipboard_mode.get())
+            || w.has_active_dialog(cx)
+        {
+            return;
+        }
+        // The inbox has its own search input. Library and clipboard share one.
+        let Some(input) = w.focused_input(cx) else {
+            return;
+        };
+        if (self.tab != 0 && input != self.search)
+            || !input.focus_handle(cx).is_focused(w)
+            || input.update(cx, |q, c| q.marked_text_range(w, c).is_some())
+        {
+            return;
+        }
+        cx.stop_propagation();
+        self.navigate(index, w, cx);
+    }
+
     pub(super) fn keyboard(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         if self.status.upgrade.visible.get() {
             if e.keystroke.key == "escape" {
@@ -42,19 +110,13 @@ impl Workspace {
             return;
         }
         let m = e.keystroke.modifiers;
-        let workspace =
-            crate::shortcuts::model::Chord::from_physical(k, m.control, m.platform, m.alt, m.shift)
-                .ok()
-                .and_then(|chord| {
-                    self.status
-                        .shortcuts
-                        .borrow()
-                        .config
-                        .workspaces
-                        .iter()
-                        .position(|configured| configured.matches(&chord))
-                });
-        if let Some(index) = workspace.filter(|i| self.status.clipboard_mode.modules().allows(*i)) {
+        let workspace = workspace_key(
+            &self.status.shortcuts.borrow().config,
+            self.status.clipboard_mode.modules(),
+            k,
+            m,
+        );
+        if let Some(index) = workspace {
             cx.stop_propagation();
             self.navigate(index, w, cx);
             return;
@@ -80,7 +142,12 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
-        if command && !m.shift && k == "k" && !self.composing_text(w, cx) {
+        if command
+            && !m.shift
+            && k == "k"
+            && !(cfg!(target_os = "macos") && m.control && w.focused_input(cx).is_some())
+            && !self.composing_text(w, cx)
+        {
             if !e.is_held {
                 self.toggle_actions(w, cx);
             }
@@ -164,6 +231,15 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
+        if self.tab == 1
+            && let Some(slot) = library_group_slot(keys, m, k, searching)
+            && let Some((name, _)) = self.content.read(cx).library.groups.get(slot)
+        {
+            let filter = format!(":group:{name}");
+            cx.stop_propagation();
+            self.set_filter(filter, cx);
+            return;
+        }
         let number = keys.row_number(k, self.tab == 2);
         if searching && k != "enter" && number.is_none() {
             return;
@@ -172,20 +248,6 @@ impl Workspace {
             cx.stop_propagation();
         }
         let data = self.content.read(cx);
-        if self.tab == 1
-            && m.alt
-            && !m.control
-            && !m.platform
-            && !m.shift
-            && let Ok(n) = k.parse::<usize>()
-            && n > 0
-            && let Some((name, _)) = data.library.groups.get(n - 1)
-        {
-            let filter = format!(":group:{name}");
-            cx.stop_propagation();
-            self.set_filter(filter, cx);
-            return;
-        }
         if data.loading
             || data.error.is_some()
             || data.len == 0
@@ -469,6 +531,64 @@ fn centre_rows(offset: f32, height: f32, stride: f32, limit: usize) -> std::ops:
 #[cfg(test)]
 mod tests {
     use super::{Modifiers, centre_rows, command_modifier_for};
+
+    #[test]
+    fn library_groups_follow_native_keys_without_swallowing_option_text() {
+        use super::{HistoryKeys, library_group_slot};
+        let ctrl = Modifiers::control();
+        let option = Modifiers::alt();
+        assert_eq!(
+            library_group_slot(HistoryKeys::Groups, ctrl, "5", true),
+            Some(4)
+        );
+        assert_eq!(
+            library_group_slot(HistoryKeys::Groups, option, "1", false),
+            Some(0)
+        );
+        assert_eq!(
+            library_group_slot(HistoryKeys::Other, option, "1", true),
+            None
+        );
+        assert_eq!(
+            library_group_slot(HistoryKeys::Other, option, "3", false),
+            Some(2)
+        );
+        assert_eq!(
+            library_group_slot(HistoryKeys::Original, ctrl, "1", false),
+            None
+        );
+        assert_eq!(
+            library_group_slot(HistoryKeys::Groups, ctrl, "0", false),
+            None
+        );
+    }
+
+    #[test]
+    fn search_move_end_only_redirects_a_live_control_e_workspace_binding() {
+        use super::{Chord, Config, Modules, move_end_target};
+        let mut config = Config::default();
+        let all = Modules::default();
+        let ctrl = Modifiers::control();
+        let target = |config: &Config, m| move_end_target(config, all, 1, m);
+        assert_eq!(
+            target(&config, ctrl),
+            cfg!(target_os = "macos").then_some(2)
+        );
+        config.workspaces[2] = Chord::from_physical("e", true, false, false, false).unwrap();
+        assert_eq!(target(&config, ctrl), Some(2));
+        assert_eq!(target(&config, Modifiers::default()), None);
+        assert_eq!(target(&config, Modifiers::super_key()), None);
+        assert_eq!(move_end_target(&config, all, 2, ctrl), None);
+        let disabled = Modules {
+            clipboard: false,
+            ..all
+        };
+        assert_eq!(move_end_target(&config, disabled, 1, ctrl), None);
+        config.workspaces.swap(0, 2);
+        assert_eq!(target(&config, ctrl), Some(0));
+        config.workspaces[0].key = "T".into();
+        assert_eq!(target(&config, ctrl), None);
+    }
 
     #[test]
     fn search_and_filter_accept_the_old_mac_control_alias_but_not_option() {
